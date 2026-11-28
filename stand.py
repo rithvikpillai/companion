@@ -437,6 +437,18 @@ def is_success(results):
     return True
 
 
+def curriculum(it):
+    if it < 50:
+        lo = 0.85
+    elif it < 150:
+        lo = 0.60
+    elif it < 300:
+        lo = 0.30
+    else:
+        lo = 0.0
+
+    return lo
+
 # ---------------------------------------------------------------------------
 # Checkpointing
 # ---------------------------------------------------------------------------
@@ -486,14 +498,7 @@ def train(max_iters):
         # --- collect a rollout batch -------------------------------------
         # Curriculum: first learn to balance from standing, then gradually
         # introduce crouched starts so the policy also learns to rise.
-        if it < 50:
-            lo = 1.0
-        elif it < 150:
-            lo = 0.7
-        elif it < 300:
-            lo = 0.4
-        else:
-            lo = 0.0
+        lo = curriculum(it)
         transitions = []
         while len(transitions) < ROLLOUT_STEPS:
             rng_ep = np.random.default_rng(int(rng.integers(1 << 30)))
@@ -676,14 +681,7 @@ def view_train(max_iters):
                 break
 
             # --- collect a rollout batch -------------------------------------
-            if it < 50:
-                lo = 0.85
-            elif it < 150:
-                lo = 0.60
-            elif it < 300:
-                lo = 0.30
-            else:
-                lo = 0.0
+            lo = curriculum(it)
             transitions = []
             while len(transitions) < ROLLOUT_STEPS:
                 if not viewer.is_running():
