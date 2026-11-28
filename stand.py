@@ -499,7 +499,7 @@ def evaluate(robot, policy, norm):
         ret, survived, final = rollout(
             robot, policy, norm, rng,
             joint_noise=EVAL_JOINT_NOISE, vel_noise=EVAL_VEL_NOISE,
-            update_norm=False, print_rewards=True,
+            update_norm=False, print_rewards=False,
             deterministic=True)
         results.append((ret, survived, final))
     return results
