@@ -72,7 +72,7 @@ FALL_HEIGHT = 0.30
 MAX_TILT_DEG = 60.0
 MAX_ABS_X = 3.5              # keep episodes on the floor
 EPISODE_SECONDS = 60
-FALL_PENALTY = 10.0          # terminal reward penalty for falling over
+FALL_PENALTY = 500.0         # terminal reward penalty for falling over (significant relative to episode returns)
 
 LEG_JOINTS = [
     "left_hip_roll", "left_hip_pitch", "left_knee",
@@ -89,7 +89,7 @@ JOINT_HALF_RANGES = np.array([0.6, 1.2, 1.0, 0.6, 1.2, 1.0], dtype=np.float64)
 LEG_KP = 60.0
 LEG_KD = 3.0
 LEG_TORQUE_LIMIT = 30.0
-WHEEL_TORQUE = 1.0
+WHEEL_TORQUE = 10
 
 ACTION_DIM = 8
 OBS_DIM = 34
@@ -105,7 +105,7 @@ EPOCHS = 4
 MINIBATCH = 512
 ROLLOUT_STEPS = 2048
 MAX_GRAD_NORM = 0.5
-REWARD_SCALE = 0.1
+# REWARD_SCALE removed - train on true returns for consistency
 
 # Training success criterion, checked on deterministic evaluation episodes.
 EVAL_SEEDS = (11, 22, 33, 44, 55)
@@ -259,9 +259,9 @@ class RobotModel:
         left_contact = min(1.0, wheel_forces[0])
         right_contact = min(1.0, wheel_forces[1])
         wheel_support = left_contact + right_contact
-        r_wheel = 3.0 * wheel_support
+        r_wheel = 1.0 * wheel_support  # Reduced from 3.0 to balance with upright reward
         if wheel_support > 1.8:
-            r_wheel += 2.0
+            r_wheel += 1.0  # Reduced bonus from 2.0
         reward += r_wheel
         # Prefer rolling over stepping
         leg_vel = d.qvel[self.leg_dof]
@@ -338,10 +338,12 @@ class PolicyNetwork(nn.Module):
         return action
 
     def sample(self, obs):
-        """Sample action from policy for training - returns (action, raw, log_prob).
+        """Sample action from policy for training - returns (action, raw, log_prob, entropy).
 
         Uses tanh-squashed Gaussian with correct log-prob:
         log_prob(tanh(u)) = log_prob_normal(u) - sum(log(1 - tanh^2(u) + eps))
+
+        Returns entropy of the unsquashed Gaussian distribution (correct for PPO entropy bonus).
         """
         mean = self.forward(obs)
         std = torch.exp(self.log_std)
@@ -350,7 +352,8 @@ class PolicyNetwork(nn.Module):
         log_prob_raw = dist.log_prob(raw).sum(-1)
         action, log_prob_correction = self._tanh_squash(raw)
         log_prob = log_prob_raw - log_prob_correction
-        return action, raw, log_prob
+        entropy = dist.entropy().sum(-1)  # Correct entropy of the Gaussian
+        return action, raw, log_prob, entropy
 
     def log_prob(self, obs, raw_actions):
         """Compute log-prob of given raw actions (for PPO update)."""
@@ -405,7 +408,8 @@ class RunningNorm:
 # ---------------------------------------------------------------------------
 
 def rollout(robot, policy, norm, rng, joint_noise=0.0, vel_noise=0.0,
-            collect=None, update_norm=True, print_rewards=False):
+            collect=None, update_norm=True, print_rewards=False,
+            deterministic=False):
     """Run one episode.
 
     Returns (episode_return, survived_seconds, final_state_dict). If
@@ -414,6 +418,8 @@ def rollout(robot, policy, norm, rng, joint_noise=0.0, vel_noise=0.0,
 
     Note: raw_action is the pre-tanh sample used for log_prob computation.
     action is the tanh-squashed action sent to the environment.
+
+    If deterministic=True, uses policy.act() for deterministic actions.
     """
     robot.reset(rng, joint_noise=joint_noise, vel_noise=vel_noise)
     # For reward term accumulation when print_rewards=True
@@ -427,11 +433,19 @@ def rollout(robot, policy, norm, rng, joint_noise=0.0, vel_noise=0.0,
 
     for _ in range(robot.episode_steps):
         obs = robot.observe(prev_action)
+        # Normalize first (using stats before this observation), then update
+        obs_t = torch.from_numpy(norm.normalize(obs)).float().unsqueeze(0).to(device)
         if update_norm:
             norm.update(obs)
-        obs_t = torch.from_numpy(norm.normalize(obs)).float().unsqueeze(0).to(device)
-        action_t, raw_t, log_prob_t = policy.sample(obs_t)
-        action = action_t.squeeze(0).cpu().numpy()
+        if deterministic:
+            action_t = policy.act(obs_t, deterministic=True)
+            action = action_t.squeeze(0).cpu().numpy()
+            raw_t = torch.zeros_like(action_t)  # placeholder for collection
+            log_prob_t = torch.zeros(1, device=device)
+            entropy_t = torch.zeros(1, device=device)
+        else:
+            action_t, raw_t, log_prob_t, entropy_t = policy.sample(obs_t)
+            action = action_t.squeeze(0).cpu().numpy()
 
         robot.apply_action(action)
         reward, r_terms = robot.step_reward(action, prev_action)
@@ -450,8 +464,8 @@ def rollout(robot, policy, norm, rng, joint_noise=0.0, vel_noise=0.0,
             next_obs = robot.observe(action)
             next_obs_t = torch.from_numpy(norm.normalize(next_obs)).float().squeeze(0).to(device)
             collect.append((obs_t.squeeze(0), raw_t.squeeze(0),
-                            log_prob_t.squeeze(0), action, reward,
-                            done, truncated, next_obs_t))
+                            log_prob_t.squeeze(0), entropy_t.squeeze(0),
+                            reward, done, truncated, next_obs_t))
 
         prev_action = action
         steps += 1
@@ -485,7 +499,8 @@ def evaluate(robot, policy, norm):
         ret, survived, final = rollout(
             robot, policy, norm, rng,
             joint_noise=EVAL_JOINT_NOISE, vel_noise=EVAL_VEL_NOISE,
-            update_norm=False, print_rewards=True)
+            update_norm=False, print_rewards=True,
+            deterministic=True)
         results.append((ret, survived, final))
     return results
 
@@ -551,6 +566,7 @@ def ppo_update(transitions, policy, value_net, policy_opt, value_opt):
     obs = torch.stack([t[0] for t in transitions]).to(device)
     raw_actions = torch.stack([t[1] for t in transitions]).to(device)
     log_probs_old = torch.stack([t[2] for t in transitions]).to(device)
+    entropies_old = torch.stack([t[3] for t in transitions]).to(device)
     rewards = torch.tensor([t[4] for t in transitions], dtype=torch.float32, device=device)
     dones = torch.tensor([t[5] for t in transitions], dtype=torch.float32, device=device)
     truncated = torch.tensor([t[6] for t in transitions], dtype=torch.float32, device=device)
@@ -559,15 +575,17 @@ def ppo_update(transitions, policy, value_net, policy_opt, value_opt):
     with torch.no_grad():
         values = value_net(obs)
         next_values = value_net(next_obs)
+        # Bootstrap through truncated states, only zero out on actual termination
         next_values = torch.where(dones.bool(), torch.zeros_like(next_values),
                                   next_values)
 
-        boundaries = (dones.bool() | truncated.bool()).float()
+        # GAE only stops on actual termination, not truncation
+        boundaries = dones.float()  # Only actual termination stops GAE
         advantages = torch.zeros_like(rewards)
         last_adv = 0.0
         for t in reversed(range(len(rewards))):
             nonterminal = 1.0 - boundaries[t]
-            delta = (REWARD_SCALE * rewards[t] + GAMMA * next_values[t]
+            delta = (rewards[t] + GAMMA * next_values[t]
                      - values[t])
             last_adv = delta + GAMMA * LAMBDA * nonterminal * last_adv
             advantages[t] = last_adv
@@ -589,9 +607,10 @@ def ppo_update(transitions, policy, value_net, policy_opt, value_opt):
             logp_old_b = log_probs_old[idx].detach()
             adv_b = advantages[idx].detach()
             ret_b = returns[idx].detach()
+            values_b = values[idx].detach()  # For value clipping
 
             log_probs = policy.log_prob(obs_b, raw_b)
-            entropy = -log_probs.mean()
+            entropy = entropies_old[idx].detach().mean()  # Use stored correct entropy
 
             ratio = torch.exp(log_probs - logp_old_b)
             surr1 = ratio * adv_b
@@ -599,15 +618,22 @@ def ppo_update(transitions, policy, value_net, policy_opt, value_opt):
             policy_loss = -torch.min(surr1, surr2).mean() - ENTROPY_COEF * entropy
 
             policy_opt.zero_grad()
-            policy_loss.backward(retain_graph=True)
+            policy_loss.backward()
             torch.nn.utils.clip_grad_norm_(policy.parameters(), MAX_GRAD_NORM)
             policy_opt.step()
 
             value_pred = value_net(obs_b)
-            value_loss = F.mse_loss(value_pred, ret_b)
+            # PPO value clipping: clip the value prediction to avoid large updates
+            # v_clipped = old_value + clamp(new_value - old_value, -CLIP_EPS, CLIP_EPS)
+            # value_loss = max(MSE(v_clipped, ret), MSE(new_value, ret)).mean()
+            value_pred_clipped = values_b + torch.clamp(
+                value_pred - values_b, -CLIP_EPS, CLIP_EPS)
+            value_loss_unclipped = F.mse_loss(value_pred, ret_b)
+            value_loss_clipped = F.mse_loss(value_pred_clipped, ret_b)
+            value_loss = torch.max(value_loss_unclipped, value_loss_clipped)
 
             value_opt.zero_grad()
-            value_loss.backward(retain_graph=True)
+            value_loss.backward()
             torch.nn.utils.clip_grad_norm_(value_net.parameters(), MAX_GRAD_NORM)
             value_opt.step()
 
@@ -770,28 +796,30 @@ def view_train(max_iters):
                 robot.reset(rng_ep, joint_noise=0.03, vel_noise=0.05)
                 prev_action = np.zeros(ACTION_DIM)
 
+                steps_this_ep = 0
                 for _ in range(robot.episode_steps):
                     if not viewer.is_running():
                         return 0
                     obs = robot.observe(prev_action)
-                    norm.update(obs)
                     obs_t = torch.from_numpy(norm.normalize(obs)).float().unsqueeze(0).to(device)
-                    action_t, raw_t, log_prob_t = policy.sample(obs_t)
+                    norm.update(obs)
+                    action_t, raw_t, log_prob_t, entropy_t = policy.sample(obs_t)
                     action = action_t.squeeze(0).cpu().numpy()
 
                     robot.apply_action(action)
                     reward, _ = robot.step_reward(action, prev_action)
 
                     done = robot.terminated()
-                    truncated = False  # will be handled at episode end
+                    steps_this_ep += 1
+                    truncated = (not done) and (steps_this_ep >= robot.episode_steps)
                     if done:
                         reward -= FALL_PENALTY
 
                     next_obs = robot.observe(action)
                     next_obs_t = torch.from_numpy(norm.normalize(next_obs)).float().squeeze(0).to(device)
                     transitions.append((obs_t.squeeze(0), raw_t.squeeze(0),
-                                        log_prob_t.squeeze(0), action, reward,
-                                        done, truncated, next_obs_t))
+                                        log_prob_t.squeeze(0), entropy_t.squeeze(0),
+                                        reward, done, truncated, next_obs_t))
 
                     prev_action = action
                     viewer.sync()
@@ -800,10 +828,7 @@ def view_train(max_iters):
                     if done:
                         break
 
-                # Mark last transition as truncated if it hit time limit
-                if transitions and not transitions[-1][5]:  # not done
-                    t = transitions[-1]
-                    transitions[-1] = (t[0], t[1], t[2], t[3], t[4], t[5], True, t[7])
+                # No need to manually mark last transition - truncated is now tracked correctly per-step
 
             transitions = transitions[:ROLLOUT_STEPS]
 
