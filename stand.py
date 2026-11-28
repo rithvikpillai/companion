@@ -61,12 +61,10 @@ CHECKPOINT_PATH = "stand_policy.pt"
 # ---------------------------------------------------------------------------
 # Task definition
 # ---------------------------------------------------------------------------
-START_HEIGHT = 0.71          # base height when the legs are straight
-CROUCH_HIP_PITCH = 0.5       # initial hip pitch (both legs)
-CROUCH_KNEE = -1.0           # initial knee angle (both legs)
-CROUCH_HEIGHT = 0.62         # base height - slightly higher to reduce initial contact forces
+START_HEIGHT = 0.65          # initial base robot height
+CROUCH_HIP_PITCH = 0.70       # initial hip pitch (both legs)
+CROUCH_KNEE = -1.5           # initial knee angle (both legs)
 
-# TARGET_HEIGHT = 0.55 
 FALL_HEIGHT = 0.30
 MAX_TILT_DEG = 60.0
 MAX_ABS_X = 3.5              # keep episodes on the floor
@@ -82,12 +80,13 @@ WHEEL_JOINTS = ["left_wheel", "right_wheel"]
 # Action -> leg target mapping: centre + half_range * action.
 # The knee centre is -0.9 so a straight knee (angle 0) is action +0.9 rather
 # than the saturated +1.0, leaving headroom for the policy to over-extend.
-JOINT_CENTERS = np.array([0.0, 0.0, -0.9, 0.0, 0.0, -0.9], dtype=np.float64)
+# Joint centers: roll=0, pitch=CROUCH_HIP_PITCH, knee=CROUCH_KNEE (symmetric)
+JOINT_CENTERS = np.array([0.0, CROUCH_HIP_PITCH, CROUCH_KNEE, 0.0, CROUCH_HIP_PITCH, CROUCH_KNEE], dtype=np.float64)
 JOINT_HALF_RANGES = np.array([0.6, 1.2, 1.0, 0.6, 1.2, 1.0], dtype=np.float64)
 LEG_KP = 60.0
 LEG_KD = 3.0
 LEG_TORQUE_LIMIT = 30.0
-WHEEL_TORQUE = 3.0
+WHEEL_TORQUE = 1.0
 
 ACTION_DIM = 8
 OBS_DIM = 34
@@ -152,7 +151,7 @@ class RobotModel:
         self.total_mass = float(np.sum(self.model.body_mass))
         self.force_scale = self.total_mass * 9.81 / 2.0
 
-    def reset(self, rng=None, joint_noise=0.0, vel_noise=0.0, start_fraction=0.0):
+    def reset(self, rng=None, joint_noise=0.0, vel_noise=0.0):
         """Reset the robot.
 
         `start_fraction` interpolates the initial pose: 0.0 is the deep
@@ -161,16 +160,29 @@ class RobotModel:
         having to survive an immediate launch out of the crouch.
         """
         m, d = self.model, self.data
-        s = float(np.clip(start_fraction, 0.0, 1.0))
+        # start_fraction is no longer used - fixed starting pose
         mj.mj_resetData(m, d)
-        d.qpos[2] = CROUCH_HEIGHT + s * (START_HEIGHT - CROUCH_HEIGHT)
-        d.qpos[self.leg_qpos[1]] = CROUCH_HIP_PITCH * (1.0 - s)
-        d.qpos[self.leg_qpos[2]] = CROUCH_KNEE * (1.0 - s)
-        d.qpos[self.leg_qpos[4]] = CROUCH_HIP_PITCH * (1.0 - s)
-        d.qpos[self.leg_qpos[5]] = CROUCH_KNEE * (1.0 - s)
-        if rng is not None and (joint_noise or vel_noise):
-            d.qpos[self.leg_qpos] += joint_noise * rng.standard_normal(6)
-            d.qvel[:] += vel_noise * rng.standard_normal(self.model.nv)
+        d.qpos[2] = START_HEIGHT  # fixed starting height
+                # Set all leg joints to starting positions
+        d.qpos[self.leg_qpos[0]] = 0.0  # left_hip_roll
+        d.qpos[self.leg_qpos[1]] = CROUCH_HIP_PITCH  # left_hip_pitch
+        d.qpos[self.leg_qpos[2]] = CROUCH_KNEE  # left_knee
+        d.qpos[self.leg_qpos[3]] = 0.0  # right_hip_roll
+        d.qpos[self.leg_qpos[4]] = CROUCH_HIP_PITCH  # right_hip_pitch
+        d.qpos[self.leg_qpos[5]] = CROUCH_KNEE  # right_knee
+        if rng is not None:
+            # Apply random height delta within hardcoded limits
+            d.qpos[2] += rng.uniform(-0.05, 0.05)  # +/- 5cm height variation
+
+            # Apply random joint deltas with per-joint hardcoded limits
+            # Order: left_hip_roll, left_hip_pitch, left_knee, right_hip_roll, right_hip_pitch, right_knee
+            joint_limits = np.array([0.1, 0.1, 0.2, 0.1, 0.1, 0.2], dtype=np.float64)  # radians
+            for idx, limit in enumerate(joint_limits):
+                d.qpos[self.leg_qpos[idx]] += rng.uniform(-limit, limit)
+
+            # Apply velocity noise if requested
+            if vel_noise:
+                d.qvel[:] += vel_noise * rng.standard_normal(self.model.nv)
         mj.mj_forward(m, d)
 
     def gravity_body(self):
@@ -360,8 +372,7 @@ def rollout(robot, policy, norm, rng, joint_noise=0.0, vel_noise=0.0,
     `collect` is a list, the (obs, action, log_prob, value, reward, done,
     next_value) transition tuples are appended to it.
     """
-    robot.reset(rng, joint_noise=joint_noise, vel_noise=vel_noise,
-                start_fraction=start_fraction)
+    robot.reset(rng, joint_noise=joint_noise, vel_noise=vel_noise)
     prev_action = np.zeros(ACTION_DIM)
     total = 0.0
     steps = 0
@@ -681,8 +692,7 @@ def view_train(max_iters):
                 start_fraction = lo + (1.0 - lo) * float(rng.random())
 
                 # Manual rollout with viewer sync at each step
-                robot.reset(rng_ep, joint_noise=0.03, vel_noise=0.05,
-                            start_fraction=start_fraction)
+                robot.reset(rng_ep, joint_noise=0.03, vel_noise=0.05)
                 prev_action = np.zeros(ACTION_DIM)
 
                 for _ in range(robot.episode_steps):
