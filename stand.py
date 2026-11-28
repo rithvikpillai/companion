@@ -40,6 +40,7 @@ Run it with:
 
     python stand.py              # train (headless) until the criterion is met
     python stand.py --viewer     # replay the trained policy in the viewer
+    python stand.py --view_training  # watch training live (see failures & resets)
 """
 
 import argparse
@@ -69,7 +70,7 @@ TARGET_HEIGHT = 0.71
 FALL_HEIGHT = 0.30
 MAX_TILT_DEG = 60.0
 MAX_ABS_X = 3.5              # keep episodes on the floor
-EPISODE_SECONDS = 4.0
+EPISODE_SECONDS = 100
 FALL_PENALTY = 10.0          # terminal reward penalty for falling over
 
 LEG_JOINTS = [
@@ -106,7 +107,7 @@ REWARD_SCALE = 0.1
 
 # Training success criterion, checked on deterministic evaluation episodes.
 EVAL_SEEDS = (11, 22, 33, 44, 55)
-EVAL_EVERY = 5
+EVAL_EVERY = 1
 EVAL_JOINT_NOISE = 0.02
 EVAL_VEL_NOISE = 0.05
 
@@ -594,17 +595,169 @@ def run_viewer():
                 time.sleep(max(0.0, robot.dt - (time.perf_counter() - step_start)))
 
 
+def run_view_training(max_iters):
+    """Run training with live visualization in the viewer."""
+    import torch
+    import time
+
+    torch.set_num_threads(max(1, torch.get_num_threads()))
+    robot = RobotModel()
+    policy = PolicyNetwork()
+    value_net = ValueNetwork()
+    policy_opt = torch.optim.Adam(policy.parameters(), lr=POLICY_LR)
+    value_opt = torch.optim.Adam(value_net.parameters(), lr=VALUE_LR)
+
+    rng = np.random.default_rng(0)
+    norm = RunningNorm()
+
+    best_return = -1e18
+    start = time.time()
+    print(f"training PPO with live view: rollout={ROLLOUT_STEPS} steps, episode="
+          f"{EPISODE_SECONDS:.1f}s, max {max_iters} iterations", flush=True)
+
+    with mujoco.viewer.launch_passive(robot.model, robot.data,
+                                      show_left_ui=True, show_right_ui=True) as viewer:
+        viewer.cam.azimuth = 135
+        viewer.cam.elevation = -15
+        viewer.cam.distance = 5.0
+
+        for it in range(max_iters):
+            if not viewer.is_running():
+                break
+
+            # --- collect a rollout batch -------------------------------------
+            if it < 25:
+                lo = 0.85
+            elif it < 55:
+                lo = 0.40
+            else:
+                lo = 0.0
+            transitions = []
+            while len(transitions) < ROLLOUT_STEPS:
+                if not viewer.is_running():
+                    return 0
+                rng_ep = np.random.default_rng(int(rng.integers(1 << 30)))
+                start_fraction = lo + (1.0 - lo) * float(rng.random())
+                ret, survived, final = rollout(robot, policy, norm, rng_ep,
+                                              joint_noise=0.03, vel_noise=0.05,
+                                              start_fraction=start_fraction,
+                                              collect=transitions)
+                # Visualize the episode end state briefly
+                print(f"  it={it} rollout episode: survived={survived:.1f}s z={final['z']:.3f} tilt={final['tilt']:.1f}°")
+                viewer.sync()
+                time.sleep(0.1)  # Brief pause to see the result
+
+            transitions = transitions[:ROLLOUT_STEPS]
+
+            # --- PPO update (same as train) ---
+            obs = torch.stack([t[0] for t in transitions])
+            raw_actions = torch.stack([t[1] for t in transitions])
+            log_probs_old = torch.stack([t[2] for t in transitions])
+            rewards = torch.tensor([t[4] for t in transitions], dtype=torch.float32)
+            dones = torch.tensor([t[5] for t in transitions], dtype=torch.float32)
+            truncated = torch.tensor([t[6] for t in transitions], dtype=torch.float32)
+            next_obs = torch.stack([t[7] for t in transitions])
+
+            with torch.no_grad():
+                values = value_net(obs)
+                next_values = value_net(next_obs)
+                next_values = torch.where(dones.bool(), torch.zeros_like(next_values),
+                                          next_values)
+
+                boundaries = (dones.bool() | truncated.bool()).float()
+                advantages = torch.zeros_like(rewards)
+                last_adv = 0.0
+                for t in reversed(range(len(rewards))):
+                    nonterminal = 1.0 - boundaries[t]
+                    delta = (REWARD_SCALE * rewards[t] + GAMMA * next_values[t]
+                             - values[t])
+                    last_adv = delta + GAMMA * LAMBDA * nonterminal * last_adv
+                    advantages[t] = last_adv
+                returns = advantages + values
+
+            advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+
+            n = len(transitions)
+            for _epoch in range(EPOCHS):
+                perm = torch.randperm(n)
+                for start_i in range(0, n, MINIBATCH):
+                    idx = perm[start_i:start_i + MINIBATCH]
+                    mean = policy(obs[idx])
+                    std = torch.exp(policy.log_std)
+                    dist = torch.distributions.Normal(mean, std)
+                    log_probs = dist.log_prob(raw_actions[idx]).sum(-1)
+                    entropy = dist.entropy().sum(-1).mean()
+
+                    ratio = torch.exp(log_probs - log_probs_old[idx])
+                    surr1 = ratio * advantages[idx]
+                    surr2 = torch.clamp(ratio, 1.0 - CLIP_EPS, 1.0 + CLIP_EPS) * advantages[idx]
+                    policy_loss = -torch.min(surr1, surr2).mean() - ENTROPY_COEF * entropy
+
+                    policy_opt.zero_grad()
+                    policy_loss.backward()
+                    torch.nn.utils.clip_grad_norm_(policy.parameters(), MAX_GRAD_NORM)
+                    policy_opt.step()
+
+                    value_pred = value_net(obs[idx])
+                    value_loss = F.mse_loss(value_pred, returns[idx])
+
+                    value_opt.zero_grad()
+                    value_loss.backward()
+                    torch.nn.utils.clip_grad_norm_(value_net.parameters(), MAX_GRAD_NORM)
+                    value_opt.step()
+
+            # --- evaluation / stopping criterion ------------------------------
+            if it % EVAL_EVERY == 0:
+                results = evaluate(robot, policy, norm)
+                mean_return = float(np.mean([r[0] for r in results]))
+                mean_survived = float(np.mean([r[1] for r in results]))
+                mean_z = float(np.mean([r[2]["z"] for r in results]))
+                mean_tilt = float(np.mean([r[2]["tilt"] for r in results]))
+
+                if mean_return > best_return:
+                    best_return = mean_return
+                    save_checkpoint(CHECKPOINT_PATH, policy, norm,
+                                    {"iteration": it, "success": False})
+
+                print(f"it {it:3d}  eval_return={mean_return:8.1f}  "
+                      f"survived={mean_survived:4.2f}s  z={mean_z:.3f}  "
+                      f"tilt={mean_tilt:5.1f}  best={best_return:8.1f}  "
+                      f"elapsed={time.time() - start:5.1f}s", flush=True)
+
+                if is_success(results):
+                    print(f"SUCCESS at iteration {it}: the policy stands for the "
+                          f"full {EPISODE_SECONDS:.1f}s episode in all eval runs.",
+                          flush=True)
+                    save_checkpoint(CHECKPOINT_PATH, policy, norm,
+                                    {"iteration": it, "success": True})
+                    # Show success in viewer for a bit
+                    for _ in range(100):
+                        if not viewer.is_running():
+                            break
+                        viewer.sync()
+                        time.sleep(0.05)
+                    return 0
+
+    print(f"stopped after {max_iters} iterations without meeting the success "
+          f"criterion; the best policy is saved in {CHECKPOINT_PATH}.", flush=True)
+    return 1
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--viewer", action="store_true",
                         help="replay the trained policy in the MuJoCo viewer")
-    parser.add_argument("--iters", type=int, default=200,
-                        help="maximum PPO iterations (default 200)")
+    parser.add_argument("--view_training", action="store_true",
+                        help="watch training live in the MuJoCo viewer (see failures & resets)")
+    parser.add_argument("--iters", type=int, default=500,
+                        help="maximum PPO iterations (default 500)")
     args = parser.parse_args()
 
     if args.viewer:
         run_viewer()
         return 0
+    if args.view_training:
+        return run_view_training(args.iters)
     return train(args.iters)
 
 
