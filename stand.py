@@ -66,11 +66,11 @@ CROUCH_HIP_PITCH = 0.9       # initial hip pitch (both legs)
 CROUCH_KNEE = -1.8           # initial knee angle (both legs)
 CROUCH_HEIGHT = 0.483        # base height that puts the wheels on the floor
 
-TARGET_HEIGHT = 0.71
+TARGET_HEIGHT = 0.55 
 FALL_HEIGHT = 0.30
 MAX_TILT_DEG = 60.0
 MAX_ABS_X = 3.5              # keep episodes on the floor
-EPISODE_SECONDS = 100
+EPISODE_SECONDS = 60
 FALL_PENALTY = 10.0          # terminal reward penalty for falling over
 
 LEG_JOINTS = [
@@ -96,20 +96,20 @@ OBS_DIM = 34
 GAMMA = 0.995
 LAMBDA = 0.95
 CLIP_EPS = 0.2
-POLICY_LR = 3e-4
-VALUE_LR = 1e-3
-ENTROPY_COEF = 0.001
-EPOCHS = 8
-MINIBATCH = 256
-ROLLOUT_STEPS = 4096
+POLICY_LR = 5e-4
+VALUE_LR = 2e-3
+ENTROPY_COEF = 0.005
+EPOCHS = 4
+MINIBATCH = 512
+ROLLOUT_STEPS = 2048
 MAX_GRAD_NORM = 0.5
 REWARD_SCALE = 0.1
 
 # Training success criterion, checked on deterministic evaluation episodes.
 EVAL_SEEDS = (11, 22, 33, 44, 55)
-EVAL_EVERY = 1
-EVAL_JOINT_NOISE = 0.02
-EVAL_VEL_NOISE = 0.05
+EVAL_EVERY = 5
+EVAL_JOINT_NOISE = 0.03
+EVAL_VEL_NOISE = 0.1
 
 
 # ---------------------------------------------------------------------------
@@ -552,7 +552,7 @@ def train(max_iters):
 # Viewer replay
 # ---------------------------------------------------------------------------
 
-def run_viewer():
+def view_result():
     robot = RobotModel()
     policy, norm = load_checkpoint(CHECKPOINT_PATH)
 
@@ -595,7 +595,7 @@ def run_viewer():
                 time.sleep(max(0.0, robot.dt - (time.perf_counter() - step_start)))
 
 
-def run_view_training(max_iters):
+def view_train(max_iters):
     """Run training with live visualization in the viewer."""
     import torch
     import time
@@ -621,6 +621,8 @@ def run_view_training(max_iters):
         viewer.cam.elevation = -15
         viewer.cam.distance = 5.0
 
+        # For continuous visualization, run episodes and sync viewer each step
+        # We'll collect transitions in batches but visualize continuously
         for it in range(max_iters):
             if not viewer.is_running():
                 break
@@ -638,18 +640,51 @@ def run_view_training(max_iters):
                     return 0
                 rng_ep = np.random.default_rng(int(rng.integers(1 << 30)))
                 start_fraction = lo + (1.0 - lo) * float(rng.random())
-                ret, survived, final = rollout(robot, policy, norm, rng_ep,
-                                              joint_noise=0.03, vel_noise=0.05,
-                                              start_fraction=start_fraction,
-                                              collect=transitions)
-                # Visualize the episode end state briefly
-                print(f"  it={it} rollout episode: survived={survived:.1f}s z={final['z']:.3f} tilt={final['tilt']:.1f}°")
-                viewer.sync()
-                time.sleep(0.1)  # Brief pause to see the result
+
+                # Manual rollout with viewer sync at each step
+                robot.reset(rng_ep, joint_noise=0.03, vel_noise=0.05,
+                            start_fraction=start_fraction)
+                prev_action = np.zeros(ACTION_DIM)
+
+                for _ in range(robot.episode_steps):
+                    if not viewer.is_running():
+                        return 0
+                    obs = robot.observe(prev_action)
+                    norm.update(obs)
+                    obs_t = torch.from_numpy(norm.normalize(obs)).float().unsqueeze(0)
+                    action_t, raw_t, log_prob_t = policy.act(obs_t)
+                    action = action_t.squeeze(0).numpy()
+
+                    robot.apply_action(action)
+                    reward = robot.step_reward(action, prev_action)
+
+                    done = robot.terminated()
+                    truncated = False  # will be handled at episode end
+                    if done:
+                        reward -= FALL_PENALTY
+
+                    next_obs = robot.observe(action)
+                    next_obs_t = torch.from_numpy(norm.normalize(next_obs)).float().squeeze(0)
+                    transitions.append((obs_t.squeeze(0), raw_t.squeeze(0),
+                                        log_prob_t.squeeze(0), action, reward,
+                                        done, truncated, next_obs_t))
+
+                    prev_action = action
+                    viewer.sync()
+                    if len(transitions) >= ROLLOUT_STEPS:
+                        break
+                    if done:
+                        break
+
+                # Mark last transition as truncated if it hit time limit
+                if transitions and not transitions[-1][5]:  # not done
+                    t = transitions[-1]
+                    transitions[-1] = (t[0], t[1], t[2], t[3], t[4], t[5], True, t[7])
 
             transitions = transitions[:ROLLOUT_STEPS]
 
             # --- PPO update (same as train) ---
+            # Keep viewer responsive during training
             obs = torch.stack([t[0] for t in transitions])
             raw_actions = torch.stack([t[1] for t in transitions])
             log_probs_old = torch.stack([t[2] for t in transitions])
@@ -678,9 +713,12 @@ def run_view_training(max_iters):
             advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
 
             n = len(transitions)
-            for _epoch in range(EPOCHS):
+            for epoch in range(EPOCHS):
                 perm = torch.randperm(n)
                 for start_i in range(0, n, MINIBATCH):
+                    # Keep viewer alive during training
+                    if start_i % (MINIBATCH * 2) == 0:
+                        viewer.sync()
                     idx = perm[start_i:start_i + MINIBATCH]
                     mean = policy(obs[idx])
                     std = torch.exp(policy.log_std)
@@ -745,19 +783,19 @@ def run_view_training(max_iters):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--viewer", action="store_true",
+    parser.add_argument("--view_result", action="store_true",
                         help="replay the trained policy in the MuJoCo viewer")
-    parser.add_argument("--view_training", action="store_true",
+    parser.add_argument("--view_train", action="store_true",
                         help="watch training live in the MuJoCo viewer (see failures & resets)")
     parser.add_argument("--iters", type=int, default=500,
                         help="maximum PPO iterations (default 500)")
     args = parser.parse_args()
 
-    if args.viewer:
-        run_viewer()
+    if args.view_result:
+        view_result()
         return 0
-    if args.view_training:
-        return run_view_training(args.iters)
+    if args.view_train:
+        return view_train(args.iters)
     return train(args.iters)
 
 
