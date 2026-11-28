@@ -64,7 +64,7 @@ CHECKPOINT_PATH = "stand_policy.pt"
 START_HEIGHT = 0.71          # base height when the legs are straight
 CROUCH_HIP_PITCH = 0.9       # initial hip pitch (both legs)
 CROUCH_KNEE = -1.8           # initial knee angle (both legs)
-CROUCH_HEIGHT = 0.483        # base height that puts the wheels on the floor
+CROUCH_HEIGHT = 0.55         # base height - slightly higher to reduce initial contact forces
 
 TARGET_HEIGHT = 0.55 
 FALL_HEIGHT = 0.30
@@ -97,8 +97,8 @@ GAMMA = 0.995
 LAMBDA = 0.95
 CLIP_EPS = 0.2
 POLICY_LR = 5e-4
-VALUE_LR = 2e-3
-ENTROPY_COEF = 0.005
+VALUE_LR = 1e-3
+ENTROPY_COEF = 0.01
 EPOCHS = 4
 MINIBATCH = 512
 ROLLOUT_STEPS = 2048
@@ -134,6 +134,7 @@ class RobotModel:
     """Precomputed ids/addresses for the scene."""
 
     def __init__(self, path=SCENE_PATH):
+        self.prev_z = 0.0  # Initialize previous height for reward calculation
         self.model = mj.MjModel.from_xml_path(path)
         self.data = mj.MjData(self.model)
         self.dt = float(self.model.opt.timestep)
@@ -226,23 +227,31 @@ class RobotModel:
         gravity = self.gravity_body()
         vx, vy, vz = (float(v) for v in d.qvel[0:3])
         wx, wy, wz = (float(v) for v in d.qvel[3:6])
+        height_err = z - TARGET_HEIGHT
         reward = 1.0
-        # Strong bonus for being at standing height; a small linear term
-        # keeps a gradient through the crouch, but standing dominates.
-        reward += 6.0 * math.exp(-((z - TARGET_HEIGHT) / 0.10) ** 2)
-        reward += 0.5 * z / TARGET_HEIGHT
-        reward -= 3.0 * (gravity[0] ** 2 + gravity[1] ** 2)
-        reward -= 0.05 * (vx ** 2 + vy ** 2) + 0.05 * vz ** 2
-        reward -= 0.01 * (wx ** 2 + wy ** 2 + wz ** 2)
-        reward -= 0.02 * float(d.qpos[0]) ** 2
-        reward -= 1e-5 * float(np.sum(d.ctrl ** 2))
-        reward -= 0.01 * float(np.sum((action - prev_action) ** 2))
+        # Target crouch height
+        reward += 8.0 * math.exp(-(height_err / 0.15) ** 2)
+        # Approach target from far away
+        prev_height_err = abs(self.prev_z - TARGET_HEIGHT)
+        curr_height_err = abs(z - TARGET_HEIGHT)
+        reward += 3.0 * (prev_height_err - curr_height_err)
+        # Upright body
+        reward -= 3.0 * (gravity[0]**2 + gravity[1]**2)
+        # Penalize motion
+        reward -= 0.05 * (vx**2 + vy**2)
+        reward -= 0.10 * (vz**2)
+        # Penalize rotation
+        reward -= 0.01 * (wx**2 + wy**2 + wz**2)
+        # Control effort
+        reward -= 1e-5 * float(np.sum(d.ctrl**2))
+        # Smooth actions
+        reward -= 0.01 * float(np.sum((action - prev_action)**2))
         return reward
 
     def terminated(self):
         d = self.data
         return (d.qpos[2] < FALL_HEIGHT or self.tilt_deg() > MAX_TILT_DEG
-                or abs(d.qpos[0]) > MAX_ABS_X)
+                or abs(d.qpos[0]) > MAX_ABS_X or abs(d.qpos[2] - TARGET_HEIGHT) > 0.25)
 
 
 # ---------------------------------------------------------------------------
@@ -386,7 +395,7 @@ def is_success(results):
     for _, survived, final in results:
         if survived < EPISODE_SECONDS - 1e-6:
             return False
-        if final["z"] < 0.68 or final["tilt"] > 15.0:
+        if final["z"] < TARGET_HEIGHT or final["tilt"] > 15.0:
             return False
     return True
 
@@ -440,10 +449,12 @@ def train(max_iters):
         # --- collect a rollout batch -------------------------------------
         # Curriculum: first learn to balance from standing, then gradually
         # introduce crouched starts so the policy also learns to rise.
-        if it < 25:
+        if it < 50:
             lo = 0.85
-        elif it < 55:
-            lo = 0.40
+        elif it < 150:
+            lo = 0.60
+        elif it < 300:
+            lo = 0.30
         else:
             lo = 0.0
         transitions = []
@@ -628,10 +639,12 @@ def view_train(max_iters):
                 break
 
             # --- collect a rollout batch -------------------------------------
-            if it < 25:
+            if it < 50:
                 lo = 0.85
-            elif it < 55:
-                lo = 0.40
+            elif it < 150:
+                lo = 0.60
+            elif it < 300:
+                lo = 0.30
             else:
                 lo = 0.0
             transitions = []
