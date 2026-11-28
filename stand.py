@@ -834,8 +834,8 @@ def main():
                         help="replay the trained policy in the MuJoCo viewer")
     parser.add_argument("--view_train", action="store_true",
                         help="watch training live in the MuJoCo viewer (see failures & resets)")
-    parser.add_argument("--iters", type=int, default=500,
-                        help="maximum PPO iterations (default 500)")
+    parser.add_argument("--iters", type=int, default=200,
+                        help="maximum PPO iterations (default 200)")
     args = parser.parse_args()
 
     if args.view_result:
