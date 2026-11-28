@@ -549,6 +549,8 @@ def load_checkpoint(path):
 def create_robot_and_networks():
     """Create robot, policy/value networks, optimizers, rng, and norm."""
     robot = RobotModel()
+    # Initialize robot to proper starting pose (crouch) instead of zeros
+    robot.reset(rng=None)
     policy = PolicyNetwork().to(device)
     value_net = ValueNetwork().to(device)
     policy_opt = torch.optim.Adam(policy.parameters(), lr=POLICY_LR)
