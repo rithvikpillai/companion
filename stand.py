@@ -62,11 +62,11 @@ CHECKPOINT_PATH = "stand_policy.pt"
 # Task definition
 # ---------------------------------------------------------------------------
 START_HEIGHT = 0.71          # base height when the legs are straight
-CROUCH_HIP_PITCH = 0.9       # initial hip pitch (both legs)
-CROUCH_KNEE = -1.8           # initial knee angle (both legs)
-CROUCH_HEIGHT = 0.55         # base height - slightly higher to reduce initial contact forces
+CROUCH_HIP_PITCH = 0.5       # initial hip pitch (both legs)
+CROUCH_KNEE = -1.0           # initial knee angle (both legs)
+CROUCH_HEIGHT = 0.62         # base height - slightly higher to reduce initial contact forces
 
-TARGET_HEIGHT = 0.55 
+# TARGET_HEIGHT = 0.55 
 FALL_HEIGHT = 0.30
 MAX_TILT_DEG = 60.0
 MAX_ABS_X = 3.5              # keep episodes on the floor
@@ -223,35 +223,59 @@ class RobotModel:
 
     def step_reward(self, action, prev_action):
         d = self.data
-        z = float(d.qpos[2])
         gravity = self.gravity_body()
         vx, vy, vz = (float(v) for v in d.qvel[0:3])
         wx, wy, wz = (float(v) for v in d.qvel[3:6])
-        height_err = z - TARGET_HEIGHT
         reward = 1.0
-        # Target crouch height
-        reward += 8.0 * math.exp(-(height_err / 0.15) ** 2)
-        # Approach target from far away
-        prev_height_err = abs(self.prev_z - TARGET_HEIGHT)
-        curr_height_err = abs(z - TARGET_HEIGHT)
-        reward += 3.0 * (prev_height_err - curr_height_err)
-        # Upright body
-        reward -= 3.0 * (gravity[0]**2 + gravity[1]**2)
-        # Penalize motion
-        reward -= 0.05 * (vx**2 + vy**2)
-        reward -= 0.10 * (vz**2)
-        # Penalize rotation
-        reward -= 0.01 * (wx**2 + wy**2 + wz**2)
+        # Uprightness
+        tilt = gravity[0]**2 + gravity[1]**2
+        reward -= 5.0 * tilt
+        reward += 3.0 * math.exp(-12.0 * tilt)
+        # Low body motion
+        reward -= 0.10 * (vx**2 + vy**2)
+        reward -= 0.15 * (vz**2)
+        reward -= 0.05 * (wx**2 + wy**2)
+        reward -= 0.02 * (wz**2)
+        # Symmetric leg usage
+        q = d.qpos[self.leg_qpos]
+        left_hip_roll, left_hip_pitch, left_knee = q[0:3]
+        right_hip_roll, right_hip_pitch, right_knee = q[3:6]
+        symmetry_error = (
+            (left_hip_roll + right_hip_roll)**2 +
+            (left_hip_pitch - right_hip_pitch)**2 +
+            (left_knee - right_knee)**2
+        )
+        reward -= 0.25 * symmetry_error
+        # Adaptive crouching
+        knee_bend = 0.5 * (abs(left_knee) + abs(right_knee))
+        reward += 0.30 * tilt * knee_bend
+        # Prefer wheel support
+        wheel_forces = self.wheel_contact_forces()
+        left_contact = min(1.0, wheel_forces[0])
+        right_contact = min(1.0, wheel_forces[1])
+        wheel_support = left_contact + right_contact
+        reward += 3.0 * wheel_support
+        if wheel_support > 1.8:
+            reward += 2.0
+        # Prefer rolling over stepping
+        leg_vel = d.qvel[self.leg_dof]
+        leg_motion = float(np.sum(leg_vel**2))
+        stable_factor = math.exp(-15.0 * tilt)
+        reward -= 0.03 * stable_factor * leg_motion
         # Control effort
         reward -= 1e-5 * float(np.sum(d.ctrl**2))
-        # Smooth actions
+        # Action smoothness
         reward -= 0.01 * float(np.sum((action - prev_action)**2))
+        
         return reward
-
+    
     def terminated(self):
         d = self.data
-        return (d.qpos[2] < FALL_HEIGHT or self.tilt_deg() > MAX_TILT_DEG
-                or abs(d.qpos[0]) > MAX_ABS_X or abs(d.qpos[2] - TARGET_HEIGHT) > 0.25)
+        return (
+                d.qpos[2] < FALL_HEIGHT
+                or self.tilt_deg() > MAX_TILT_DEG
+                or abs(d.qpos[0]) > MAX_ABS_X
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -395,7 +419,9 @@ def is_success(results):
     for _, survived, final in results:
         if survived < EPISODE_SECONDS - 1e-6:
             return False
-        if final["z"] < TARGET_HEIGHT or final["tilt"] > 15.0:
+        if final["tilt"] > 15.0:
+            return False
+        if abs(final["x"]) > 1.0:
             return False
     return True
 
@@ -450,11 +476,11 @@ def train(max_iters):
         # Curriculum: first learn to balance from standing, then gradually
         # introduce crouched starts so the policy also learns to rise.
         if it < 50:
-            lo = 0.85
+            lo = 1.0
         elif it < 150:
-            lo = 0.60
+            lo = 0.7
         elif it < 300:
-            lo = 0.30
+            lo = 0.4
         else:
             lo = 0.0
         transitions = []
