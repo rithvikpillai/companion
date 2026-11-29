@@ -70,7 +70,7 @@ SCENE_PATH = "scene.xml"
 
 LOG_BUFFER = []        # accumulates all log lines for the current run
 RUN_DIR = None         # timestamped run directory under weights/
-SAVE_EVERY = 10        # save weights + logs every N iterations
+SAVE_EVERY = 100        # save weights + logs every N iterations
 
 
 def log_print(*args, **kwargs):

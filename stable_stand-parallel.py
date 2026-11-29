@@ -104,7 +104,7 @@ EVAL_VEL_NOISE = 0.2
 # Logging / run directory
 LOG_BUFFER = []
 RUN_DIR = None
-SAVE_EVERY = 10
+SAVE_EVERY = 100
 
 # ---------------------------------------------------------------------------
 # Logging / run directory
