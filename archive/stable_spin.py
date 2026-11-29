@@ -127,9 +127,9 @@ CROUCH_KNEE = -1.5           # initial knee angle (both legs)
 
 FALL_HEIGHT = 0.30
 MAX_TILT_DEG = 60.0
-MAX_ABS_X = 3.5              # keep episodes on the floor
+MAX_ABS_X = 0.5              # keep episodes on the floor
 EPISODE_SECONDS = 60
-FALL_PENALTY = 500.0         # terminal reward penalty for falling over (significant relative to episode returns)
+FALL_PENALTY = 5.0         # terminal reward penalty for falling over (significant relative to episode returns)
 
 LEG_JOINTS = [
     "left_hip_roll", "left_hip_pitch", "left_knee",
@@ -211,7 +211,15 @@ class RobotModel:
         self.force_scale = self.total_mass * 9.81 / 2.0
 
     def reset(self, rng=None, joint_noise=0.0, vel_noise=0.0):
-        """Reset the robot to deep crouch starting pose."""
+        """Reset the robot to deep crouch starting pose.
+
+        Per-DOF initialization:
+          - base height    = START_HEIGHT
+          - hip roll (L/R) = 0
+          - hip pitch (L/R) = CROUCH_HIP_PITCH
+          - knee (L/R)      = CROUCH_KNEE
+          - wheel velocity  = 0
+        """
         m, d = self.model, self.data
         mj.mj_resetData(m, d)
         d.qpos[2] = START_HEIGHT  # fixed starting height
@@ -222,6 +230,8 @@ class RobotModel:
         d.qpos[self.leg_qpos[3]] = 0.0  # right_hip_roll
         d.qpos[self.leg_qpos[4]] = CROUCH_HIP_PITCH  # right_hip_pitch
         d.qpos[self.leg_qpos[5]] = CROUCH_KNEE  # right_knee
+        # Wheel velocities start at zero
+        d.qvel[self.wheel_dof] = 0.0
         if rng is not None:
             # Apply random height delta: +/- 5cm height variation
             d.qpos[2] += rng.uniform(-0.05, 0.05)
@@ -735,28 +745,174 @@ def evaluate_and_check_success(robot, policy, norm, it, best_return, start_time)
 
     Returns (is_success, best_return, eval_results).
     """
+    global _eval_prev, _best_episode_return
+
     results = evaluate(robot, policy, norm)
-    mean_return = float(np.mean([r[0] for r in results]))
-    mean_survived = float(np.mean([r[1] for r in results]))
-    mean_z = float(np.mean([r[2]["z"] for r in results]))
-    mean_tilt = float(np.mean([r[2]["tilt"] for r in results]))
+    n_eval = len(results)
+
+    # Aggregate across eval seeds
+    returns = [r[0] for r in results]
+    survived = [r[1] for r in results]
+    finals = [r[2] for r in results]
+    ep_terms_list = [r[3] for r in results]
+
+    mean_return = float(np.mean(returns))
+    best_episode_return = float(np.max(returns))
+    if best_episode_return > _best_episode_return:
+        _best_episode_return = best_episode_return
+    mean_survived = float(np.mean(survived))
+    mean_len = float(np.mean([f["steps"] for f in finals]))
+    mean_z = float(np.mean([f["z"] for f in finals]))
+    mean_min_z = float(np.mean([f["min_z"] for f in finals]))
+    mean_tilt = float(np.mean([f["tilt"] for f in finals]))
+    mean_x = float(np.mean([f["x"] for f in finals]))
+    mean_max_vel = float(np.mean([f["max_lin_vel"] for f in finals]))
+    mean_ctrl = float(np.mean([f["mean_ctrl_effort"] for f in finals]))
+
+    # Count falls (episodes that terminated early)
+    n_falls = sum(1 for s in survived if s < EPISODE_SECONDS - 1e-6)
 
     if mean_return > best_return:
         best_return = mean_return
-        save_checkpoint(CHECKPOINT_PATH, policy, norm,
-                        {"iteration": it, "success": False})
+        save_current_checkpoint(policy, norm, it, best_return, success=False)
 
-    print(f"it {it:3d}  eval_return={mean_return:8.1f}  "
-          f"survived={mean_survived:4.2f}s  z={mean_z:.3f}  "
-          f"tilt={mean_tilt:5.1f}  best={best_return:8.1f}  "
-          f"elapsed={time.time() - start_time:5.1f}s", flush=True)
+    # ---- Header line ----
+    prev_ret = _eval_prev["mean_return"] if _eval_prev else None
+    prev_surv = _eval_prev["mean_survived"] if _eval_prev else None
+    ret_delta = _delta_str(mean_return, prev_ret)
+    surv_delta = _delta_str(mean_survived, prev_surv)
+    log_print(f"Iter {it:3d} | Eval {mean_return:9.0f} {ret_delta} | "
+          f"Best {best_return:9.0f} | Survival {mean_survived:5.2f}s {surv_delta}")
+    log_print("═" * 77)
+
+    # ---- TRAIN table ----
+    log_print("TRAIN")
+    log_print(f"{'Metric':32s} {'Current':>12s} {'Δ Prev':>10s} {'Best':>12s}")
+    log_print("─" * 77)
+
+    best_return_disp = best_return if best_return > -1e17 else float("nan")
+    log_print(f"{'Mean Return':32s} {mean_return:>12.0f} {_delta_str(mean_return, prev_ret):>10s} "
+          f"{best_return_disp:>12.0f}")
+    log_print(f"{'Best Episode Return':32s} {best_episode_return:>12.0f} {'    --':>10s} "
+          f"{_best_episode_return:>12.0f}")
+    prev_mean_len = _eval_prev["mean_len"] if _eval_prev else None
+    best_mean_len = _eval_prev.get("best_mean_len", float("nan")) if _eval_prev else float("nan")
+    log_print(f"{'Mean Length':32s} {mean_len:>10.0f} stp {_delta_str(mean_len, prev_mean_len):>9s} "
+          f"{best_mean_len:>12.0f}")
+    log_print(f"{'Episodes / Rollout':32s} {n_eval:>12d}")
+    log_print("")
+
+    # ---- REWARD BREAKDOWN ----
+    # Aggregate reward terms across eval episodes (per-step averages)
+    reward_sum = {
+        'base': 0.0, 'upright': 0.0, 'motion': 0.0, 'symmetry': 0.0, 'crouch': 0.0,
+        'wheel': 0.0, 'leg_motion': 0.0, 'ctrl': 0.0, 'smooth': 0.0
+    }
+    total_steps = 0
+    for ep_terms in ep_terms_list:
+        total_steps += ep_terms['base']
+        for k in reward_sum:
+            if k != 'base':
+                reward_sum[k] += ep_terms[k]
+
+    # Previous reward terms for delta
+    prev_terms = _eval_prev["reward_terms"] if _eval_prev else None
+
+    def _term_value(term):
+        return reward_sum[term] / total_steps if total_steps > 0 else 0.0
+
+    def _term_delta(term):
+        if prev_terms is None or total_steps == 0:
+            return "    --"
+        prev_val = prev_terms.get(term, 0.0)
+        prev_steps = prev_terms.get("__steps__", 0)
+        prev_val = prev_val / prev_steps if prev_steps > 0 else 0.0
+        return _delta_str(_term_value(term), prev_val)
+
+    def _term_contrib(term):
+        val = _term_value(term)
+        total_abs = sum(abs(_term_value(t)) for t in reward_sum if t != 'base')
+        if total_abs == 0:
+            return 0.0
+        return abs(val) / total_abs * 100.0
+
+    log_print("REWARD BREAKDOWN (avg / step)")
+    log_print(f"{'Term':32s} {'Value':>12s} {'Δ Prev':>10s} {'Contribution':>13s}")
+    log_print("─" * 77)
+    term_order = ['motion', 'symmetry', 'leg_motion', 'upright', 'ctrl', 'smooth', 'wheel']
+    for term in term_order:
+        val = _term_value(term)
+        log_print(f"{term:32s} {val:>12.2f} {_term_delta(term):>10s} {_term_contrib(term):>12.1f}%")
+    log_print("")
+
+    # ---- TASK PERFORMANCE ----
+    log_print("TASK PERFORMANCE")
+    log_print(f"{'Metric':32s} {'Current':>12s} {'Δ Prev':>10s} {'Best':>12s}")
+    log_print("─" * 77)
+    prev_mean_x = _eval_prev["mean_x"] if _eval_prev else None
+    prev_max_vel = _eval_prev["mean_max_vel"] if _eval_prev else None
+    log_print(f"{'Distance':32s} {abs(mean_x):>10.2f} m {_delta_str(abs(mean_x), prev_mean_x):>9s} "
+          f"{_eval_prev.get('best_dist', float('nan')) if _eval_prev else float('nan'):>10.2f} m")
+    log_print(f"{'Avg Forward Speed':32s} {mean_max_vel:>10.2f} m/s {_delta_str(mean_max_vel, prev_max_vel):>9s} "
+          f"{_eval_prev.get('best_max_vel', float('nan')) if _eval_prev else float('nan'):>10.2f} m/s")
+    log_print(f"{'Survival':32s} {mean_survived:>10.2f} s {surv_delta:>10s} "
+          f"{_eval_prev.get('best_survived', float('nan')) if _eval_prev else float('nan'):>10.2f} s")
+    log_print(f"{'Falls':32s} {n_falls:>12d}")
+    log_print("")
+
+    # ---- PHYSICS ----
+    log_print("PHYSICS")
+    log_print(f"{'Metric':32s} {'Current':>12s} {'Δ Prev':>10s} {'Best':>12s}")
+    log_print("─" * 77)
+    prev_mean_z = _eval_prev["mean_z"] if _eval_prev else None
+    prev_mean_tilt = _eval_prev["mean_tilt"] if _eval_prev else None
+    log_print(f"{'Height (z)':32s} {mean_z:>10.3f} {_delta_str(mean_z, prev_mean_z):>10s} "
+          f"{_eval_prev.get('best_z', float('nan')) if _eval_prev else float('nan'):>10.3f}")
+    log_print(f"{'Avg Tilt':32s} {mean_tilt:>8.1f}° {_delta_str(mean_tilt, prev_mean_tilt):>9s} "
+          f"{_eval_prev.get('best_tilt', float('nan')) if _eval_prev else float('nan'):>10.1f}°")
+    max_tilt_eval = max(f["tilt"] for f in finals)
+    log_print(f"{'Max Tilt':32s} {max_tilt_eval:>8.1f}°")
+    log_print("")
+
+    # ---- ENERGY & CONTROL ----
+    log_print("ENERGY & CONTROL")
+    log_print(f"{'Metric':32s} {'Current':>12s} {'Δ Prev':>10s} {'Best':>12s}")
+    log_print("─" * 77)
+    ctrl_cost = mean_ctrl
+    prev_ctrl = _eval_prev["mean_ctrl"] if _eval_prev else None
+    log_print(f"{'Control Cost':32s} {ctrl_cost:>10.2f} {_delta_str(ctrl_cost, prev_ctrl):>10s} "
+          f"{_eval_prev.get('best_ctrl', float('nan')) if _eval_prev else float('nan'):>10.2f}")
+    log_print("")
+
+    # ---- Save prev state for next eval ----
+    _eval_prev = {
+        "mean_return": mean_return,
+        "mean_survived": mean_survived,
+        "mean_len": mean_len,
+        "mean_x": abs(mean_x),
+        "mean_max_vel": mean_max_vel,
+        "mean_z": mean_z,
+        "mean_tilt": mean_tilt,
+        "mean_ctrl": mean_ctrl,
+        "best_dist": abs(mean_x),
+        "best_max_vel": mean_max_vel,
+        "best_survived": mean_survived,
+        "best_z": mean_z,
+        "best_tilt": mean_tilt,
+        "best_ctrl": ctrl_cost,
+        "best_mean_len": mean_len,
+        "reward_terms": {**{k: reward_sum[k] for k in reward_sum}, "__steps__": total_steps},
+    }
+
+    # ---- Periodic save every SAVE_EVERY iterations ----
+    if it > 0 and it % SAVE_EVERY == 0:
+        save_run_weights(policy, norm, it, best_return)
+        save_run_log(it)
 
     if is_success(results):
-        print(f"SUCCESS at iteration {it}: the policy stands for the "
-              f"full {EPISODE_SECONDS:.1f}s episode in all eval runs.",
-              flush=True)
-        save_checkpoint(CHECKPOINT_PATH, policy, norm,
-                        {"iteration": it, "success": True})
+        log_print(f"SUCCESS at iteration {it}: the policy stands for the "
+              f"full {EPISODE_SECONDS:.1f}s episode in all eval runs.")
+        save_current_checkpoint(policy, norm, it, best_return, success=True)
         return True, best_return, results
 
     return False, best_return, results

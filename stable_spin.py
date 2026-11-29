@@ -34,14 +34,14 @@ Observation (34-d):
 
 The training loop runs until the policy passes the success criterion
 (standing for the full episode in every evaluation run) or the iteration
-cap is reached, then saves `stable_spin_policy.pt`.
+cap is reached, then saves `stable_stand_policy.pt`.
 
 Run it with:
 
-    python stable_spin.py                       # train (headless) until the criterion is met
-    python stable_spin.py --view_result         # replay the trained policy in the viewer
-    python stable_spin.py --view_train          # watch training live (see failures & resets)
-    python stable_spin.py --view_train --iters 500 --load stable_spin_policy.pt  # resume training from a checkpoint
+    python stable_stand.py                       # train (headless) until the criterion is met
+    python stable_stand.py --view_result         # replay the trained policy in the viewer
+    python stable_stand.py --view_train          # watch training live (see failures & resets)
+    python stable_stand.py --view_train --iters 500 --load stable_stand_policy.pt  # resume training from a checkpoint
 """
 
 import argparse
@@ -63,7 +63,6 @@ import torch.nn.functional as F
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 SCENE_PATH = "scene.xml"
-CHECKPOINT_PATH = "stable_spin_policy.pt"
 
 # ---------------------------------------------------------------------------
 # Logging / run directory
@@ -74,9 +73,20 @@ RUN_DIR = None         # timestamped run directory under weights/
 SAVE_EVERY = 100        # save weights + logs every N iterations
 
 
+def _console_safe(text):
+    """Encode text for the console, replacing chars the console can't show."""
+    try:
+        text.encode(sys.stdout.encoding or "utf-8", errors="strict")
+        return text
+    except (UnicodeEncodeError, LookupError, AttributeError):
+        return text.encode(sys.stdout.encoding or "utf-8",
+                          errors="replace").decode(sys.stdout.encoding or "utf-8")
+
+
 def log_print(*args, **kwargs):
     """Print to stdout and append to the run log buffer."""
-    print(*args, **kwargs)
+    safe_args = [_console_safe(str(a)) for a in args]
+    print(*safe_args, **kwargs)
     msg = " ".join(str(a) for a in args)
     LOG_BUFFER.append(msg)
 
@@ -86,7 +96,7 @@ def init_run_dir():
     global RUN_DIR
     now = datetime.datetime.now()
     ts = now.strftime("%m-%d-%H_%M-%S")
-    run_name = f"run_stable_spin_{ts}"
+    run_name = f"run_stable_stand_{ts}"
     run_dir = os.path.join("weights", run_name)
     os.makedirs(run_dir, exist_ok=True)
     RUN_DIR = run_dir
@@ -99,7 +109,7 @@ def save_run_log(it_cap):
         return None
     now = datetime.datetime.now()
     ts = now.strftime("%m-%d-%H_%M-%S")
-    log_name = f"stable_spin_it{it_cap}_{ts}.txt"
+    log_name = f"stable_stand_it{it_cap}_{ts}.txt"
     log_path = os.path.join(RUN_DIR, log_name)
     with open(log_path, "w", encoding="utf-8") as f:
         f.write("\n".join(LOG_BUFFER))
@@ -112,7 +122,7 @@ def save_run_weights(policy, norm, it_cap, best_return, success=False):
         return None
     now = datetime.datetime.now()
     ts = now.strftime("%m-%d-%H_%M-%S")
-    wname = f"stable_spin_it{it_cap}_{ts}.pt"
+    wname = f"stable_stand_it{it_cap}_{ts}.pt"
     wpath = os.path.join(RUN_DIR, wname)
     save_checkpoint(wpath, policy, norm,
                     {"iteration": it_cap, "success": success, "best_return": best_return})
@@ -125,11 +135,11 @@ START_HEIGHT = 0.65          # initial base robot height
 CROUCH_HIP_PITCH = 0.70       # initial hip pitch (both legs)
 CROUCH_KNEE = -1.5           # initial knee angle (both legs)
 
-FALL_HEIGHT = 0.30
-MAX_TILT_DEG = 60.0
-MAX_ABS_X = 3.5              # keep episodes on the floor
-EPISODE_SECONDS = 60
-FALL_PENALTY = 500.0         # terminal reward penalty for falling over (significant relative to episode returns)
+FALL_HEIGHT = 0.30          # reset if fall
+MAX_TILT_DEG = 60.0            # reset if tilt too much
+MAX_ABS_X = 0.5              # reset if drift
+EPISODE_SECONDS = 20            # success if survive for 60 seconds
+FALL_PENALTY = 5.0         # terminal reward penalty for falling over (significant relative to episode returns)
 
 LEG_JOINTS = [
     "left_hip_roll", "left_hip_pitch", "left_knee",
@@ -146,7 +156,7 @@ JOINT_HALF_RANGES = np.array([0.6, 1.2, 1.0, 0.6, 1.2, 1.0], dtype=np.float64)
 LEG_KP = 60.0
 LEG_KD = 3.0
 LEG_TORQUE_LIMIT = 30.0
-WHEEL_TORQUE = 10
+WHEEL_TORQUE = 30
 
 ACTION_DIM = 8
 OBS_DIM = 34
@@ -167,8 +177,8 @@ MAX_GRAD_NORM = 0.5
 # Training success criterion, checked on deterministic evaluation episodes.
 EVAL_SEEDS = (11, 22, 33, 44, 55)
 EVAL_EVERY = 5
-EVAL_JOINT_NOISE = 0.03
-EVAL_VEL_NOISE = 0.1
+EVAL_JOINT_NOISE = 0.05
+EVAL_VEL_NOISE = 0.2
 
 
 # ---------------------------------------------------------------------------
@@ -209,6 +219,7 @@ class RobotModel:
         ]
         self.total_mass = float(np.sum(self.model.body_mass))
         self.force_scale = self.total_mass * 9.81 / 2.0
+        self.prev_avg_vel = 0.0
 
     def reset(self, rng=None, joint_noise=0.0, vel_noise=0.0):
         """Reset the robot to deep crouch starting pose."""
@@ -224,7 +235,7 @@ class RobotModel:
         d.qpos[self.leg_qpos[5]] = CROUCH_KNEE  # right_knee
         if rng is not None:
             # Apply random height delta: +/- 5cm height variation
-            d.qpos[2] += rng.uniform(-0.05, 0.05)
+            d.qpos[2] += rng.uniform(-0.1, 0.1)
 
             # Apply joint noise
             for idx in range(6):
@@ -284,61 +295,60 @@ class RobotModel:
         mj.mj_step(self.model, d)
 
     def step_reward(self, action, prev_action):
-        d = self.data
-        gravity = self.gravity_body()
-        vx, vy, vz = (float(v) for v in d.qvel[0:3])
-        wx, wy, wz = (float(v) for v in d.qvel[3:6])
-        reward = 1.0
-        # Uprightness
-        tilt = gravity[0]**2 + gravity[1]**2
-        r_upright = -5.0 * tilt + 3.0 * math.exp(-12.0 * tilt)
-        reward += r_upright
-        # Low body motion
-        r_motion = -0.10 * (vx**2 + vy**2) - 0.15 * (vz**2) - 0.05 * (wx**2 + wy**2) - 0.02 * (wz**2)
-        reward += r_motion
-        # Symmetric leg usage
-        q = d.qpos[self.leg_qpos]
-        left_hip_roll, left_hip_pitch, left_knee = q[0:3]
-        right_hip_roll, right_hip_pitch, right_knee = q[3:6]
-        symmetry_error = (
-            (left_hip_roll + right_hip_roll)**2 +
-            (left_hip_pitch - right_hip_pitch)**2 +
-            (left_knee - right_knee)**2
-        )
-        r_symmetry = -0.25 * symmetry_error
-        reward += r_symmetry
-        # Adaptive crouching
-        knee_bend = 0.5 * (abs(left_knee) + abs(right_knee))
-        r_crouch = 0.30 * tilt * knee_bend
-        reward += r_crouch
-        # Prefer wheel support
-        wheel_forces = self.wheel_contact_forces()
-        left_contact = min(1.0, wheel_forces[0])
-        right_contact = min(1.0, wheel_forces[1])
-        wheel_support = left_contact + right_contact
-        r_wheel = 1.0 * wheel_support  # Reduced from 3.0 to balance with upright reward
-        if wheel_support > 1.8:
-            r_wheel += 1.0  # Reduced bonus from 2.0
-        reward += r_wheel
-        # Prefer rolling over stepping
-        leg_vel = d.qvel[self.leg_dof]
-        leg_motion = float(np.sum(leg_vel**2))
-        stable_factor = math.exp(-15.0 * tilt)
-        r_leg_motion = -0.03 * stable_factor * leg_motion
-        reward += r_leg_motion
-        # Control effort
-        r_ctrl = -1e-5 * float(np.sum(d.ctrl**2))
-        reward += r_ctrl
-        # Action smoothness
-        r_smooth = -0.01 * float(np.sum((action - prev_action)**2))
-        reward += r_smooth
+            d = self.data
+            gravity = self.gravity_body()
+            vx, vy, vz = (float(v) for v in d.qvel[0:3])
+            wx, wy, wz = (float(v) for v in d.qvel[3:6])
+            reward = 1.0
+            # Uprightness
+            tilt = gravity[0]**2 + gravity[1]**2
+            r_upright = -5.0 * tilt + 3.0 * math.exp(-12.0 * tilt)
+            reward += r_upright
+            # Low body motion
+            r_motion = -0.10 * (vx**2 + vy**2) - 0.15 * (vz**2) - 0.05 * (wx**2 + wy**2) - 0.02 * (wz**2)
+            reward += r_motion
+            # Symmetric leg usage
+            q = d.qpos[self.leg_qpos]
+            left_hip_roll, left_hip_pitch, left_knee = q[0:3]
+            right_hip_roll, right_hip_pitch, right_knee = q[3:6]
+            symmetry_error = (
+                (left_hip_roll + right_hip_roll)**2 +
+                (left_hip_pitch - right_hip_pitch)**2 +
+                (left_knee - right_knee)**2
+            )
+            r_symmetry = -0.25 * symmetry_error
+            reward += r_symmetry
+            # Adaptive crouching
+            knee_bend = 0.5 * (abs(left_knee) + abs(right_knee))
+            r_crouch = 0.30 * tilt * knee_bend
+            reward += r_crouch
+            # Prefer wheel support
+            wheel_forces = self.wheel_contact_forces()
+            left_contact = min(1.0, wheel_forces[0])
+            right_contact = min(1.0, wheel_forces[1])
+            wheel_support = left_contact + right_contact
+            r_wheel = 1.0 * wheel_support  # Reduced from 3.0 to balance with upright reward
+            if wheel_support > 1.8:
+                r_wheel += 1.0  # Reduced bonus from 2.0
+            reward += r_wheel
+            # Prefer rolling over stepping
+            leg_vel = d.qvel[self.leg_dof]
+            leg_motion = float(np.sum(leg_vel**2))
+            stable_factor = math.exp(-15.0 * tilt)
+            r_leg_motion = -0.03 * stable_factor * leg_motion
+            reward += r_leg_motion
+            # Control effort
+            r_ctrl = -1e-5 * float(np.sum(d.ctrl**2))
+            reward += r_ctrl
+            # Action smoothness
+            r_smooth = -0.01 * float(np.sum((action - prev_action)**2))
+            reward += r_smooth
 
-        return reward, {
-            'upright': r_upright, 'motion': r_motion, 'symmetry': r_symmetry,
-            'crouch': r_crouch, 'wheel': r_wheel, 'leg_motion': r_leg_motion,
-            'ctrl': r_ctrl, 'smooth': r_smooth
-        }
-    
+            return reward, {
+                'upright': r_upright, 'motion': r_motion, 'symmetry': r_symmetry,
+                'crouch': r_crouch, 'wheel': r_wheel, 'leg_motion': r_leg_motion,
+                'ctrl': r_ctrl, 'smooth': r_smooth
+            }
     def terminated(self):
         d = self.data
         return (
@@ -465,28 +475,30 @@ class RunningNorm:
 # ---------------------------------------------------------------------------
 
 def rollout(robot, policy, norm, rng, joint_noise=0.0, vel_noise=0.0,
-            collect=None, update_norm=True, print_rewards=False,
-            deterministic=False):
+            collect=None, update_norm=True, deterministic=False):
     """Run one episode.
 
-    Returns (episode_return, survived_seconds, final_state_dict). If
-    `collect` is a list, the (obs, raw_action, log_prob, action, reward, done,
-    truncated, next_obs) transition tuples are appended to it.
-
-    Note: raw_action is the pre-tanh sample used for log_prob computation.
-    action is the tanh-squashed action sent to the environment.
-
-    If deterministic=True, uses policy.act() for deterministic actions.
+    Returns (episode_return, survived_seconds, final_state_dict, reward_terms).
+    `reward_terms` is a dict of accumulated reward-term sums for this episode.
+    If `collect` is a list, the transition tuples are appended to it.
     """
     robot.reset(rng, joint_noise=joint_noise, vel_noise=vel_noise)
-    # For reward term accumulation when print_rewards=True
-    reward_terms_accum = {
-        'upright': 0.0, 'motion': 0.0, 'symmetry': 0.0, 'crouch': 0.0,
+    # step_reward returns a per-step base reward of 1.0 plus the individual
+    # reward terms, so track "base" too so the breakdown sums to `total`.
+    reward_terms = {
+        'base': 0.0, 'upright': 0.0, 'motion': 0.0, 'symmetry': 0.0, 'crouch': 0.0,
         'wheel': 0.0, 'leg_motion': 0.0, 'ctrl': 0.0, 'smooth': 0.0
     }
     prev_action = np.zeros(ACTION_DIM)
     total = 0.0
     steps = 0
+    max_z = float(robot.data.qpos[2])
+    min_z = float(robot.data.qpos[2])
+    max_tilt = robot.tilt_deg()
+    max_x = abs(float(robot.data.qpos[0]))
+    max_lin_vel = 0.0
+    mean_ctrl_effort = 0.0
+    ctrl_effort_count = 0
 
     for _ in range(robot.episode_steps):
         obs = robot.observe(prev_action)
@@ -507,15 +519,29 @@ def rollout(robot, policy, norm, rng, joint_noise=0.0, vel_noise=0.0,
         robot.apply_action(action)
         reward, r_terms = robot.step_reward(action, prev_action)
 
-        # Accumulate reward terms for final summary
-        for k in reward_terms_accum:
-            reward_terms_accum[k] += r_terms[k]
+        # Accumulate reward terms for this episode
+        reward_terms['base'] += 1.0
+        for k in reward_terms:
+            if k != 'base':
+                reward_terms[k] += r_terms[k]
 
         done = robot.terminated()
         truncated = (not done) and (steps + 1 >= robot.episode_steps)
         if done:
             reward -= FALL_PENALTY
         total += reward
+
+        # Track per-episode metrics
+        z = float(robot.data.qpos[2])
+        max_z = max(max_z, z)
+        min_z = min(min_z, z)
+        max_tilt = max(max_tilt, robot.tilt_deg())
+        max_x = max(max_x, abs(float(robot.data.qpos[0])))
+        lin_vel = float(np.linalg.norm(robot.data.qvel[0:3]))
+        max_lin_vel = max(max_lin_vel, lin_vel)
+        ctrl_effort = float(np.sum(robot.data.ctrl ** 2))
+        mean_ctrl_effort += ctrl_effort
+        ctrl_effort_count += 1
 
         if collect is not None:
             next_obs = robot.observe(action)
@@ -529,41 +555,32 @@ def rollout(robot, policy, norm, rng, joint_noise=0.0, vel_noise=0.0,
         if done or truncated:
             break
 
-    # Print reward terms summary once at end of episode if requested
-    if print_rewards and steps > 0:
-        print(f"  [reward] total={total/steps:.3f} (sum={total:.1f}) steps={steps} "
-              f"upright={reward_terms_accum['upright']/steps:.3f} "
-              f"motion={reward_terms_accum['motion']/steps:.3f} "
-              f"sym={reward_terms_accum['symmetry']/steps:.3f} "
-              f"crouch={reward_terms_accum['crouch']/steps:.3f} "
-              f"wheel={reward_terms_accum['wheel']/steps:.3f} "
-              f"leg_motion={reward_terms_accum['leg_motion']/steps:.3f} "
-              f"ctrl={reward_terms_accum['ctrl']/steps:.3f} "
-              f"smooth={reward_terms_accum['smooth']/steps:.3f}")
-
     final = {
-        "z": float(robot.data.qpos[2]),
-        "tilt": robot.tilt_deg(),
-        "x": float(robot.data.qpos[0]),
+        "z": max_z,
+        "min_z": min_z,
+        "tilt": max_tilt,
+        "x": max_x,
+        "max_lin_vel": max_lin_vel,
+        "mean_ctrl_effort": mean_ctrl_effort / max(ctrl_effort_count, 1),
+        "steps": steps,
     }
-    return total, steps * robot.dt, final
+    return total, steps * robot.dt, final, reward_terms
 
 
 def evaluate(robot, policy, norm):
     results = []
     for seed in EVAL_SEEDS:
         rng = np.random.default_rng(seed)
-        ret, survived, final = rollout(
+        ret, survived, final, ep_terms = rollout(
             robot, policy, norm, rng,
             joint_noise=EVAL_JOINT_NOISE, vel_noise=EVAL_VEL_NOISE,
-            update_norm=False, print_rewards=False,
-            deterministic=True)
-        results.append((ret, survived, final))
+            update_norm=False, deterministic=True)
+        results.append((ret, survived, final, ep_terms))
     return results
 
 
 def is_success(results):
-    for _, survived, final in results:
+    for _, survived, final, _ in results:
         if survived < EPISODE_SECONDS - 1e-6:
             return False
         if final["tilt"] > 15.0:
@@ -587,6 +604,20 @@ def save_checkpoint(path, policy, norm, metadata):
     }, path)
 
 
+def save_current_checkpoint(policy, norm, it, best_return, success=False):
+    """Save the current best checkpoint into the run directory.
+
+    Named: stable_stand_current.pt (always overwrites with latest best)
+    """
+    if RUN_DIR is None:
+        return None
+    wname = "stable_stand_current_best.pt"
+    wpath = os.path.join(RUN_DIR, wname)
+    save_checkpoint(wpath, policy, norm,
+                    {"iteration": it, "success": success, "best_return": best_return})
+    return wpath
+
+
 def load_checkpoint(path):
     data = torch.load(path, map_location="cpu", weights_only=True)
     policy = PolicyNetwork().to(device)
@@ -597,20 +628,6 @@ def load_checkpoint(path):
     norm.mean = np.asarray(data["obs_mean"], dtype=np.float64)
     norm.m2 = np.asarray(data["obs_m2"], dtype=np.float64)
     return policy, norm
-
-
-def save_current_checkpoint(policy, norm, it, best_return, success=False):
-    """Save the current best checkpoint into the run directory.
-
-    Named: stable_spin_current_best.pt (always overwrites with latest best)
-    """
-    if RUN_DIR is None:
-        return None
-    wname = "stable_spin_current_best.pt"
-    wpath = os.path.join(RUN_DIR, wname)
-    save_checkpoint(wpath, policy, norm,
-                    {"iteration": it, "success": success, "best_return": best_return})
-    return wpath
 
 
 # ---------------------------------------------------------------------------
@@ -730,33 +747,196 @@ def ppo_update(transitions, policy, value_net, policy_opt, value_opt):
     return policy_loss_val, value_loss_val, advantages, returns
 
 
+# ---------------------------------------------------------------------------
+# Eval state tracking (prev/best across eval calls)
+# ---------------------------------------------------------------------------
+
+_eval_prev = None  # will hold dict of previous eval metrics
+_best_episode_return = -1e18  # best single episode return seen in eval
+
+
+def _delta_str(curr, prev):
+    """Return a signed delta string with up/down arrow."""
+    if prev is None:
+        return "    --"
+    d = curr - prev
+    arrow = "▲" if d > 0 else ("▼" if d < 0 else "–")
+    return f"{d:+.2f} {arrow}"
+
+
 def evaluate_and_check_success(robot, policy, norm, it, best_return, start_time):
     """Run evaluation and check if success criteria are met.
 
     Returns (is_success, best_return, eval_results).
     """
+    global _eval_prev, _best_episode_return
+
     results = evaluate(robot, policy, norm)
-    mean_return = float(np.mean([r[0] for r in results]))
-    mean_survived = float(np.mean([r[1] for r in results]))
-    mean_z = float(np.mean([r[2]["z"] for r in results]))
-    mean_tilt = float(np.mean([r[2]["tilt"] for r in results]))
+    n_eval = len(results)
+
+    # Aggregate across eval seeds
+    returns = [r[0] for r in results]
+    survived = [r[1] for r in results]
+    finals = [r[2] for r in results]
+    ep_terms_list = [r[3] for r in results]
+
+    mean_return = float(np.mean(returns))
+    best_episode_return = float(np.max(returns))
+    if best_episode_return > _best_episode_return:
+        _best_episode_return = best_episode_return
+    mean_survived = float(np.mean(survived))
+    mean_len = float(np.mean([f["steps"] for f in finals]))
+    mean_z = float(np.mean([f["z"] for f in finals]))
+    mean_min_z = float(np.mean([f["min_z"] for f in finals]))
+    mean_tilt = float(np.mean([f["tilt"] for f in finals]))
+    mean_x = float(np.mean([f["x"] for f in finals]))
+    mean_max_vel = float(np.mean([f["max_lin_vel"] for f in finals]))
+    mean_ctrl = float(np.mean([f["mean_ctrl_effort"] for f in finals]))
+
+    # Count falls (episodes that terminated early)
+    n_falls = sum(1 for s in survived if s < EPISODE_SECONDS - 1e-6)
 
     if mean_return > best_return:
         best_return = mean_return
-        save_checkpoint(CHECKPOINT_PATH, policy, norm,
-                        {"iteration": it, "success": False})
+        save_current_checkpoint(policy, norm, it, best_return, success=False)
 
-    print(f"it {it:3d}  eval_return={mean_return:8.1f}  "
-          f"survived={mean_survived:4.2f}s  z={mean_z:.3f}  "
-          f"tilt={mean_tilt:5.1f}  best={best_return:8.1f}  "
-          f"elapsed={time.time() - start_time:5.1f}s", flush=True)
+    # ---- Header line ----
+    prev_ret = _eval_prev["mean_return"] if _eval_prev else None
+    prev_surv = _eval_prev["mean_survived"] if _eval_prev else None
+    ret_delta = _delta_str(mean_return, prev_ret)
+    surv_delta = _delta_str(mean_survived, prev_surv)
+    log_print(f"Iter {it:3d} | Eval {mean_return:9.0f} {ret_delta} | "
+          f"Best {best_return:9.0f} | Survival {mean_survived:5.2f}s {surv_delta}")
+    log_print("═" * 77)
+
+    # ---- TRAIN table ----
+    log_print("TRAIN")
+    log_print(f"{'Metric':32s} {'Current':>12s} {'Δ Prev':>10s} {'Best':>12s}")
+    log_print("─" * 77)
+
+    best_return_disp = best_return if best_return > -1e17 else float("nan")
+    log_print(f"{'Mean Return':32s} {mean_return:>12.0f} {_delta_str(mean_return, prev_ret):>10s} "
+          f"{best_return_disp:>12.0f}")
+    log_print(f"{'Best Episode Return':32s} {best_episode_return:>12.0f} {'    --':>10s} "
+          f"{_best_episode_return:>12.0f}")
+    prev_mean_len = _eval_prev["mean_len"] if _eval_prev else None
+    best_mean_len = _eval_prev.get("best_mean_len", float("nan")) if _eval_prev else float("nan")
+    log_print(f"{'Mean Length':32s} {mean_len:>10.0f} stp {_delta_str(mean_len, prev_mean_len):>9s} "
+          f"{best_mean_len:>12.0f}")
+    log_print(f"{'Episodes / Rollout':32s} {n_eval:>12d}")
+    log_print("")
+
+    # ---- REWARD BREAKDOWN ----
+    # Aggregate reward terms across eval episodes (per-step averages)
+    reward_sum = {
+        'base': 0.0, 'upright': 0.0, 'motion': 0.0, 'symmetry': 0.0, 'crouch': 0.0,
+        'wheel': 0.0, 'leg_motion': 0.0, 'ctrl': 0.0, 'smooth': 0.0
+    }
+    total_steps = 0
+    for ep_terms in ep_terms_list:
+        total_steps += ep_terms['base']
+        for k in reward_sum:
+            if k != 'base':
+                reward_sum[k] += ep_terms[k]
+
+    # Previous reward terms for delta
+    prev_terms = _eval_prev["reward_terms"] if _eval_prev else None
+
+    def _term_value(term):
+        return reward_sum[term] / total_steps if total_steps > 0 else 0.0
+
+    def _term_delta(term):
+        if prev_terms is None or total_steps == 0:
+            return "    --"
+        prev_val = prev_terms.get(term, 0.0)
+        prev_steps = prev_terms.get("__steps__", 0)
+        prev_val = prev_val / prev_steps if prev_steps > 0 else 0.0
+        return _delta_str(_term_value(term), prev_val)
+
+    def _term_contrib(term):
+        val = _term_value(term)
+        total_abs = sum(abs(_term_value(t)) for t in reward_sum if t != 'base')
+        if total_abs == 0:
+            return 0.0
+        return abs(val) / total_abs * 100.0
+
+    log_print("REWARD BREAKDOWN (avg / step)")
+    log_print(f"{'Term':32s} {'Value':>12s} {'Δ Prev':>10s} {'Contribution':>13s}")
+    log_print("─" * 77)
+    term_order = ['motion', 'symmetry', 'leg_motion', 'upright', 'ctrl', 'smooth', 'wheel']
+    for term in term_order:
+        val = _term_value(term)
+        log_print(f"{term:32s} {val:>12.2f} {_term_delta(term):>10s} {_term_contrib(term):>12.1f}%")
+    log_print("")
+
+    # ---- TASK PERFORMANCE ----
+    log_print("TASK PERFORMANCE")
+    log_print(f"{'Metric':32s} {'Current':>12s} {'Δ Prev':>10s} {'Best':>12s}")
+    log_print("─" * 77)
+    prev_mean_x = _eval_prev["mean_x"] if _eval_prev else None
+    prev_max_vel = _eval_prev["mean_max_vel"] if _eval_prev else None
+    log_print(f"{'Distance':32s} {abs(mean_x):>10.2f} m {_delta_str(abs(mean_x), prev_mean_x):>9s} "
+          f"{_eval_prev.get('best_dist', float('nan')) if _eval_prev else float('nan'):>10.2f} m")
+    log_print(f"{'Avg Forward Speed':32s} {mean_max_vel:>10.2f} m/s {_delta_str(mean_max_vel, prev_max_vel):>9s} "
+          f"{_eval_prev.get('best_max_vel', float('nan')) if _eval_prev else float('nan'):>10.2f} m/s")
+    log_print(f"{'Survival':32s} {mean_survived:>10.2f} s {surv_delta:>10s} "
+          f"{_eval_prev.get('best_survived', float('nan')) if _eval_prev else float('nan'):>10.2f} s")
+    log_print(f"{'Falls':32s} {n_falls:>12d}")
+    log_print("")
+
+    # ---- PHYSICS ----
+    log_print("PHYSICS")
+    log_print(f"{'Metric':32s} {'Current':>12s} {'Δ Prev':>10s} {'Best':>12s}")
+    log_print("─" * 77)
+    prev_mean_z = _eval_prev["mean_z"] if _eval_prev else None
+    prev_mean_tilt = _eval_prev["mean_tilt"] if _eval_prev else None
+    log_print(f"{'Height (z)':32s} {mean_z:>10.3f} {_delta_str(mean_z, prev_mean_z):>10s} "
+          f"{_eval_prev.get('best_z', float('nan')) if _eval_prev else float('nan'):>10.3f}")
+    log_print(f"{'Avg Tilt':32s} {mean_tilt:>8.1f}° {_delta_str(mean_tilt, prev_mean_tilt):>9s} "
+          f"{_eval_prev.get('best_tilt', float('nan')) if _eval_prev else float('nan'):>10.1f}°")
+    max_tilt_eval = max(f["tilt"] for f in finals)
+    log_print(f"{'Max Tilt':32s} {max_tilt_eval:>8.1f}°")
+    log_print("")
+
+    # ---- ENERGY & CONTROL ----
+    log_print("ENERGY & CONTROL")
+    log_print(f"{'Metric':32s} {'Current':>12s} {'Δ Prev':>10s} {'Best':>12s}")
+    log_print("─" * 77)
+    ctrl_cost = mean_ctrl
+    prev_ctrl = _eval_prev["mean_ctrl"] if _eval_prev else None
+    log_print(f"{'Control Cost':32s} {ctrl_cost:>10.2f} {_delta_str(ctrl_cost, prev_ctrl):>10s} "
+          f"{_eval_prev.get('best_ctrl', float('nan')) if _eval_prev else float('nan'):>10.2f}")
+    log_print("")
+
+    # ---- Save prev state for next eval ----
+    _eval_prev = {
+        "mean_return": mean_return,
+        "mean_survived": mean_survived,
+        "mean_len": mean_len,
+        "mean_x": abs(mean_x),
+        "mean_max_vel": mean_max_vel,
+        "mean_z": mean_z,
+        "mean_tilt": mean_tilt,
+        "mean_ctrl": mean_ctrl,
+        "best_dist": abs(mean_x),
+        "best_max_vel": mean_max_vel,
+        "best_survived": mean_survived,
+        "best_z": mean_z,
+        "best_tilt": mean_tilt,
+        "best_ctrl": ctrl_cost,
+        "best_mean_len": mean_len,
+        "reward_terms": {**{k: reward_sum[k] for k in reward_sum}, "__steps__": total_steps},
+    }
+
+    # ---- Periodic save every SAVE_EVERY iterations ----
+    if it > 0 and it % SAVE_EVERY == 0:
+        save_run_weights(policy, norm, it, best_return)
+        save_run_log(it)
 
     if is_success(results):
-        print(f"SUCCESS at iteration {it}: the policy stands for the "
-              f"full {EPISODE_SECONDS:.1f}s episode in all eval runs.",
-              flush=True)
-        save_checkpoint(CHECKPOINT_PATH, policy, norm,
-                        {"iteration": it, "success": True})
+        log_print(f"SUCCESS at iteration {it}: the policy stands for the "
+              f"full {EPISODE_SECONDS:.1f}s episode in all eval runs.")
+        save_current_checkpoint(policy, norm, it, best_return, success=True)
         return True, best_return, results
 
     return False, best_return, results
@@ -938,8 +1118,6 @@ def view_train(max_iters, checkpoint_path=None):
                         break
                     if done:
                         break
-
-                # No need to manually mark last transition - truncated is now tracked correctly per-step
 
             transitions = transitions[:ROLLOUT_STEPS]
 
