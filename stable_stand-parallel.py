@@ -1,16 +1,16 @@
-"""Stand-up controller: vectorized PPO over 512 parallel MuJoCo environments.
+"""Stand-up controller: vectorized PPO over parallel MuJoCo environments.
 
 Vectorized architecture:
 
-    NUM_ENVS = 512 independent MuJoCo simulations, each running the same
-    shared policy/value network on the GPU.
+    NUM_ENVS independent MuJoCo simulations, each running the same shared
+    policy/value network.
 
-    ROLLOUT_HORIZON = 64 steps per update -> 512 * 64 = 32768 samples/update.
+    ROLLOUT_HORIZON = 64 steps per rollout -> NUM_ENVS * 64 samples/update.
 
 A single shared PPO policy consumes batched observations (N, 34) and emits
-batched actions (N, 8). Rollouts are stored as [T, N, ...] tensors on the GPU,
-advantages are computed with vectorized GAE over [T, N], and PPO minibatch
-updates reshape to (T*N, ...) so the existing clipped-PPO logic carries over.
+batched actions (N, 8). Rollouts are stored as [T, N, ...] tensors, advantages
+are computed with vectorized GAE over [T, N], and PPO minibatch updates reshape
+to (T*N, ...) so the existing clipped-PPO logic carries over.
 
 Usage:
 
@@ -37,21 +37,36 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 # ---------------------------------------------------------------------------
-# Device (require CUDA for the vectorized trainer)
+# Device (configurable via CLI --device)
 # ---------------------------------------------------------------------------
-device = torch.device("cuda")
-assert torch.cuda.is_available(), "CUDA is required for the vectorized trainer"
-torch.backends.cudnn.benchmark = True
-torch.set_float32_matmul_precision("high")
+_device = None
+
+
+def get_device(device_str: str | None = None):
+    """Get torch device, defaulting to CUDA if available, else CPU."""
+    global _device
+    if _device is not None:
+        return _device
+    if device_str:
+        _device = torch.device(device_str)
+    elif torch.cuda.is_available():
+        _device = torch.device("cuda")
+    else:
+        _device = torch.device("cpu")
+        print("CUDA not available, falling back to CPU. Training will be slow.")
+    if _device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
+        torch.set_float32_matmul_precision("high")
+    return _device
 
 SCENE_PATH = "scene.xml"
 
 # ---------------------------------------------------------------------------
 # Centralized configuration
 # ---------------------------------------------------------------------------
-NUM_ENVS = 512          # parallel training environments
+NUM_ENVS = 16          # parallel training environments
 ROLLOUT_HORIZON = 64    # steps per rollout (T)
-SAMPLES_PER_UPDATE = NUM_ENVS * ROLLOUT_HORIZON  # 32768
+SAMPLES_PER_UPDATE = NUM_ENVS * ROLLOUT_HORIZON
 MINIBATCH = 8192        # PPO minibatch size
 EPOCHS = 4              # PPO epochs per rollout
 
@@ -140,7 +155,7 @@ def save_run_log(it_cap):
     return log_path
 
 
-def save_run_weights(policy, norm, it_cap, best_return, success=False):
+def save_run_weights(policy, norm, value_net, it_cap, best_return, success=False):
     if RUN_DIR is None:
         return None
     now = datetime.datetime.now()
@@ -148,7 +163,8 @@ def save_run_weights(policy, norm, it_cap, best_return, success=False):
     wname = f"stable_stand_it{it_cap}_{ts}.pt"
     wpath = os.path.join(RUN_DIR, wname)
     save_checkpoint(wpath, policy, norm,
-                    {"iteration": it_cap, "success": success, "best_return": best_return})
+                    {"iteration": it_cap, "success": success, "best_return": best_return},
+                    value_net=value_net)
     return wpath
 
 
@@ -559,8 +575,8 @@ class VectorRobotEnv:
         for i in range(self.num_envs):
             action = actions[i]
             prev_action = self.envs[i].prev_action
-            reward, _ = self.envs[i].step_reward(action, prev_action)
             self.envs[i].apply_action(action)
+            reward, _ = self.envs[i].step_reward(action, prev_action)
             rewards[i] = reward
             if self.envs[i].terminated():
                 rewards[i] -= FALL_PENALTY
@@ -580,36 +596,43 @@ class VectorRobotEnv:
 # ---------------------------------------------------------------------------
 
 
-def save_checkpoint(path, policy, norm, metadata):
+def save_checkpoint(path, policy, norm, metadata, value_net=None):
     torch.save({
         "policy": policy.state_dict(),
+        "value_net": value_net.state_dict() if value_net is not None else None,
         "obs_mean": norm.mean.tolist(),
         "obs_m2": norm.m2.tolist(),
         "obs_count": float(norm.count),
-        "metadata": str(metadata),
+        "metadata": metadata,
     }, path)
 
 
-def save_current_checkpoint(policy, norm, it, best_return, success=False):
+def save_current_checkpoint(policy, norm, value_net, it, best_return, success=False):
     if RUN_DIR is None:
         return None
     wname = "stable_stand_current_best.pt"
     wpath = os.path.join(RUN_DIR, wname)
     save_checkpoint(wpath, policy, norm,
-                    {"iteration": it, "success": success, "best_return": best_return})
+                    {"iteration": it, "success": success, "best_return": best_return},
+                    value_net=value_net)
     return wpath
 
 
-def load_checkpoint(path):
+def load_checkpoint(path, device_str=None):
+    dev = get_device(device_str)
     data = torch.load(path, map_location="cpu", weights_only=True)
-    policy = PolicyNetwork().to(device)
+    policy = PolicyNetwork().to(dev)
     policy.load_state_dict(data["policy"])
     policy.eval()
+    value_net = ValueNetwork().to(dev)
+    if data.get("value_net") is not None:
+        value_net.load_state_dict(data["value_net"])
+    value_net.eval()
     norm = RunningNorm()
     norm.count = float(data.get("obs_count", 1.0))
     norm.mean = np.asarray(data["obs_mean"], dtype=np.float64)
     norm.m2 = np.asarray(data["obs_m2"], dtype=np.float64)
-    return policy, norm
+    return policy, norm, value_net
 
 
 # ---------------------------------------------------------------------------
@@ -618,7 +641,7 @@ def load_checkpoint(path):
 
 
 def collect_rollout(vecenv, policy, value_net, norm, horizon=ROLLOUT_HORIZON,
-                    joint_noise=0.03, vel_noise=0.05):
+                    joint_noise=0.03, vel_noise=0.05, device_str=None):
     """Collect a fixed-horizon rollout across all envs.
 
     Returns GPU tensors of shape [T, N, ...] plus done/truncated masks.
@@ -626,14 +649,15 @@ def collect_rollout(vecenv, policy, value_net, norm, horizon=ROLLOUT_HORIZON,
     """
     T = horizon
     N = vecenv.num_envs
+    dev = get_device(device_str)
 
-    obs_buf = torch.zeros(T, N, OBS_DIM, device=device)
-    raw_buf = torch.zeros(T, N, ACTION_DIM, device=device)
-    logprob_buf = torch.zeros(T, N, device=device)
-    entropy_buf = torch.zeros(T, N, device=device)
-    reward_buf = torch.zeros(T, N, device=device)
-    done_buf = torch.zeros(T, N, device=device)
-    value_buf = torch.zeros(T, N, device=device)
+    obs_buf = torch.zeros(T, N, OBS_DIM, device=dev)
+    raw_buf = torch.zeros(T, N, ACTION_DIM, device=dev)
+    logprob_buf = torch.zeros(T, N, device=dev)
+    entropy_buf = torch.zeros(T, N, device=dev)
+    reward_buf = torch.zeros(T, N, device=dev)
+    done_buf = torch.zeros(T, N, device=dev)
+    value_buf = torch.zeros(T, N, device=dev)
 
     obs = vecenv.observe()  # (N, 34)
     norm.update_batch(obs)
@@ -643,7 +667,7 @@ def collect_rollout(vecenv, policy, value_net, norm, horizon=ROLLOUT_HORIZON,
     with torch.no_grad():
         for t in range(T):
             obs_n = norm.normalize(obs)  # (N, 34)
-            obs_t = torch.from_numpy(obs_n).float().to(device)
+            obs_t = torch.from_numpy(obs_n).float().to(dev)
 
             action_t, raw_t, log_prob_t, entropy_t = policy.sample(obs_t)
             value_t = value_net(obs_t)
@@ -656,8 +680,8 @@ def collect_rollout(vecenv, policy, value_net, norm, horizon=ROLLOUT_HORIZON,
             logprob_buf[t] = log_prob_t
             entropy_buf[t] = entropy_t
             value_buf[t] = value_t
-            reward_buf[t] = torch.from_numpy(rewards).float().to(device)
-            done_buf[t] = torch.from_numpy(dones).float().to(device)
+            reward_buf[t] = torch.from_numpy(rewards).float().to(dev)
+            done_buf[t] = torch.from_numpy(dones).float().to(dev)
 
             # Per-env reset for terminated envs; others continue
             reset_ids = np.nonzero(dones)[0]
@@ -666,20 +690,28 @@ def collect_rollout(vecenv, policy, value_net, norm, horizon=ROLLOUT_HORIZON,
                     vecenv.reset_env(int(eid), joint_noise=joint_noise, vel_noise=vel_noise)
             # Refresh obs after resets (only reset envs changed)
             obs = vecenv.observe()
+            norm.update_batch(obs)
 
-    # Next-value bootstrap: value of obs at t+1 (after step t)
+    # Next-value bootstrap: value of obs at t+1 (after step t).
+    # For the last timestep, compute the value of the final post-rollout obs.
     next_value_buf = torch.zeros_like(value_buf)
     next_value_buf[:-1] = value_buf[1:]
-    # Last step: bootstrap from value of the final obs row (post-step state).
-    # GAE handles termination via done mask.
+
+    # Value of the final observation (post-step state after the last rollout step).
+    # For envs that terminated at the last step this value is irrelevant because
+    # nonterminal=0 masks it out, but it's needed for non-terminated envs.
+    with torch.no_grad():
+        final_obs_n = norm.normalize(obs)
+        final_obs_t = torch.from_numpy(final_obs_n).float().to(dev)
+        next_value_buf[-1] = value_net(final_obs_t)
 
     # Vectorized GAE over [T, N]
-    advantages = torch.zeros(T, N, device=device)
-    last_adv = torch.zeros(N, device=device)
+    advantages = torch.zeros(T, N, device=dev)
+    last_adv = torch.zeros(N, device=dev)
     boundaries = done_buf  # termination stops GAE
     for t in reversed(range(T)):
         nonterminal = 1.0 - boundaries[t]
-        delta = (reward_buf[t] + GAMMA * next_value_buf[t] - value_buf[t])
+        delta = (reward_buf[t] + GAMMA * nonterminal * next_value_buf[t] - value_buf[t])
         last_adv = delta + GAMMA * LAMBDA * nonterminal * last_adv
         advantages[t] = last_adv
     returns = advantages + value_buf
@@ -700,11 +732,12 @@ def collect_rollout(vecenv, policy, value_net, norm, horizon=ROLLOUT_HORIZON,
     }
 
 
-def ppo_update(batch, policy, value_net, policy_opt, value_opt):
+def ppo_update(batch, policy, value_net, policy_opt, value_opt, device_str=None):
     """Perform PPO update on a flat batch of transitions.
 
     Returns (policy_loss_value, value_loss_value).
     """
+    dev = get_device(device_str)
     obs = batch["obs"]
     raw_actions = batch["raw_actions"]
     log_probs_old = batch["log_probs_old"]
@@ -717,7 +750,7 @@ def ppo_update(batch, policy, value_net, policy_opt, value_opt):
     value_loss_val = 0.0
 
     for _epoch in range(EPOCHS):
-        perm = torch.randperm(n, device=device)
+        perm = torch.randperm(n, device=dev)
         for start_i in range(0, n, MINIBATCH):
             idx = perm[start_i:start_i + MINIBATCH]
 
@@ -760,9 +793,10 @@ def ppo_update(batch, policy, value_net, policy_opt, value_opt):
 # ---------------------------------------------------------------------------
 
 
-def evaluate_single(robot, policy, norm, rng, joint_noise=0.0, vel_noise=0.0,
-                    deterministic=True):
+def evaluate_single(robot, policy, norm, joint_noise=0.0, vel_noise=0.0,
+                    deterministic=True, device_str=None):
     """Run one deterministic episode on a single RobotEnv, returning eval dict."""
+    dev = get_device(device_str)
     robot.reset(joint_noise=joint_noise, vel_noise=vel_noise)
     reward_terms = {
         'base': 0.0, 'upright': 0.0, 'motion': 0.0, 'symmetry': 0.0, 'crouch': 0.0,
@@ -784,9 +818,10 @@ def evaluate_single(robot, policy, norm, rng, joint_noise=0.0, vel_noise=0.0,
         for _ in range(robot.episode_steps):
             obs = robot.observe()
             obs_n = norm.normalize(obs)
-            obs_t = torch.from_numpy(obs_n).float().unsqueeze(0).to(device)
-            action = policy.act(obs_t, deterministic=True).squeeze(0).cpu().numpy()
+            obs_t = torch.from_numpy(obs_n).float().unsqueeze(0).to(dev)
+            action = policy.act(obs_t, deterministic=deterministic).squeeze(0).cpu().numpy()
 
+            robot.apply_action(action)
             reward, r_terms = robot.step_reward(action, prev_action)
             reward_terms['base'] += 1.0
             for k in reward_terms:
@@ -810,7 +845,6 @@ def evaluate_single(robot, policy, norm, rng, joint_noise=0.0, vel_noise=0.0,
             ctrl_effort_count += 1
 
             prev_action = action
-            robot.apply_action(action)
             steps += 1
             if done:
                 break
@@ -827,14 +861,13 @@ def evaluate_single(robot, policy, norm, rng, joint_noise=0.0, vel_noise=0.0,
     return total, steps * robot.dt, final, reward_terms
 
 
-def evaluate(robot, policy, norm):
+def evaluate(robot, policy, norm, device_str=None):
     results = []
     for seed in EVAL_SEEDS:
-        rng = np.random.default_rng(seed)
         ret, survived, final, ep_terms = evaluate_single(
-            robot, policy, norm, rng,
+            robot, policy, norm,
             joint_noise=EVAL_JOINT_NOISE, vel_noise=EVAL_VEL_NOISE,
-            deterministic=True)
+            deterministic=True, device_str=device_str)
         results.append((ret, survived, final, ep_terms))
     return results
 
@@ -866,10 +899,11 @@ def _delta_str(curr, prev):
     return f"{d:+.2f} {arrow}"
 
 
-def evaluate_and_check_success(robot, policy, norm, it, best_return, start_time):
+def evaluate_and_check_success(robot, policy, norm, value_net, it, best_return, start_time,
+                               device_str=None):
     global _eval_prev, _best_episode_return
 
-    results = evaluate(robot, policy, norm)
+    results = evaluate(robot, policy, norm, device_str=device_str)
     n_eval = len(results)
 
     returns = [r[0] for r in results]
@@ -894,7 +928,7 @@ def evaluate_and_check_success(robot, policy, norm, it, best_return, start_time)
 
     if mean_return > best_return:
         best_return = mean_return
-        save_current_checkpoint(policy, norm, it, best_return, success=False)
+        save_current_checkpoint(policy, norm, value_net, it, best_return, success=False)
 
     prev_ret = _eval_prev["mean_return"] if _eval_prev else None
     prev_surv = _eval_prev["mean_survived"] if _eval_prev else None
@@ -1016,13 +1050,13 @@ def evaluate_and_check_success(robot, policy, norm, it, best_return, start_time)
     }
 
     if it > 0 and it % SAVE_EVERY == 0:
-        save_run_weights(policy, norm, it, best_return)
+        save_run_weights(policy, norm, value_net, it, best_return)
         save_run_log(it)
 
     if is_success(results):
         log_print(f"SUCCESS at iteration {it}: the policy stands for the "
                   f"full {EPISODE_SECONDS:.1f}s episode in all eval runs.")
-        save_current_checkpoint(policy, norm, it, best_return, success=True)
+        save_current_checkpoint(policy, norm, value_net, it, best_return, success=True)
         return True, best_return, results
 
     return False, best_return, results
@@ -1033,7 +1067,8 @@ def evaluate_and_check_success(robot, policy, norm, it, best_return, start_time)
 # ---------------------------------------------------------------------------
 
 
-def train(max_iters, checkpoint_path=None):
+def train(max_iters, checkpoint_path=None, device_str=None):
+    dev = get_device(device_str)
     torch.set_num_threads(max(1, torch.get_num_threads()))
 
     vecenv = VectorRobotEnv(NUM_ENVS)
@@ -1041,61 +1076,66 @@ def train(max_iters, checkpoint_path=None):
     for i, e in enumerate(vecenv.envs):
         e.rng = np.random.default_rng(i)
 
-    value_net = ValueNetwork().to(device)
+    value_net = ValueNetwork().to(dev)
     rng = np.random.default_rng(0)
 
     if checkpoint_path is not None:
         print(f"Loading checkpoint from {checkpoint_path}...", flush=True)
-        policy, norm = load_checkpoint(checkpoint_path)
+        policy, norm, value_net = load_checkpoint(checkpoint_path)
         policy.train()
-        print("  restored policy weights and observation normalization", flush=True)
+        print("  restored policy, value network, and observation normalization", flush=True)
     else:
-        policy = PolicyNetwork().to(device)
+        policy = PolicyNetwork().to(dev)
         norm = RunningNorm()
 
-    try:
-        policy = torch.compile(policy)
-    except Exception:
-        pass
-    try:
-        value_net = torch.compile(value_net)
-    except Exception:
-        pass
+    # torch.compile needs a C++ compiler (TorchInductor) on CPU, so only use it on CUDA
+    if dev.type == "cuda":
+        try:
+            policy = torch.compile(policy)
+        except Exception:
+            pass
+        try:
+            value_net = torch.compile(value_net)
+        except Exception:
+            pass
 
     policy_opt = torch.optim.Adam(policy.parameters(), lr=POLICY_LR)
     value_opt = torch.optim.Adam(value_net.parameters(), lr=VALUE_LR)
 
     init_run_dir()
-    log_print(f"training PPO (vectorized): envs={NUM_ENVS}, horizon={ROLLOUT_HORIZON}, "
-              f"samples/update={SAMPLES_PER_UPDATE}, minibatch={MINIBATCH}, "
-              f"epochs={EPOCHS}, max {max_iters} iterations")
+    log_print(f"training PPO (vectorized): device={dev}, envs={NUM_ENVS}, "
+              f"horizon={ROLLOUT_HORIZON}, samples/update={SAMPLES_PER_UPDATE}, "
+              f"minibatch={MINIBATCH}, epochs={EPOCHS}, max {max_iters} iterations")
 
     best_return = -1e18
     start = time.time()
 
     for it in range(max_iters):
         # --- collect a rollout batch -------------------------------------
-        batch = collect_rollout(vecenv, policy, value_net, norm, horizon=ROLLOUT_HORIZON,
-                                joint_noise=0.03, vel_noise=0.05)
+        batch = collect_rollout(vecenv, policy, value_net, norm,
+                                horizon=ROLLOUT_HORIZON, joint_noise=0.03,
+                                vel_noise=0.05, device_str=device_str)
 
         # --- PPO update --------------------------------------------------
-        ppo_update(batch, policy, value_net, policy_opt, value_opt)
+        ppo_update(batch, policy, value_net, policy_opt, value_opt,
+                   device_str=device_str)
 
         # --- evaluation / stopping criterion -----------------------------
         # Use a single RobotEnv for evaluation (deterministic, matches original)
         robot = RobotEnv(0)
         if it % EVAL_EVERY == 0:
             success, best_return, _ = evaluate_and_check_success(
-                robot, policy, norm, it, best_return, start)
+                robot, policy, norm, value_net, it, best_return, start,
+                device_str=device_str)
             if success:
-                save_run_weights(policy, norm, it, best_return, success=True)
+                save_run_weights(policy, norm, value_net, it, best_return, success=True)
                 save_run_log(it)
                 return 0
 
     # Final save when the cap is reached
-    save_run_weights(policy, norm, max_iters, best_return)
+    save_run_weights(policy, norm, value_net, max_iters, best_return)
     save_run_log(max_iters)
-    save_current_checkpoint(policy, norm, max_iters, best_return)
+    save_current_checkpoint(policy, norm, value_net, max_iters, best_return)
     log_print(f"stopped after {max_iters} iterations without meeting the success "
               f"criterion; weights and logs are saved in {RUN_DIR}.")
     return 1
@@ -1113,9 +1153,10 @@ def configure_viewer_options(viewer):
     opt.flags[mujoco.mjtVisFlag.mjVIS_BODYBVH] = True
 
 
-def view_result(checkpoint_path):
+def view_result(checkpoint_path, device_str=None):
+    dev = get_device(device_str)
     robot = RobotEnv(0)
-    policy, norm = load_checkpoint(checkpoint_path)
+    policy, norm, _ = load_checkpoint(checkpoint_path)
     policy.eval()
 
     with mujoco.viewer.launch_passive(robot.model, robot.data,
@@ -1138,7 +1179,7 @@ def view_result(checkpoint_path):
                     break
                 step_start = time.perf_counter()
                 obs = robot.observe()
-                obs_t = torch.from_numpy(norm.normalize(obs)).float().unsqueeze(0).to(device)
+                obs_t = torch.from_numpy(norm.normalize(obs)).float().unsqueeze(0).to(dev)
                 action = policy.act(obs_t, deterministic=True).squeeze(0).cpu().numpy()
                 robot.apply_action(action)
                 prev_action = action.copy()
@@ -1158,24 +1199,35 @@ def view_result(checkpoint_path):
                 time.sleep(max(0.0, robot.dt - (time.perf_counter() - step_start)))
 
 
-def view_test(view_robots=VIEW_ENVS, checkpoint_path=None):
-    """Multi-robot viewer: N robots in a single MuJoCo world, same policy.
+class MultiRobotWorld:
+    """Composite MuJoCo world: N robot instances in one world, sharing one policy.
 
-    Builds one composite MjModel by copying the scene's robot body N times at
-    grid positions, then steps all robots and applies batched policy inference.
+    Builds a single MjModel by copying the scene's robot body N times at grid
+    positions. Provides reset/observe/apply/step so a viewer loop can drive all
+    robots with batched policy inference.
+
+    Observation layout per robot (34 dims, matches RobotEnv.observe):
+        gravity(3), lin_vel(3), ang_vel(3), leg_qpos(6), leg_qvel(6),
+        wheel_qvel(2), prev_action(8), height(1), wheel_contact(2)
     """
-    import copy
 
-    base_info = robot_info()
-    base_model = base_info["model"]
+    def __init__(self, view_robots):
+        self.n = max(1, min(view_robots, 64))
+        grid = int(math.ceil(math.sqrt(self.n)))
+        self.cols = grid
+        self.rows = grid
 
-    n = max(1, min(view_robots, 64))
-    grid = int(math.ceil(math.sqrt(n)))
-    cols = grid
-    rows = grid
+        self.base_info = robot_info()
+        self.model, self.data = self._build_model()
+        self.robot_infos = self._build_robot_infos()
+        self.prev_actions = np.zeros((self.n, ACTION_DIM), dtype=np.float64)
+        self.contact_vec = np.zeros(6)
+        self.reset_all()
 
-    # Build composite XML by appending N robot bodies offset in x/y.
-    xml_head = """<mujoco model="companion_biped_multi">
+    def _build_model(self):
+        base_info = self.base_info
+
+        xml_head = """<mujoco model="companion_biped_multi">
   <compiler angle="radian"/>
   <option gravity="0 0 -9.81"/>
   <statistic center="0 0 0.40" extent="20"/>
@@ -1190,18 +1242,17 @@ def view_test(view_robots=VIEW_ENVS, checkpoint_path=None):
   </default>
   <actuator>
 """
-    # actuators: motors for each robot instance
-    for i in range(n):
-        xml_head += f"""    <motor name="left_hip_roll_motor_{i}" joint="left_hip_roll_{i}"/>
+        for i in range(self.n):
+            xml_head += f"""    <motor name="left_hip_roll_motor_{i}" joint="left_hip_roll_{i}"/>
     <motor name="left_hip_pitch_motor_{i}" joint="left_hip_pitch_{i}"/>
     <motor name="left_knee_motor_{i}" joint="left_knee_{i}"/>
     <motor name="right_hip_roll_motor_{i}" joint="right_hip_roll_{i}"/>
     <motor name="right_hip_pitch_motor_{i}" joint="right_hip_pitch_{i}"/>
     <motor name="right_knee_motor_{i}" joint="right_knee_{i}"/>
-    <motor name="left_wheel_motor_{i}" joint="left_wheel_{i}" ctrlrange="-3 3" ctrllimited="true"/>
-    <motor name="right_wheel_motor_{i}" joint="right_wheel_{i}" ctrlrange="-3 3" ctrllimited="true"/>
+    <motor name="left_wheel_motor_{i}" joint="left_wheel_{i}" ctrlrange="-30 30" ctrllimited="true"/>
+    <motor name="right_wheel_motor_{i}" joint="right_wheel_{i}" ctrlrange="-30 30" ctrllimited="true"/>
 """
-    xml_head += """  </actuator>
+        xml_head += """  </actuator>
   <sensor>
     <gyro name="imu_gyro" site="imu_0"/>
   </sensor>
@@ -1210,8 +1261,7 @@ def view_test(view_robots=VIEW_ENVS, checkpoint_path=None):
     <geom name="floor" type="plane" size="40 40 0.1" contype="1" conaffinity="1" rgba="0.25 0.28 0.30 1"/>
 """
 
-    # robot body XML for a single instance (renamed with suffix _i), translated to grid pos
-    robot_body_tpl = """    <body name="base_{i}" pos="{px} {py} 0.71">
+        robot_body_tpl = """    <body name="base_{i}" pos="{px} {py} 0.71">
       <freejoint name="freejoint_{i}"/>
       <geom name="base_box_{i}" type="box" size="0.14 0.18 0.10" mass="4" rgba="0.22 0.26 0.30 1"/>
       <site name="imu_{i}" pos="0 0 0" size="0.01" rgba="1 0 0 1"/>
@@ -1252,102 +1302,90 @@ def view_test(view_robots=VIEW_ENVS, checkpoint_path=None):
     </body>
 """
 
-    xml_robots = ""
-    for i in range(n):
-        cx = (i % cols - (cols - 1) / 2.0) * ROBOT_SPACING
-        cy = (i // cols - (rows - 1) / 2.0) * ROBOT_SPACING
-        xml_robots += robot_body_tpl.format(i=i, px=cx, py=cy)
+        xml_robots = ""
+        for i in range(self.n):
+            cx = (i % self.cols - (self.cols - 1) / 2.0) * ROBOT_SPACING
+            cy = (i // self.cols - (self.rows - 1) / 2.0) * ROBOT_SPACING
+            xml_robots += robot_body_tpl.format(i=i, px=cx, py=cy)
 
-    xml_tail = """  </worldbody>
+        xml_tail = """  </worldbody>
 </mujoco>
 """
-    xml_str = xml_head + xml_robots + xml_tail
+        xml_str = xml_head + xml_robots + xml_tail
+        model = mj.MjModel.from_xml_string(xml_str)
+        data = mj.MjData(model)
+        return model, data
 
-    model = mj.MjModel.from_xml_string(xml_str)
-    data = mj.MjData(model)
+    def _build_robot_infos(self):
+        model = self.model
+        robot_infos = []
+        for i in range(self.n):
+            leg_ids = [mj.mj_name2id(model, mj.mjtObj.mjOBJ_JOINT, f"{j}_{i}") for j in LEG_JOINTS]
+            wheel_ids = [mj.mj_name2id(model, mj.mjtObj.mjOBJ_JOINT, f"{j}_{i}") for j in WHEEL_JOINTS]
+            leg_qposadr = np.array([int(model.jnt_qposadr[jid]) for jid in leg_ids])
+            leg_dofadr = np.array([int(model.jnt_dofadr[jid]) for jid in leg_ids])
+            wheel_dofadr = np.array([int(model.jnt_dofadr[jid]) for jid in wheel_ids])
+            base_body = mj.mj_name2id(model, mj.mjtObj.mjOBJ_BODY, f"base_{i}")
+            wheel_geoms = [
+                mj.mj_name2id(model, mj.mjtObj.mjOBJ_GEOM, f"left_wheel_geom_{i}"),
+                mj.mj_name2id(model, mj.mjtObj.mjOBJ_GEOM, f"right_wheel_geom_{i}"),
+            ]
+            floor_geom = mj.mj_name2id(model, mj.mjtObj.mjOBJ_GEOM, "floor")
+            leg_act = [mj.mj_name2id(model, mj.mjtObj.mjOBJ_ACTUATOR,
+                                     f"{name}_motor_{i}") for name in LEG_JOINTS]
+            wheel_act = [mj.mj_name2id(model, mj.mjtObj.mjOBJ_ACTUATOR,
+                                       f"{name}_motor_{i}") for name in WHEEL_JOINTS]
+            robot_infos.append({
+                "leg_qposadr": leg_qposadr,
+                "leg_dofadr": leg_dofadr,
+                "wheel_dofadr": wheel_dofadr,
+                "base_body": base_body,
+                "wheel_geoms": wheel_geoms,
+                "floor_geom": floor_geom,
+                "leg_act": leg_act,
+                "wheel_act": wheel_act,
+            })
+        return robot_infos
 
-    # Load policy
-    if checkpoint_path is not None:
-        policy, norm = load_checkpoint(checkpoint_path)
-    else:
-        policy = PolicyNetwork().to(device)
-        norm = RunningNorm()
-    policy.eval()
-
-    # Precompute per-robot joint/dof/geom addresses in the composite model
-    robot_infos = []
-    for i in range(n):
-        leg_ids = [mj.mj_name2id(model, mj.mjtObj.mjOBJ_JOINT, f"{j}_{i}") for j in LEG_JOINTS]
-        wheel_ids = [mj.mj_name2id(model, mj.mjtObj.mjOBJ_JOINT, f"{j}_{i}") for j in WHEEL_JOINTS]
-        leg_qposadr = np.array([int(model.jnt_qposadr[jid]) for jid in leg_ids])
-        leg_dofadr = np.array([int(model.jnt_dofadr[jid]) for jid in leg_ids])
-        wheel_dofadr = np.array([int(model.jnt_dofadr[jid]) for jid in wheel_ids])
-        base_body = mj.mj_name2id(model, mj.mjtObj.mjOBJ_BODY, f"base_{i}")
-        wheel_geoms = [
-            mj.mj_name2id(model, mj.mjtObj.mjOBJ_GEOM, f"left_wheel_geom_{i}"),
-            mj.mj_name2id(model, mj.mjtObj.mjOBJ_GEOM, f"right_wheel_geom_{i}"),
-        ]
-        floor_geom = mj.mj_name2id(model, mj.mjtObj.mjOBJ_GEOM, "floor")
-        # actuator ids per joint (for ctrl assignment)
-        leg_act = [mj.mj_name2id(model, mj.mjtObj.mjOBJ_ACTUATOR,
-                                 f"{name}_motor_{i}") for name in LEG_JOINTS]
-        wheel_act = [mj.mj_name2id(model, mj.mjtObj.mjOBJ_ACTUATOR,
-                                   f"{name}_motor_{i}") for name in WHEEL_JOINTS]
-        robot_infos.append({
-            "leg_qpos": leg_qpos,
-            "leg_qposadr": np.array(leg_qposadr),
-            "leg_dofadr": np.array(leg_dofadr),
-            "wheel_dofadr": np.array(wheel_dofadr),
-            "base_body": base_body,
-            "wheel_geoms": wheel_geoms,
-            "floor_geom": floor_geom,
-            "leg_act": leg_act,
-            "wheel_act": wheel_act,
-        })
-
-    def reset_all():
-        mj.mj_resetData(model, data)
-        for i in range(n):
-            info = robot_infos[i]
-            data.qpos[2 + i * 0] = START_HEIGHT  # placeholder, set properly below
-        # Set base positions (freejoint: 7 dof = [x,y,z,qw,qx,qy,qz])
-        # freejoint qposadr for base_{i}
-        for i in range(n):
-            fjid = mj.mj_name2id(model, mj.mjtObj.mjOBJ_JOINT, f"freejoint_{i}")
-            qposadr = int(model.jnt_qposadr[fjid])
-            cx = (i % cols - (cols - 1) / 2.0) * ROBOT_SPACING
-            cy = (i // cols - (rows - 1) / 2.0) * ROBOT_SPACING
-            data.qpos[qposadr] = cx
-            data.qpos[qposadr + 1] = cy
-            data.qpos[qposadr + 2] = START_HEIGHT
-            data.qpos[qposadr + 3] = 1.0
-            data.qpos[qposadr + 4] = 0.0
-            data.qpos[qposadr + 5] = 0.0
-            data.qpos[qposadr + 6] = 0.0
-            # leg joints
+    def reset_all(self):
+        mj.mj_resetData(self.model, self.data)
+        for i in range(self.n):
+            fjid = mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_JOINT, f"freejoint_{i}")
+            qposadr = int(self.model.jnt_qposadr[fjid])
+            cx = (i % self.cols - (self.cols - 1) / 2.0) * ROBOT_SPACING
+            cy = (i // self.cols - (self.rows - 1) / 2.0) * ROBOT_SPACING
+            self.data.qpos[qposadr] = cx
+            self.data.qpos[qposadr + 1] = cy
+            self.data.qpos[qposadr + 2] = START_HEIGHT
+            self.data.qpos[qposadr + 3] = 1.0
+            self.data.qpos[qposadr + 4] = 0.0
+            self.data.qpos[qposadr + 5] = 0.0
+            self.data.qpos[qposadr + 6] = 0.0
             for j, name in enumerate(LEG_JOINTS):
-                jid = mj.mj_name2id(model, mj.mjtObj.mjOBJ_JOINT, f"{name}_{i}")
-                qadr = int(model.jnt_qposadr[jid])
+                jid = mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_JOINT, f"{name}_{i}")
+                qadr = int(self.model.jnt_qposadr[jid])
                 if j == 0 or j == 3:
-                    data.qpos[qadr] = 0.0
+                    self.data.qpos[qadr] = 0.0
                 elif j == 1 or j == 4:
-                    data.qpos[qadr] = CROUCH_HIP_PITCH
+                    self.data.qpos[qadr] = CROUCH_HIP_PITCH
                 else:
-                    data.qpos[qadr] = CROUCH_KNEE
-        mj.mj_forward(model, data)
+                    self.data.qpos[qadr] = CROUCH_KNEE
+        mj.mj_forward(self.model, self.data)
 
-    def observe_all():
+    def observe_all(self):
         obs_list = []
-        for i in range(n):
-            info = robot_infos[i]
-            d = data
+        for i in range(self.n):
+            info = self.robot_infos[i]
+            d = self.data
             R = np.asarray(d.xmat[info["base_body"]]).reshape(3, 3)
             gravity = R.T @ np.array([0.0, 0.0, -1.0])
-            lin_vel = R.T @ d.qvel[0:3]
-            ang_vel = d.qvel[3:6]
-            # base height from freejoint qpos
-            fjid = mj.mj_name2id(model, mj.mjtObj.mjOBJ_JOINT, f"freejoint_{i}")
-            fqadr = int(model.jnt_qposadr[fjid])
+            # Read this robot's own root velocities from its freejoint dof address
+            fjid = mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_JOINT, f"freejoint_{i}")
+            fdofadr = int(self.model.jnt_dofadr[fjid])
+            lin_vel = R.T @ d.qvel[fdofadr:fdofadr + 3]
+            ang_vel = d.qvel[fdofadr + 3:fdofadr + 6]
+            fjid = mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_JOINT, f"freejoint_{i}")
+            fqadr = int(self.model.jnt_qposadr[fjid])
             height = d.qpos[fqadr + 2]
             obs = np.concatenate([
                 gravity,
@@ -1363,139 +1401,248 @@ def view_test(view_robots=VIEW_ENVS, checkpoint_path=None):
             obs_list.append(obs)
         return np.stack(obs_list, axis=0)
 
-    prev_actions = np.zeros((n, ACTION_DIM), dtype=np.float64)
-    reset_all()
-
-    contact_vec = np.zeros(6)
-
-    def wheel_contact_forces(i):
-        info = robot_infos[i]
+    def wheel_contact_forces(self, i):
+        info = self.robot_infos[i]
         forces = np.zeros(2)
-        for c in range(data.ncon):
-            con = data.contact[c]
+        for c in range(self.data.ncon):
+            con = self.data.contact[c]
             pair = {con.geom1, con.geom2}
             for k, wheel in enumerate(info["wheel_geoms"]):
                 if pair == {wheel, info["floor_geom"]}:
-                    mj.mj_contactForce(model, data, c, contact_vec)
-                    forces[k] += abs(contact_vec[0])
-        return forces / (base_info["total_mass"] * 9.81 / 2.0)
+                    mj.mj_contactForce(self.model, self.data, c, self.contact_vec)
+                    forces[k] += abs(self.contact_vec[0])
+        return forces / (self.base_info["total_mass"] * 9.81 / 2.0)
 
-    with mujoco.viewer.launch_passive(model, data,
+    def apply_actions(self, actions):
+        """Apply batched actions (N, 8): PD leg targets + wheel torques."""
+        d = self.data
+        for i in range(self.n):
+            info = self.robot_infos[i]
+            targets = JOINT_CENTERS + JOINT_HALF_RANGES * actions[i, :6]
+            q = d.qpos[info["leg_qposadr"]]
+            qd = d.qvel[info["leg_dofadr"]]
+            leg_ctrl = np.clip(LEG_KP * (targets - q) - LEG_KD * qd,
+                               -LEG_TORQUE_LIMIT, LEG_TORQUE_LIMIT)
+            for k, aid in enumerate(info["leg_act"]):
+                d.ctrl[aid] = leg_ctrl[k]
+            for k, aid in enumerate(info["wheel_act"]):
+                d.ctrl[aid] = np.clip(actions[i, 6 + k] * WHEEL_TORQUE,
+                                      -WHEEL_TORQUE, WHEEL_TORQUE)
+
+    def step(self):
+        mj.mj_step(self.model, self.data)
+
+    def tilt_deg(self, i):
+        info = self.robot_infos[i]
+        R = np.asarray(self.data.xmat[info["base_body"]]).reshape(3, 3)
+        gravity = R.T @ np.array([0.0, 0.0, -1.0])
+        return math.degrees(math.acos(max(-1.0, min(1.0, -gravity[2]))))
+
+    def terminated(self, i):
+        """True if robot i has fallen, tilted too far, or drifted off its grid cell."""
+        d = self.data
+        info = self.robot_infos[i]
+        cx = (i % self.cols - (self.cols - 1) / 2.0) * ROBOT_SPACING
+        cy = (i // self.cols - (self.rows - 1) / 2.0) * ROBOT_SPACING
+        fjid = mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_JOINT, f"freejoint_{i}")
+        qposadr = int(self.model.jnt_qposadr[fjid])
+        z = d.qpos[qposadr + 2]
+        dx = abs(d.qpos[qposadr] - cx)
+        return (z < FALL_HEIGHT
+                or self.tilt_deg(i) > MAX_TILT_DEG
+                or dx > MAX_ABS_X)
+
+    def reset_robot(self, i):
+        """Reset a single robot to its crouch starting pose at its grid cell."""
+        fjid = mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_JOINT, f"freejoint_{i}")
+        qposadr = int(self.model.jnt_qposadr[fjid])
+        cx = (i % self.cols - (self.cols - 1) / 2.0) * ROBOT_SPACING
+        cy = (i // self.cols - (self.rows - 1) / 2.0) * ROBOT_SPACING
+        self.data.qpos[qposadr] = cx
+        self.data.qpos[qposadr + 1] = cy
+        self.data.qpos[qposadr + 2] = START_HEIGHT
+        self.data.qpos[qposadr + 3] = 1.0
+        self.data.qpos[qposadr + 4] = 0.0
+        self.data.qpos[qposadr + 5] = 0.0
+        self.data.qpos[qposadr + 6] = 0.0
+        for j, name in enumerate(LEG_JOINTS):
+            jid = mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_JOINT, f"{name}_{i}")
+            qadr = int(self.model.jnt_qposadr[jid])
+            if j == 0 or j == 3:
+                self.data.qpos[qadr] = 0.0
+            elif j == 1 or j == 4:
+                self.data.qpos[qadr] = CROUCH_HIP_PITCH
+            else:
+                self.data.qpos[qadr] = CROUCH_KNEE
+        # zero velocities for this robot's dofs
+        for name in LEG_JOINTS + WHEEL_JOINTS:
+            jid = mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_JOINT, f"{name}_{i}")
+            dofadr = int(self.model.jnt_dofadr[jid])
+            self.data.qvel[dofadr] = 0.0
+        mj.mj_forward(self.model, self.data)
+
+
+def view_test(view_robots=VIEW_ENVS, checkpoint_path=None, device_str=None):
+    """Multi-robot viewer: N robots in a single MuJoCo world, same policy."""
+    dev = get_device(device_str)
+    world = MultiRobotWorld(view_robots)
+
+    if checkpoint_path is not None:
+        policy, norm, _ = load_checkpoint(checkpoint_path, device_str=device_str)
+    else:
+        policy = PolicyNetwork().to(dev)
+        norm = RunningNorm()
+    policy.eval()
+
+    with mujoco.viewer.launch_passive(world.model, world.data,
                                       show_left_ui=True, show_right_ui=True) as viewer:
         configure_viewer_options(viewer)
         viewer.cam.azimuth = 135
         viewer.cam.elevation = -20
         viewer.cam.distance = 12.0
 
-        step_count = 0
         while viewer.is_running():
             if not viewer.is_running():
                 break
             step_start = time.perf_counter()
 
-            obs = observe_all()
-            # fill prev actions and contact forces per robot
-            for i in range(n):
-                obs[i, 28:36] = prev_actions[i]
-                obs[i, 36] = 0.0  # height filled in observe? recompute
-                # height
-                info = robot_infos[i]
-                fjid = mj.mj_name2id(model, mj.mjtObj.mjOBJ_JOINT, f"freejoint_{i}")
-                qposadr = int(model.jnt_qposadr[fjid])
-                obs[i, 34] = data.qpos[qposadr + 2]
-                obs[i, 35:37] = wheel_contact_forces(i)
+            obs = world.observe_all()
+            for i in range(world.n):
+                obs[i, 23:31] = world.prev_actions[i]
+                info = world.robot_infos[i]
+                fjid = mj.mj_name2id(world.model, mj.mjtObj.mjOBJ_JOINT, f"freejoint_{i}")
+                qposadr = int(world.model.jnt_qposadr[fjid])
+                obs[i, 31] = world.data.qpos[qposadr + 2]
+                obs[i, 32:34] = world.wheel_contact_forces(i)
 
             obs_n = norm.normalize(obs)
-            obs_t = torch.from_numpy(obs_n).float().to(device)
+            obs_t = torch.from_numpy(obs_n).float().to(dev)
             with torch.no_grad():
                 action_t = policy.act(obs_t, deterministic=True)
             actions = action_t.cpu().numpy()
 
-            # Apply PD leg targets + wheel torques to each robot's actuators.
-            for i in range(n):
-                info = robot_infos[i]
-                d = data
-                targets = JOINT_CENTERS + JOINT_HALF_RANGES * actions[i, :6]
-                q = d.qpos[info["leg_qposadr"]]
-                qd = d.qvel[info["leg_dofadr"]]
-                leg_ctrl = np.clip(LEG_KP * (targets - q) - LEG_KD * qd,
-                                   -LEG_TORQUE_LIMIT, LEG_TORQUE_LIMIT)
-                for k, aid in enumerate(info["leg_act"]):
-                    d.ctrl[aid] = leg_ctrl[k]
-                for k, aid in enumerate(info["wheel_act"]):
-                    d.ctrl[aid] = np.clip(actions[i, 6 + k] * WHEEL_TORQUE,
-                                          -WHEEL_TORQUE, WHEEL_TORQUE)
-                prev_actions[i] = actions[i]
+            world.apply_actions(actions)
+            world.prev_actions = actions.copy()
 
-            # step sim
-            mj.mj_step(model, data)
+            world.step()
+            # Reset any robots that fell/tilted so they don't stay stuck
+            for i in range(world.n):
+                if world.terminated(i):
+                    world.reset_robot(i)
             viewer.sync()
-            step_count += 1
 
-            time.sleep(max(0.0, model.opt.timestep - (time.perf_counter() - step_start)))
+            time.sleep(max(0.0, world.model.opt.timestep - (time.perf_counter() - step_start)))
 
 
-def view_train(max_iters, checkpoint_path=None):
-    """Live training view using the vectorized rollout, rendering env 0."""
+def view_train(max_iters, checkpoint_path=None, device_str=None, view_robots=VIEW_ENVS):
+    """Live training view: PPO on vectorized envs, composite multi-robot viz.
+
+    Trains on the vectorized batch (offscreen) and renders N robots in a single
+    composite MuJoCo world executing the current policy, so you can watch many
+    robots learn at once.
+    """
+    dev = get_device(device_str)
     torch.set_num_threads(max(1, torch.get_num_threads()))
 
     vecenv = VectorRobotEnv(NUM_ENVS)
     for i, e in enumerate(vecenv.envs):
         e.rng = np.random.default_rng(i)
 
-    value_net = ValueNetwork().to(device)
+    value_net = ValueNetwork().to(dev)
     rng = np.random.default_rng(0)
 
     if checkpoint_path is not None:
         print(f"Loading checkpoint from {checkpoint_path}...", flush=True)
-        policy, norm = load_checkpoint(checkpoint_path)
+        policy, norm, value_net = load_checkpoint(checkpoint_path, device_str=device_str)
         policy.train()
     else:
-        policy = PolicyNetwork().to(device)
+        policy = PolicyNetwork().to(dev)
         norm = RunningNorm()
 
-    try:
-        policy = torch.compile(policy)
-    except Exception:
-        pass
-    try:
-        value_net = torch.compile(value_net)
-    except Exception:
-        pass
+    # torch.compile needs a C++ compiler (TorchInductor) on CPU, so only use it on CUDA
+    if dev.type == "cuda":
+        try:
+            policy = torch.compile(policy)
+        except Exception:
+            pass
+        try:
+            value_net = torch.compile(value_net)
+        except Exception:
+            pass
 
     policy_opt = torch.optim.Adam(policy.parameters(), lr=POLICY_LR)
     value_opt = torch.optim.Adam(value_net.parameters(), lr=VALUE_LR)
 
     init_run_dir()
-    log_print(f"training PPO (vectorized, live view): envs={NUM_ENVS}, horizon={ROLLOUT_HORIZON}")
+    log_print(f"training PPO (vectorized, live view): device={dev}, envs={NUM_ENVS}, "
+              f"horizon={ROLLOUT_HORIZON}, view_robots={view_robots}")
 
     best_return = -1e18
     start = time.time()
 
-    robot0 = vecenv.envs[0]
+    world = MultiRobotWorld(view_robots)
+    # How many sim steps to run the viewer world per PPO iteration. On CPU a
+    # full training iteration is slow, so we step the viz world several times
+    # between syncs so the robots actually appear to move.
+    VIZ_STEPS_PER_ITER = ROLLOUT_HORIZON
 
-    with mujoco.viewer.launch_passive(robot0.model, robot0.data,
+    with mujoco.viewer.launch_passive(world.model, world.data,
                                       show_left_ui=True, show_right_ui=True) as viewer:
         configure_viewer_options(viewer)
         viewer.cam.azimuth = 135
-        viewer.cam.elevation = -15
-        viewer.cam.distance = 5.0
+        viewer.cam.elevation = -20
+        viewer.cam.distance = 12.0
 
         for it in range(max_iters):
             if not viewer.is_running():
                 break
 
-            batch = collect_rollout(vecenv, policy, value_net, norm, horizon=ROLLOUT_HORIZON,
-                                    joint_noise=0.03, vel_noise=0.05)
-            ppo_update(batch, policy, value_net, policy_opt, value_opt)
-            viewer.sync()
+            # --- training step (offscreen vectorized envs) -----------------
+            batch = collect_rollout(vecenv, policy, value_net, norm,
+                                    horizon=ROLLOUT_HORIZON, joint_noise=0.03,
+                                    vel_noise=0.05, device_str=device_str)
+            ppo_update(batch, policy, value_net, policy_opt, value_opt,
+                       device_str=device_str)
+
+            # --- visualization: step composite world with current policy ---
+            obs = world.observe_all()
+            for i in range(world.n):
+                obs[i, 23:31] = world.prev_actions[i]
+                info = world.robot_infos[i]
+                fjid = mj.mj_name2id(world.model, mj.mjtObj.mjOBJ_JOINT,
+                                     f"freejoint_{i}")
+                qposadr = int(world.model.jnt_qposadr[fjid])
+                obs[i, 31] = world.data.qpos[qposadr + 2]
+                obs[i, 32:34] = world.wheel_contact_forces(i)
+
+            obs_n = norm.normalize(obs)
+            obs_t = torch.from_numpy(obs_n).float().to(dev)
+            with torch.no_grad():
+                action_t = policy.act(obs_t, deterministic=True)
+            actions = action_t.cpu().numpy()
+
+            world.apply_actions(actions)
+            world.prev_actions = actions.copy()
+
+            for _ in range(VIZ_STEPS_PER_ITER):
+                if not viewer.is_running():
+                    break
+                step_start = time.perf_counter()
+                world.step()
+                # Reset any robots that fell/tilted so they don't stay stuck
+                for i in range(world.n):
+                    if world.terminated(i):
+                        world.reset_robot(i)
+                viewer.sync()
+                time.sleep(max(0.0, world.model.opt.timestep - (time.perf_counter() - step_start)))
 
             if it % EVAL_EVERY == 0:
                 robot = RobotEnv(0)
                 success, best_return, _ = evaluate_and_check_success(
-                    robot, policy, norm, it, best_return, start)
+                    robot, policy, norm, value_net, it, best_return, start,
+                    device_str=device_str)
                 if success:
-                    save_run_weights(policy, norm, it, best_return, success=True)
+                    save_run_weights(policy, norm, value_net, it, best_return, success=True)
                     save_run_log(it)
                     for _ in range(100):
                         if not viewer.is_running():
@@ -1504,9 +1651,9 @@ def view_train(max_iters, checkpoint_path=None):
                         time.sleep(0.05)
                     return 0
 
-    save_run_weights(policy, norm, max_iters, best_return)
+    save_run_weights(policy, norm, value_net, max_iters, best_return)
     save_run_log(max_iters)
-    save_current_checkpoint(policy, norm, max_iters, best_return)
+    save_current_checkpoint(policy, norm, value_net, max_iters, best_return)
     log_print(f"stopped after {max_iters} iterations without meeting the success "
               f"criterion; weights and logs are saved in {RUN_DIR}.")
     return 1
@@ -1526,24 +1673,28 @@ def main():
     parser.add_argument("--view_test", action="store_true",
                         help="multi-robot viewer: N robots in one world executing the policy")
     parser.add_argument("--view_robots", type=int, default=VIEW_ENVS,
-                        help=f"number of robots for --view_test (default {VIEW_ENVS})")
+                        help=f"number of robots for --view_test / --view_train (default {VIEW_ENVS})")
     parser.add_argument("--iters", type=int, default=200,
                         help="maximum PPO iterations (default 200)")
     parser.add_argument("--load", type=str, default=None,
                         help="path to an existing .pt checkpoint to resume training from")
+    parser.add_argument("--device", type=str, default=None,
+                        help="torch device to use: cuda (default if available), cpu, or e.g. cuda:0")
     args = parser.parse_args()
 
     if args.view_result:
         if args.load is None:
             print("Error: --view_result requires --load <checkpoint_path>")
             return 1
-        view_result(args.load)
+        view_result(args.load, device_str=args.device)
         return 0
     if args.view_test:
-        return view_test(view_robots=args.view_robots, checkpoint_path=args.load)
+        return view_test(view_robots=args.view_robots, checkpoint_path=args.load,
+                         device_str=args.device)
     if args.view_train:
-        return view_train(args.iters, checkpoint_path=args.load)
-    return train(args.iters, checkpoint_path=args.load)
+        return view_train(args.iters, checkpoint_path=args.load,
+                          device_str=args.device, view_robots=args.view_robots)
+    return train(args.iters, checkpoint_path=args.load, device_str=args.device)
 
 
 if __name__ == "__main__":
