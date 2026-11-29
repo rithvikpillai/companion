@@ -38,13 +38,17 @@ cap is reached, then saves `stable_spin_policy.pt`.
 
 Run it with:
 
-    python stand.py              # train (headless) until the criterion is met
-    python stand.py --viewer     # replay the trained policy in the viewer
-    python stand.py --view_training  # watch training live (see failures & resets)
+    python stable_spin.py                       # train (headless) until the criterion is met
+    python stable_spin.py --view_result         # replay the trained policy in the viewer
+    python stable_spin.py --view_train          # watch training live (see failures & resets)
+    python stable_spin.py --view_train --iters 500 --load stable_spin_policy.pt  # resume training from a checkpoint
 """
 
 import argparse
+import datetime
 import math
+import os
+import shutil
 import sys
 import time
 
@@ -60,6 +64,59 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 SCENE_PATH = "scene.xml"
 CHECKPOINT_PATH = "stable_spin_policy.pt"
+
+# ---------------------------------------------------------------------------
+# Logging / run directory
+# ---------------------------------------------------------------------------
+
+LOG_BUFFER = []        # accumulates all log lines for the current run
+RUN_DIR = None         # timestamped run directory under weights/
+SAVE_EVERY = 100        # save weights + logs every N iterations
+
+
+def log_print(*args, **kwargs):
+    """Print to stdout and append to the run log buffer."""
+    print(*args, **kwargs)
+    msg = " ".join(str(a) for a in args)
+    LOG_BUFFER.append(msg)
+
+
+def init_run_dir():
+    """Create a timestamped run directory under weights/."""
+    global RUN_DIR
+    now = datetime.datetime.now()
+    ts = now.strftime("%m-%d-%H_%M-%S")
+    run_name = f"run_stable_spin_{ts}"
+    run_dir = os.path.join("weights", run_name)
+    os.makedirs(run_dir, exist_ok=True)
+    RUN_DIR = run_dir
+    return run_dir
+
+
+def save_run_log(it_cap):
+    """Save the accumulated log to a .txt file in RUN_DIR."""
+    if RUN_DIR is None:
+        return None
+    now = datetime.datetime.now()
+    ts = now.strftime("%m-%d-%H_%M-%S")
+    log_name = f"stable_spin_it{it_cap}_{ts}.txt"
+    log_path = os.path.join(RUN_DIR, log_name)
+    with open(log_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(LOG_BUFFER))
+    return log_path
+
+
+def save_run_weights(policy, norm, it_cap, best_return, success=False):
+    """Save the best weights to RUN_DIR."""
+    if RUN_DIR is None:
+        return None
+    now = datetime.datetime.now()
+    ts = now.strftime("%m-%d-%H_%M-%S")
+    wname = f"stable_spin_it{it_cap}_{ts}.pt"
+    wpath = os.path.join(RUN_DIR, wname)
+    save_checkpoint(wpath, policy, norm,
+                    {"iteration": it_cap, "success": success, "best_return": best_return})
+    return wpath
 
 # ---------------------------------------------------------------------------
 # Task definition
@@ -542,21 +599,49 @@ def load_checkpoint(path):
     return policy, norm
 
 
+def save_current_checkpoint(policy, norm, it, best_return, success=False):
+    """Save the current best checkpoint into the run directory.
+
+    Named: stable_spin_current_best.pt (always overwrites with latest best)
+    """
+    if RUN_DIR is None:
+        return None
+    wname = "stable_spin_current_best.pt"
+    wpath = os.path.join(RUN_DIR, wname)
+    save_checkpoint(wpath, policy, norm,
+                    {"iteration": it, "success": success, "best_return": best_return})
+    return wpath
+
+
 # ---------------------------------------------------------------------------
 # Helper functions for common code
 # ---------------------------------------------------------------------------
 
-def create_robot_and_networks():
-    """Create robot, policy/value networks, optimizers, rng, and norm."""
+def create_robot_and_networks(checkpoint_path=None):
+    """Create robot, policy/value networks, optimizers, rng, and norm.
+
+    If checkpoint_path is provided, the policy weights and observation
+    normalization statistics are restored from that checkpoint so training
+    resumes from an existing policy.
+    """
     robot = RobotModel()
     # Initialize robot to proper starting pose (crouch) instead of zeros
     robot.reset(rng=None)
-    policy = PolicyNetwork().to(device)
     value_net = ValueNetwork().to(device)
+    rng = np.random.default_rng(0)
+
+    if checkpoint_path is not None:
+        print(f"Loading checkpoint from {checkpoint_path}...", flush=True)
+        policy, norm = load_checkpoint(checkpoint_path)
+        policy.train()
+        print("  restored policy weights and observation normalization",
+              flush=True)
+    else:
+        policy = PolicyNetwork().to(device)
+        norm = RunningNorm()
+
     policy_opt = torch.optim.Adam(policy.parameters(), lr=POLICY_LR)
     value_opt = torch.optim.Adam(value_net.parameters(), lr=VALUE_LR)
-    rng = np.random.default_rng(0)
-    norm = RunningNorm()
     return robot, policy, value_net, policy_opt, value_opt, rng, norm
 
 
@@ -681,14 +766,16 @@ def evaluate_and_check_success(robot, policy, norm, it, best_return, start_time)
 # Training (PPO)
 # ---------------------------------------------------------------------------
 
-def train(max_iters):
+def train(max_iters, checkpoint_path=None):
     torch.set_num_threads(max(1, torch.get_num_threads()))
-    robot, policy, value_net, policy_opt, value_opt, rng, norm = create_robot_and_networks()
+    robot, policy, value_net, policy_opt, value_opt, rng, norm = create_robot_and_networks(checkpoint_path)
+
+    init_run_dir()
+    log_print(f"training PPO: rollout={ROLLOUT_STEPS} steps, episode="
+          f"{EPISODE_SECONDS:.1f}s, max {max_iters} iterations")
 
     best_return = -1e18
     start = time.time()
-    print(f"training PPO: rollout={ROLLOUT_STEPS} steps, episode="
-          f"{EPISODE_SECONDS:.1f}s, max {max_iters} iterations", flush=True)
 
     for it in range(max_iters):
         # --- collect a rollout batch -------------------------------------
@@ -696,9 +783,9 @@ def train(max_iters):
         transitions = []
         while len(transitions) < ROLLOUT_STEPS:
             rng_ep = np.random.default_rng(int(rng.integers(1 << 30)))
-            _, _, _ = rollout(robot, policy, norm, rng_ep,
-                              joint_noise=0.03, vel_noise=0.05,
-                              collect=transitions)
+            rollout(robot, policy, norm, rng_ep,
+                    joint_noise=0.03, vel_noise=0.05,
+                    collect=transitions)
 
         transitions = transitions[:ROLLOUT_STEPS]
 
@@ -710,10 +797,16 @@ def train(max_iters):
             success, best_return, _ = evaluate_and_check_success(
                 robot, policy, norm, it, best_return, start)
             if success:
+                save_run_weights(policy, norm, it, best_return, success=True)
+                save_run_log(it)
                 return 0
 
-    print(f"stopped after {max_iters} iterations without meeting the success "
-          f"criterion; the best policy is saved in {CHECKPOINT_PATH}.", flush=True)
+    # Final save when the cap is reached
+    save_run_weights(policy, norm, max_iters, best_return)
+    save_run_log(max_iters)
+    save_current_checkpoint(policy, norm, max_iters, best_return)
+    log_print(f"stopped after {max_iters} iterations without meeting the success "
+          f"criterion; weights and logs are saved in {RUN_DIR}.")
     return 1
 
 
@@ -721,12 +814,25 @@ def train(max_iters):
 # Viewer replay
 # ---------------------------------------------------------------------------
 
-def view_result():
+def configure_viewer_options(viewer):
+    """Turn on useful MuJoCo viewer visualization options.
+
+    Enables contact force, center of mass, and body tree rendering so the
+    viewer shows what matters for debugging the stand-up policy.
+    """
+    opt = viewer.opt
+    opt.flags[mujoco.mjtVisFlag.mjVIS_CONTACTFORCE] = True
+    opt.flags[mujoco.mjtVisFlag.mjVIS_COM] = True
+    opt.flags[mujoco.mjtVisFlag.mjVIS_BODYBVH] = True
+
+
+def view_result(checkpoint_path):
     robot = RobotModel()
-    policy, norm = load_checkpoint(CHECKPOINT_PATH)
+    policy, norm = load_checkpoint(checkpoint_path)
 
     with mujoco.viewer.launch_passive(robot.model, robot.data,
                                       show_left_ui=True, show_right_ui=True) as viewer:
+        configure_viewer_options(viewer)
         viewer.cam.azimuth = 135
         viewer.cam.elevation = -15
         viewer.cam.distance = 5.0
@@ -764,18 +870,21 @@ def view_result():
                 time.sleep(max(0.0, robot.dt - (time.perf_counter() - step_start)))
 
 
-def view_train(max_iters):
+def view_train(max_iters, checkpoint_path=None):
     """Run training with live visualization in the viewer."""
     torch.set_num_threads(max(1, torch.get_num_threads()))
-    robot, policy, value_net, policy_opt, value_opt, rng, norm = create_robot_and_networks()
+    robot, policy, value_net, policy_opt, value_opt, rng, norm = create_robot_and_networks(checkpoint_path)
+
+    init_run_dir()
+    log_print(f"training PPO with live view: rollout={ROLLOUT_STEPS} steps, episode="
+          f"{EPISODE_SECONDS:.1f}s, max {max_iters} iterations")
 
     best_return = -1e18
     start = time.time()
-    print(f"training PPO with live view: rollout={ROLLOUT_STEPS} steps, episode="
-          f"{EPISODE_SECONDS:.1f}s, max {max_iters} iterations", flush=True)
 
     with mujoco.viewer.launch_passive(robot.model, robot.data,
                                       show_left_ui=True, show_right_ui=True) as viewer:
+        configure_viewer_options(viewer)
         viewer.cam.azimuth = 135
         viewer.cam.elevation = -15
         viewer.cam.distance = 5.0
@@ -848,6 +957,8 @@ def view_train(max_iters):
                 success, best_return, _ = evaluate_and_check_success(
                     robot, policy, norm, it, best_return, start)
                 if success:
+                    save_run_weights(policy, norm, it, best_return, success=True)
+                    save_run_log(it)
                     # Show success in viewer for a bit
                     for _ in range(100):
                         if not viewer.is_running():
@@ -856,8 +967,12 @@ def view_train(max_iters):
                         time.sleep(0.05)
                     return 0
 
-    print(f"stopped after {max_iters} iterations without meeting the success "
-          f"criterion; the best policy is saved in {CHECKPOINT_PATH}.", flush=True)
+    # Final save when the cap is reached
+    save_run_weights(policy, norm, max_iters, best_return)
+    save_run_log(max_iters)
+    save_current_checkpoint(policy, norm, max_iters, best_return)
+    log_print(f"stopped after {max_iters} iterations without meeting the success "
+          f"criterion; weights and logs are saved in {RUN_DIR}.")
     return 1
 
 
@@ -869,14 +984,19 @@ def main():
                         help="watch training live in the MuJoCo viewer (see failures & resets)")
     parser.add_argument("--iters", type=int, default=200,
                         help="maximum PPO iterations (default 200)")
+    parser.add_argument("--load", type=str, default=None,
+                        help="path to an existing .pt checkpoint to resume training from")
     args = parser.parse_args()
 
     if args.view_result:
-        view_result()
+        if args.load is None:
+            print("Error: --view_result requires --load <checkpoint_path>")
+            return 1
+        view_result(args.load)
         return 0
     if args.view_train:
-        return view_train(args.iters)
-    return train(args.iters)
+        return view_train(args.iters, checkpoint_path=args.load)
+    return train(args.iters, checkpoint_path=args.load)
 
 
 if __name__ == "__main__":
