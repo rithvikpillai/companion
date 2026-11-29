@@ -34,7 +34,7 @@ Observation (34-d):
 
 The training loop runs until the policy passes the success criterion
 (standing for the full episode in every evaluation run) or the iteration
-cap is reached, then saves `stand_policy.pt`.
+cap is reached, then saves `stable_spin_policy.pt`.
 
 Run it with:
 
@@ -59,7 +59,7 @@ import torch.nn.functional as F
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 SCENE_PATH = "scene.xml"
-CHECKPOINT_PATH = "stand_policy.pt"
+CHECKPOINT_PATH = "stable_spin_policy.pt"
 
 # ---------------------------------------------------------------------------
 # Task definition
