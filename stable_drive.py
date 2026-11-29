@@ -122,6 +122,21 @@ ROLLOUT_STEPS = 2048
 MAX_GRAD_NORM = 0.5
 # REWARD_SCALE removed - train on true returns for consistency
 
+# Reward coefficients (named constants for tuning/maintenance)
+# Locomotion reward terms
+REWARD_WZ_TRACKING = 0.5       # weight for wz tracking: 0.5 * exp(-4*(wz_cmd - wz)^2)
+REWARD_VZ_PENALTY = 2.0        # -2.0 * vz^2
+REWARD_ACCEL_PENALTY = 2.5e-7  # -2.5e-7 * ||qdd||^2
+REWARD_POWER_PENALTY = 2e-5    # -2e-5 * Σ(|tau|*|qd|)
+REWARD_TORQUE_PENALTY = 1e-4   # -1e-4 * ||tau||^2
+REWARD_ACTION_RATE_PENALTY = 0.01   # -0.01 * ||a_t - a_(t-1)||^2
+REWARD_ACTION_SMOOTH_PENALTY = 0.01 # -0.01 * ||a_t - 2*a_(t-1) + a_(t-2)||^2
+REWARD_COLLISION_PENALTY = 1.0      # -1.0 * n_collision
+REWARD_JOINT_LIMIT_PENALTY = 2.0    # -2.0 * n_limitation
+# r_loco combination: r_lin = 0.5 * dir_reward + 0.5 * r_stable * mag_reward
+REWARD_LIN_DIR_WEIGHT = 0.5
+REWARD_LIN_MAG_WEIGHT = 0.5
+
 # Training success criterion, checked on deterministic evaluation episodes.
 EVAL_SEEDS = (11, 22, 33, 44, 55)
 EVAL_EVERY = 5
@@ -159,6 +174,7 @@ class RobotModel:
         self.base_body = mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_BODY, "base")
         self.leg_qpos = np.array([joint_qpos_adr(self.model, n) for n in LEG_JOINTS])
         self.leg_dof = np.array([joint_dof_adr(self.model, n) for n in LEG_JOINTS])
+        self.wheel_qpos = np.array([joint_qpos_adr(self.model, n) for n in WHEEL_JOINTS])
         self.wheel_dof = np.array([joint_dof_adr(self.model, n) for n in WHEEL_JOINTS])
         self.floor_geom = mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_GEOM, "floor")
         self.wheel_geoms = [
@@ -183,9 +199,6 @@ class RobotModel:
         # For action smoothness terms (action rate and action smoothness)
         self.prev_action_1 = np.zeros(ACTION_DIM)  # a_{t-1}
         self.prev_action_2 = np.zeros(ACTION_DIM)  # a_{t-2}
-
-        # For collision detection
-        self.prev_collision_count = 0
 
         # Joint limits for limitation penalty
         # Need to get joint IDs first, then use jnt_range
@@ -231,8 +244,6 @@ class RobotModel:
         # Reset action history
         self.prev_action_1.fill(0.0)
         self.prev_action_2.fill(0.0)
-        # Reset collision count
-        self.prev_collision_count = 0
 
     def gravity_body(self):
         R = np.asarray(self.data.xmat[self.base_body]).reshape(3, 3)
@@ -292,7 +303,7 @@ class RobotModel:
                 violations += 1
         return violations
 
-    def observe(self, prev_action):
+    def observe(self, prev_action, update_history=True):
         d = self.data
         R = np.asarray(d.xmat[self.base_body]).reshape(3, 3)
 
@@ -327,10 +338,11 @@ class RobotModel:
         ])
 
         # Update history buffers (after computing current observation)
-        self.h_pos[self.history_idx] = pos_error
-        self.h_vel[self.history_idx] = all_joint_vel
-        self.history_idx = (self.history_idx + 1) % HISTORY_LEN
-        self.history_filled = min(self.history_filled + 1, HISTORY_LEN)
+        if update_history:
+            self.h_pos[self.history_idx] = pos_error
+            self.h_vel[self.history_idx] = all_joint_vel
+            self.history_idx = (self.history_idx + 1) % HISTORY_LEN
+            self.history_filled = min(self.history_filled + 1, HISTORY_LEN)
 
         # Flatten history (oldest first): h_pos (60) + h_vel (80) = 140
         # We need to order from oldest to newest: t-10, t-9, ..., t-1
@@ -364,7 +376,7 @@ class RobotModel:
         d.ctrl[6:] = np.clip(action[6:] * WHEEL_TORQUE, -WHEEL_TORQUE, WHEEL_TORQUE)
         mj.mj_step(self.model, d)
 
-    def step_reward(self, action, prev_action):
+    def step_reward(self, action):
         d = self.data
         gravity = self.gravity_body()
         vx, vy, vz = (float(v) for v in d.qvel[0:3])
@@ -418,46 +430,47 @@ class RobotModel:
         # Magnitude reward: exp(-k_mag * (||v_cmd_xy|| - ||v_xy||)^2)
         mag_reward = math.exp(-K_MAG * (v_cmd_norm - v_norm)**2)
 
-        r_lin = 0.5 * dir_reward + 0.5 * r_stable * mag_reward
+        r_lin = (REWARD_LIN_DIR_WEIGHT * dir_reward +
+                 REWARD_LIN_MAG_WEIGHT * r_stable * mag_reward)
 
         # --- LOCOMOTION REWARD (r_loco) ---
         r_loco = 0.0
 
         # + 0.5 * exp(-4*(wz_cmd - wz)^2) ; ang velocity tracking
         wz_cmd = self.command[2]
-        r_loco += 0.5 * math.exp(-4.0 * (wz_cmd - wz)**2)
+        r_loco += REWARD_WZ_TRACKING * math.exp(-4.0 * (wz_cmd - wz)**2)
 
         # - 2.0 * vz^2 # lin velocity in z
-        r_loco -= 2.0 * vz**2
+        r_loco -= REWARD_VZ_PENALTY * vz**2
 
         # - 2.5e-7 * ||qdd||^2 # joint acceleration
         qdd = self.get_joint_accelerations()
-        r_loco -= 2.5e-7 * float(np.sum(qdd**2))
+        r_loco -= REWARD_ACCEL_PENALTY * float(np.sum(qdd**2))
 
         # - 2e-5 * Σ(|tau|*|qd|) # joint power
         tau = d.ctrl[:8]  # leg + wheel torques
         qd = np.concatenate([d.qvel[self.leg_dof], d.qvel[self.wheel_dof]])
         joint_power = np.sum(np.abs(tau) * np.abs(qd))
-        r_loco -= 2e-5 * joint_power
+        r_loco -= REWARD_POWER_PENALTY * joint_power
 
         # - 1e-4 * ||tau||^2 # joint torque
-        r_loco -= 1e-4 * float(np.sum(tau**2))
+        r_loco -= REWARD_TORQUE_PENALTY * float(np.sum(tau**2))
 
         # - 0.01 * ||a_t - a_(t-1)||^2 # action rate
         action_rate = np.sum((action - self.prev_action_1)**2)
-        r_loco -= 0.01 * action_rate
+        r_loco -= REWARD_ACTION_RATE_PENALTY * action_rate
 
         # - 0.01 * ||a_t - 2*a_(t-1) + a_(t-2)||^2 # action smoothness
         action_smooth = np.sum((action - 2*self.prev_action_1 + self.prev_action_2)**2)
-        r_loco -= 0.01 * action_smooth
+        r_loco -= REWARD_ACTION_SMOOTH_PENALTY * action_smooth
 
         # - 1.0 * n_collision # collision
         n_collision = self.count_collisions()
-        r_loco -= 1.0 * n_collision
+        r_loco -= REWARD_COLLISION_PENALTY * n_collision
 
         # - 2.0 * n_limitation # joint limits
         n_limitation = self.count_joint_limit_violations()
-        r_loco -= 2.0 * n_limitation
+        r_loco -= REWARD_JOINT_LIMIT_PENALTY * n_limitation
 
         # Total reward: r = r_stable + r_stable * r_lin + r_loco
         reward = r_stable + r_stable * r_lin + r_loco
@@ -642,15 +655,25 @@ def rollout(robot, policy, norm, rng, joint_noise=0.0, vel_noise=0.0,
         if deterministic:
             action_t = policy.act(obs_t, deterministic=True)
             action = action_t.squeeze(0).cpu().numpy()
-            raw_t = torch.zeros_like(action_t)  # placeholder for collection
-            log_prob_t = torch.zeros(1, device=device)
-            entropy_t = torch.zeros(1, device=device)
+            # Deterministic actions don't have meaningful raw_actions/log_probs/entropy
+            # Only provide valid values if collecting transitions
+            if collect is not None:
+                # For deterministic evaluation, we don't have meaningful raw actions
+                # Use the action itself as raw (since tanh is deterministic) and compute log_prob
+                # This is a design choice - alternatively could raise an error
+                raw_t = action_t
+                log_prob_t = torch.zeros(1, device=device)
+                entropy_t = torch.zeros(1, device=device)
+            else:
+                raw_t = None
+                log_prob_t = None
+                entropy_t = None
         else:
             action_t, raw_t, log_prob_t, entropy_t = policy.sample(obs_t)
             action = action_t.squeeze(0).cpu().numpy()
 
         robot.apply_action(action)
-        reward, r_terms = robot.step_reward(action, prev_action)
+        reward, r_terms = robot.step_reward(action)
 
         # Accumulate reward terms for final summary
         for k in reward_terms_accum:
@@ -663,7 +686,7 @@ def rollout(robot, policy, norm, rng, joint_noise=0.0, vel_noise=0.0,
         total += reward
 
         if collect is not None:
-            next_obs = robot.observe(action)
+            next_obs = robot.observe(action, update_history=False)
             next_obs_t = torch.from_numpy(norm.normalize(next_obs)).float().squeeze(0).to(device)
             collect.append((obs_t.squeeze(0), raw_t.squeeze(0),
                             log_prob_t.squeeze(0), entropy_t.squeeze(0),
@@ -775,7 +798,7 @@ def ppo_update(transitions, policy, value_net, policy_opt, value_opt):
     entropies_old = torch.stack([t[3] for t in transitions]).to(device)
     rewards = torch.tensor([t[4] for t in transitions], dtype=torch.float32, device=device)
     dones = torch.tensor([t[5] for t in transitions], dtype=torch.float32, device=device)
-    truncated = torch.tensor([t[6] for t in transitions], dtype=torch.float32, device=device)
+    # truncated = torch.tensor([t[6] for t in transitions], dtype=torch.float32, device=device)  # UNUSED - not used in PPO update
     next_obs = torch.stack([t[7] for t in transitions]).to(device)
 
     with torch.no_grad():
@@ -1012,7 +1035,7 @@ def view_train(max_iters):
                     action = action_t.squeeze(0).cpu().numpy()
 
                     robot.apply_action(action)
-                    reward, _ = robot.step_reward(action, prev_action)
+                    reward, _ = robot.step_reward(action)
 
                     done = robot.terminated()
                     steps_this_ep += 1
@@ -1020,7 +1043,7 @@ def view_train(max_iters):
                     if done:
                         reward -= FALL_PENALTY
 
-                    next_obs = robot.observe(action)
+                    next_obs = robot.observe(action, update_history=False)
                     next_obs_t = torch.from_numpy(norm.normalize(next_obs)).float().squeeze(0).to(device)
                     transitions.append((obs_t.squeeze(0), raw_t.squeeze(0),
                                         log_prob_t.squeeze(0), entropy_t.squeeze(0),
