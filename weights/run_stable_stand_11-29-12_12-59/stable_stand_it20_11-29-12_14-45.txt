@@ -1,0 +1,205 @@
+training PPO with live view: rollout=2048 steps, episode=20.0s, max 5000 iterations
+Iter   0 | Eval     -3118     -- | Best     -3118 | Survival  0.35s     --
+═════════════════════════════════════════════════════════════════════════════
+TRAIN
+Metric                                Current     Δ Prev         Best
+─────────────────────────────────────────────────────────────────────────────
+Mean Return                             -3118         --        -3118
+Best Episode Return                     -1730         --        -1730
+Mean Length                             176 stp        --          nan
+Episodes / Rollout                          5
+
+REWARD BREAKDOWN (avg / step)
+Term                                    Value     Δ Prev  Contribution
+─────────────────────────────────────────────────────────────────────────────
+motion                                 -14.93         --         72.6%
+symmetry                                -3.96         --         19.3%
+leg_motion                               0.00         --          0.0%
+upright                                  0.85         --          4.2%
+ctrl                                    -0.00         --          0.0%
+smooth                                  -0.00         --          0.0%
+wheel                                   -0.74         --          3.6%
+
+TASK PERFORMANCE
+Metric                                Current     Δ Prev         Best
+─────────────────────────────────────────────────────────────────────────────
+Distance                               0.10 m        --        nan m
+Avg Forward Speed                      2.08 m/s        --        nan m/s
+Survival                               0.35 s         --        nan s
+Falls                                       5
+
+PHYSICS
+Metric                                Current     Δ Prev         Best
+─────────────────────────────────────────────────────────────────────────────
+Height (z)                            0.627         --        nan
+Avg Tilt                             60.6°        --        nan°
+Max Tilt                             61.0°
+
+ENERGY & CONTROL
+Metric                                Current     Δ Prev         Best
+─────────────────────────────────────────────────────────────────────────────
+Control Cost                         200.83         --        nan
+
+Iter   5 | Eval     -1513 +1604.65 ▲ | Best     -1513 | Survival  0.44s +0.09 ▲
+═════════════════════════════════════════════════════════════════════════════
+TRAIN
+Metric                                Current     Δ Prev         Best
+─────────────────────────────────────────────────────────────────────────────
+Mean Return                             -1513 +1604.65 ▲        -1513
+Best Episode Return                      -814         --         -814
+Mean Length                             222 stp  +46.60 ▲          176
+Episodes / Rollout                          5
+
+REWARD BREAKDOWN (avg / step)
+Term                                    Value     Δ Prev  Contribution
+─────────────────────────────────────────────────────────────────────────────
+motion                                  -6.99    +7.94 ▲         77.1%
+symmetry                                -1.43    +2.53 ▲         15.8%
+leg_motion                               0.00    +0.00 –          0.0%
+upright                                  0.55    -0.31 ▼          6.0%
+ctrl                                    -0.00    +0.00 ▲          0.0%
+smooth                                  -0.00    +0.00 ▲          0.0%
+wheel                                    0.01    +0.75 ▲          0.1%
+
+TASK PERFORMANCE
+Metric                                Current     Δ Prev         Best
+─────────────────────────────────────────────────────────────────────────────
+Distance                               0.15 m   +0.05 ▲       0.10 m
+Avg Forward Speed                      1.95 m/s   -0.13 ▼       2.08 m/s
+Survival                               0.44 s    +0.09 ▲       0.35 s
+Falls                                       5
+
+PHYSICS
+Metric                                Current     Δ Prev         Best
+─────────────────────────────────────────────────────────────────────────────
+Height (z)                            0.627    -0.00 ▼      0.627
+Avg Tilt                             59.5°   -1.06 ▼       60.6°
+Max Tilt                             60.5°
+
+ENERGY & CONTROL
+Metric                                Current     Δ Prev         Best
+─────────────────────────────────────────────────────────────────────────────
+Control Cost                         163.70   -37.13 ▼     200.83
+
+Iter  10 | Eval     -2177 -663.18 ▼ | Best     -1513 | Survival  0.33s -0.11 ▼
+═════════════════════════════════════════════════════════════════════════════
+TRAIN
+Metric                                Current     Δ Prev         Best
+─────────────────────────────────────────────────────────────────────────────
+Mean Return                             -2177  -663.18 ▼        -1513
+Best Episode Return                     -1336         --         -814
+Mean Length                             167 stp  -55.80 ▼          222
+Episodes / Rollout                          5
+
+REWARD BREAKDOWN (avg / step)
+Term                                    Value     Δ Prev  Contribution
+─────────────────────────────────────────────────────────────────────────────
+motion                                 -12.86    -5.87 ▼         82.2%
+symmetry                                -1.71    -0.28 ▼         11.0%
+leg_motion                               0.00    +0.00 –          0.0%
+upright                                  0.72    +0.18 ▲          4.6%
+ctrl                                    -0.00    +0.00 ▲          0.0%
+smooth                                  -0.00    -0.00 ▼          0.0%
+wheel                                   -0.26    -0.27 ▼          1.7%
+
+TASK PERFORMANCE
+Metric                                Current     Δ Prev         Best
+─────────────────────────────────────────────────────────────────────────────
+Distance                               0.09 m   -0.06 ▼       0.15 m
+Avg Forward Speed                      1.97 m/s   +0.02 ▲       1.95 m/s
+Survival                               0.33 s    -0.11 ▼       0.44 s
+Falls                                       5
+
+PHYSICS
+Metric                                Current     Δ Prev         Best
+─────────────────────────────────────────────────────────────────────────────
+Height (z)                            0.627    -0.00 ▼      0.627
+Avg Tilt                             60.4°   +0.94 ▲       59.5°
+Max Tilt                             60.5°
+
+ENERGY & CONTROL
+Metric                                Current     Δ Prev         Best
+─────────────────────────────────────────────────────────────────────────────
+Control Cost                         162.40    -1.30 ▼     163.70
+
+Iter  15 | Eval     -1835 +341.16 ▲ | Best     -1513 | Survival  0.36s +0.03 ▲
+═════════════════════════════════════════════════════════════════════════════
+TRAIN
+Metric                                Current     Δ Prev         Best
+─────────────────────────────────────────────────────────────────────────────
+Mean Return                             -1835  +341.16 ▲        -1513
+Best Episode Return                     -1217         --         -814
+Mean Length                             181 stp  +14.20 ▲          167
+Episodes / Rollout                          5
+
+REWARD BREAKDOWN (avg / step)
+Term                                    Value     Δ Prev  Contribution
+─────────────────────────────────────────────────────────────────────────────
+motion                                 -10.63    +2.23 ▲         84.0%
+symmetry                                -1.25    +0.46 ▲          9.9%
+leg_motion                               0.00    +0.00 –          0.0%
+upright                                  0.56    -0.16 ▼          4.4%
+ctrl                                    -0.00    +0.00 ▲          0.0%
+smooth                                  -0.00    +0.00 ▲          0.0%
+wheel                                    0.12    +0.38 ▲          0.9%
+
+TASK PERFORMANCE
+Metric                                Current     Δ Prev         Best
+─────────────────────────────────────────────────────────────────────────────
+Distance                               0.11 m   +0.02 ▲       0.09 m
+Avg Forward Speed                      1.94 m/s   -0.04 ▼       1.97 m/s
+Survival                               0.36 s    +0.03 ▲       0.33 s
+Falls                                       5
+
+PHYSICS
+Metric                                Current     Δ Prev         Best
+─────────────────────────────────────────────────────────────────────────────
+Height (z)                            0.627    +0.00 ▲      0.627
+Avg Tilt                             60.3°   -0.10 ▼       60.4°
+Max Tilt                             60.6°
+
+ENERGY & CONTROL
+Metric                                Current     Δ Prev         Best
+─────────────────────────────────────────────────────────────────────────────
+Control Cost                         141.09   -21.31 ▼     162.40
+
+Iter  20 | Eval     -1245 +590.36 ▲ | Best     -1245 | Survival  0.43s +0.07 ▲
+═════════════════════════════════════════════════════════════════════════════
+TRAIN
+Metric                                Current     Δ Prev         Best
+─────────────────────────────────────────────────────────────────────────────
+Mean Return                             -1245  +590.36 ▲        -1245
+Best Episode Return                      -793         --         -793
+Mean Length                             216 stp  +35.60 ▲          181
+Episodes / Rollout                          5
+
+REWARD BREAKDOWN (avg / step)
+Term                                    Value     Δ Prev  Contribution
+─────────────────────────────────────────────────────────────────────────────
+motion                                  -6.61    +4.02 ▲         80.9%
+symmetry                                -0.61    +0.65 ▲          7.5%
+leg_motion                               0.00    +0.00 –          0.0%
+upright                                 -0.23    -0.79 ▼          2.8%
+ctrl                                    -0.00    -0.00 ▼          0.0%
+smooth                                  -0.00    -0.00 ▼          0.0%
+wheel                                    0.61    +0.49 ▲          7.4%
+
+TASK PERFORMANCE
+Metric                                Current     Δ Prev         Best
+─────────────────────────────────────────────────────────────────────────────
+Distance                               0.05 m   -0.05 ▼       0.11 m
+Avg Forward Speed                      1.90 m/s   -0.03 ▼       1.94 m/s
+Survival                               0.43 s    +0.07 ▲       0.36 s
+Falls                                       5
+
+PHYSICS
+Metric                                Current     Δ Prev         Best
+─────────────────────────────────────────────────────────────────────────────
+Height (z)                            0.627    -0.00 ▼      0.627
+Avg Tilt                             60.4°   +0.10 ▲       60.3°
+Max Tilt                             60.7°
+
+ENERGY & CONTROL
+Metric                                Current     Δ Prev         Best
+─────────────────────────────────────────────────────────────────────────────
+Control Cost                         147.11    +6.02 ▲     141.09
