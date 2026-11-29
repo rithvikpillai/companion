@@ -15,25 +15,28 @@ that
 
 Architecture (PyTorch):
 
-    Actor: observation (34) -> Linear(34, 512) -> ELU
-                         -> Linear(512, 256) -> ELU
-                         -> Linear(256, 128) -> ELU
-                         -> Linear(128, 8)  -> mean of a diagonal Gaussian
-    action           -> 8 joint commands (6 leg targets + 2 wheel torques)
-
-    Critic: observation (34) -> Linear(34, 512) -> ELU
+    Actor: observation (174) -> Linear(174, 512) -> ELU
                           -> Linear(512, 256) -> ELU
                           -> Linear(256, 128) -> ELU
-                          -> Linear(128, 1)  -> value baseline for PPO Training uses the standard clipped PPO objective
+                          -> Linear(128, 8)  -> mean of a diagonal Gaussian
+    action             -> 8 joint commands (6 leg targets + 2 wheel torques)
+
+    Critic: observation (174) -> Linear(174, 512) -> ELU
+                           -> Linear(512, 256) -> ELU
+                           -> Linear(256, 128) -> ELU
+                           -> Linear(128, 1)  -> value baseline for PPO Training uses the standard clipped PPO objective
 with GAE, minibatches and several epochs per rollout batch, which is far
 more sample-efficient here than the finite-difference search first tried.
 
-Observation (34-d):
-    gravity vector in the base frame (3), base linear velocity in the base
-    frame (3), base angular velocity (3), leg joint positions (6), leg joint
-    velocities (6), wheel angular velocities (2), previous action (8), base
-    height (1), wheel contact forces normalised by half the robot's weight
-    (2).
+Observation (174-d):
+    Current frame (34-d):
+        gravity vector in the base frame (3), base linear velocity in the base
+        frame (3), base angular velocity (3), commands (3: target v_x, v_y, w_yaw),
+        position error for 6 revolute joints (6), all joint velocities (8: 6 leg + 2 wheel),
+        previous action (8).
+    Historical observations (140-d):
+        position errors of 6 revolute joints over last 10 frames (60),
+        joint velocities over last 10 frames (80).
 
 The training loop runs until the policy passes the success criterion
 (standing for the full episode in every evaluation run) or the iteration
@@ -97,7 +100,9 @@ LEG_TORQUE_LIMIT = 30.0
 WHEEL_TORQUE = 10
 
 ACTION_DIM = 8
-OBS_DIM = 34
+# New observation space: 34 (current) + 60 (h_pos) + 80 (h_vel) = 174
+OBS_DIM = 174
+HISTORY_LEN = 10
 
 # PPO hyperparameters.
 GAMMA = 0.995
@@ -158,6 +163,18 @@ class RobotModel:
         self.total_mass = float(np.sum(self.model.body_mass))
         self.force_scale = self.total_mass * 9.81 / 2.0
 
+        # Default joint positions (crouch pose) for computing position errors
+        self.default_qpos = JOINT_CENTERS.copy()
+
+        # History buffers for position errors and velocities
+        self.h_pos = np.zeros((HISTORY_LEN, 6), dtype=np.float64)  # 10 frames × 6 joints
+        self.h_vel = np.zeros((HISTORY_LEN, 8), dtype=np.float64)  # 10 frames × 8 joints
+        self.history_idx = 0
+        self.history_filled = 0
+
+        # Command vector (target v_x, v_y, w_yaw)
+        self.command = np.zeros(3, dtype=np.float64)
+
     def reset(self, rng=None, joint_noise=0.0, vel_noise=0.0):
         """Reset the robot to deep crouch starting pose."""
         m, d = self.model, self.data
@@ -183,6 +200,14 @@ class RobotModel:
                 d.qvel[:] += vel_noise * rng.standard_normal(self.model.nv)
         mj.mj_forward(m, d)
 
+        # Reset history buffers
+        self.h_pos.fill(0.0)
+        self.h_vel.fill(0.0)
+        self.history_idx = 0
+        self.history_filled = 0
+        # Reset command to zero
+        self.command.fill(0.0)
+
     def gravity_body(self):
         R = np.asarray(self.data.xmat[self.base_body]).reshape(3, 3)
         return R.T @ np.array([0.0, 0.0, -1.0])
@@ -206,20 +231,64 @@ class RobotModel:
     def observe(self, prev_action):
         d = self.data
         R = np.asarray(d.xmat[self.base_body]).reshape(3, 3)
+
+        # Gravity projection on body axes (g_proj ∈ R^3)
         gravity = R.T @ np.array([0.0, 0.0, -1.0])
+
+        # Linear velocity in body frame (v_t ∈ R^3)
         lin_vel = R.T @ d.qvel[0:3]
+
+        # Angular velocity (w_t ∈ R^3) - already in body frame
         ang_vel = d.qvel[3:6]
-        return np.concatenate([
+
+        # Position error for 6 revolute joints (e_t = q_t - q_default)
+        leg_qpos = d.qpos[self.leg_qpos]
+        pos_error = leg_qpos - self.default_qpos
+
+        # All joint velocities (q_dot ∈ R^8): 6 leg + 2 wheel
+        leg_vel = d.qvel[self.leg_dof]
+        wheel_vel = d.qvel[self.wheel_dof]
+        all_joint_vel = np.concatenate([leg_vel, wheel_vel])
+
+        # Current frame observation (34 dims):
+        # gravity (3) + lin_vel (3) + ang_vel (3) + command (3) + pos_error (6) + all_joint_vel (8) + prev_action (8) = 34
+        current_obs = np.concatenate([
             gravity,
             lin_vel,
             ang_vel,
-            d.qpos[self.leg_qpos],
-            d.qvel[self.leg_dof],
-            d.qvel[self.wheel_dof],
+            self.command,
+            pos_error,
+            all_joint_vel,
             prev_action,
-            [d.qpos[2]],
-            self.wheel_contact_forces(),
-        ]).astype(np.float64)
+        ])
+
+        # Update history buffers (after computing current observation)
+        self.h_pos[self.history_idx] = pos_error
+        self.h_vel[self.history_idx] = all_joint_vel
+        self.history_idx = (self.history_idx + 1) % HISTORY_LEN
+        self.history_filled = min(self.history_filled + 1, HISTORY_LEN)
+
+        # Flatten history (oldest first): h_pos (60) + h_vel (80) = 140
+        # We need to order from oldest to newest: t-10, t-9, ..., t-1
+        if self.history_filled == HISTORY_LEN:
+            # Buffer is full, start from history_idx (oldest)
+            h_pos_flat = self.h_pos[self.history_idx:].flatten()
+            h_pos_flat = np.concatenate([h_pos_flat, self.h_pos[:self.history_idx].flatten()])
+            h_vel_flat = self.h_vel[self.history_idx:].flatten()
+            h_vel_flat = np.concatenate([h_vel_flat, self.h_vel[:self.history_idx].flatten()])
+        else:
+            # Buffer not full yet, pad with zeros at the beginning (oldest)
+            h_pos_flat = np.zeros(60, dtype=np.float64)
+            h_vel_flat = np.zeros(80, dtype=np.float64)
+            if self.history_filled > 0:
+                # Fill from the end (most recent)
+                start_idx = 60 - self.history_filled * 6
+                h_pos_flat[start_idx:] = self.h_pos[:self.history_filled].flatten()
+                start_idx = 80 - self.history_filled * 8
+                h_vel_flat[start_idx:] = self.h_vel[:self.history_filled].flatten()
+
+        # Full observation: 34 + 140 = 174
+        return np.concatenate([current_obs, h_pos_flat, h_vel_flat]).astype(np.float64)
 
     def apply_action(self, action):
         d = self.data
@@ -306,7 +375,7 @@ class PolicyNetwork(nn.Module):
     Uses SAC-style tanh squashing for bounded actions with correct log-prob correction.
     Action space: [-1, 1]^8
 
-    Architecture: 34 -> 512 -> 256 -> 128 -> 8 (ELU activations)
+    Architecture: 174 -> 512 -> 256 -> 128 -> 8 (ELU activations)
     """
 
     INIT_LOG_STD = -1.2  # std ~= 0.30
@@ -378,7 +447,7 @@ class PolicyNetwork(nn.Module):
 class ValueNetwork(nn.Module):
     """Feedforward critic for the PPO advantage baseline.
 
-    Architecture: 34 -> 512 -> 256 -> 128 -> 1 (ELU activations)
+    Architecture: 174 -> 512 -> 256 -> 128 -> 1 (ELU activations)
     """
 
     def __init__(self):
