@@ -104,6 +104,11 @@ ACTION_DIM = 8
 OBS_DIM = 174
 HISTORY_LEN = 10
 
+# New reward hyperparameters
+K_DIR = 2.0       # Direction tracking sharpness
+K_MAG = 1.0       # Magnitude tracking sharpness
+TARGET_Z = 0.65   # Target base height
+
 # PPO hyperparameters.
 GAMMA = 0.995
 LAMBDA = 0.95
@@ -175,6 +180,22 @@ class RobotModel:
         # Command vector (target v_x, v_y, w_yaw)
         self.command = np.zeros(3, dtype=np.float64)
 
+        # For action smoothness terms (action rate and action smoothness)
+        self.prev_action_1 = np.zeros(ACTION_DIM)  # a_{t-1}
+        self.prev_action_2 = np.zeros(ACTION_DIM)  # a_{t-2}
+
+        # For collision detection
+        self.prev_collision_count = 0
+
+        # Joint limits for limitation penalty
+        # Need to get joint IDs first, then use jnt_range
+        self.leg_joint_ids = np.array([mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_JOINT, n) for n in LEG_JOINTS])
+        self.wheel_joint_ids = np.array([mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_JOINT, n) for n in WHEEL_JOINTS])
+        self.joint_limits_lower = self.model.jnt_range[self.leg_joint_ids, 0]
+        self.joint_limits_upper = self.model.jnt_range[self.leg_joint_ids, 1]
+        self.wheel_limits_lower = self.model.jnt_range[self.wheel_joint_ids, 0]
+        self.wheel_limits_upper = self.model.jnt_range[self.wheel_joint_ids, 1]
+
     def reset(self, rng=None, joint_noise=0.0, vel_noise=0.0):
         """Reset the robot to deep crouch starting pose."""
         m, d = self.model, self.data
@@ -207,6 +228,11 @@ class RobotModel:
         self.history_filled = 0
         # Reset command to zero
         self.command.fill(0.0)
+        # Reset action history
+        self.prev_action_1.fill(0.0)
+        self.prev_action_2.fill(0.0)
+        # Reset collision count
+        self.prev_collision_count = 0
 
     def gravity_body(self):
         R = np.asarray(self.data.xmat[self.base_body]).reshape(3, 3)
@@ -227,6 +253,44 @@ class RobotModel:
                     mj.mj_contactForce(self.model, self.data, i, vec)
                     forces[k] += abs(vec[0])
         return forces / self.force_scale
+
+    def get_com_position(self):
+        """Get center of mass position in world frame."""
+        # Compute overall CoM from subtree_com weighted by body mass
+        return np.sum(self.data.subtree_com * self.model.body_mass[:, np.newaxis], axis=0) / np.sum(self.model.body_mass)
+
+    def get_joint_accelerations(self):
+        """Get joint accelerations (qdd) for all actuated joints."""
+        # qacc is the acceleration of all DoFs
+        # We want leg joints (6) + wheel joints (2) = 8
+        leg_acc = self.data.qacc[self.leg_dof]
+        wheel_acc = self.data.qacc[self.wheel_dof]
+        return np.concatenate([leg_acc, wheel_acc])
+
+    def count_collisions(self):
+        """Count non-wheel/floor collisions."""
+        collision_count = 0
+        wheel_geom_set = set(self.wheel_geoms)
+        wheel_geom_set.add(self.floor_geom)
+        for i in range(self.data.ncon):
+            con = self.data.contact[i]
+            if con.geom1 not in wheel_geom_set or con.geom2 not in wheel_geom_set:
+                collision_count += 1
+        return collision_count
+
+    def count_joint_limit_violations(self):
+        """Count joint limit violations for actuated joints."""
+        violations = 0
+        q = self.data.qpos
+        # Check leg joints
+        for i, idx in enumerate(self.leg_qpos):
+            if q[idx] < self.joint_limits_lower[i] + 0.05 or q[idx] > self.joint_limits_upper[i] - 0.05:
+                violations += 1
+        # Check wheel joints
+        for i, idx in enumerate(self.wheel_dof):
+            if q[idx] < self.wheel_limits_lower[i] + 0.05 or q[idx] > self.wheel_limits_upper[i] - 0.05:
+                violations += 1
+        return violations
 
     def observe(self, prev_action):
         d = self.data
@@ -305,55 +369,108 @@ class RobotModel:
         gravity = self.gravity_body()
         vx, vy, vz = (float(v) for v in d.qvel[0:3])
         wx, wy, wz = (float(v) for v in d.qvel[3:6])
-        reward = 1.0
-        # Uprightness
-        tilt = gravity[0]**2 + gravity[1]**2
-        r_upright = -5.0 * tilt + 3.0 * math.exp(-12.0 * tilt)
-        reward += r_upright
-        # Low body motion
-        r_motion = -0.10 * (vx**2 + vy**2) - 0.15 * (vz**2) - 0.05 * (wx**2 + wy**2) - 0.02 * (wz**2)
-        reward += r_motion
-        # Symmetric leg usage
-        q = d.qpos[self.leg_qpos]
-        left_hip_roll, left_hip_pitch, left_knee = q[0:3]
-        right_hip_roll, right_hip_pitch, right_knee = q[3:6]
-        symmetry_error = (
-            (left_hip_roll + right_hip_roll)**2 +
-            (left_hip_pitch - right_hip_pitch)**2 +
-            (left_knee - right_knee)**2
-        )
-        r_symmetry = -0.25 * symmetry_error
-        reward += r_symmetry
-        # Adaptive crouching
-        knee_bend = 0.5 * (abs(left_knee) + abs(right_knee))
-        r_crouch = 0.30 * tilt * knee_bend
-        reward += r_crouch
-        # Prefer wheel support
+
+        # --- STABILITY REWARD (r_stable) ---
+        # p_err = norm(com_xy - support_center_xy)
+        com_pos = self.get_com_position()
+
+        # Compute support center from wheel contact points
         wheel_forces = self.wheel_contact_forces()
-        left_contact = min(1.0, wheel_forces[0])
-        right_contact = min(1.0, wheel_forces[1])
-        wheel_support = left_contact + right_contact
-        r_wheel = 1.0 * wheel_support  # Reduced from 3.0 to balance with upright reward
-        if wheel_support > 1.8:
-            r_wheel += 1.0  # Reduced bonus from 2.0
-        reward += r_wheel
-        # Prefer rolling over stepping
-        leg_vel = d.qvel[self.leg_dof]
-        leg_motion = float(np.sum(leg_vel**2))
-        stable_factor = math.exp(-15.0 * tilt)
-        r_leg_motion = -0.03 * stable_factor * leg_motion
-        reward += r_leg_motion
-        # Control effort
-        r_ctrl = -1e-5 * float(np.sum(d.ctrl**2))
-        reward += r_ctrl
-        # Action smoothness
-        r_smooth = -0.01 * float(np.sum((action - prev_action)**2))
-        reward += r_smooth
+        left_wheel_pos = self.data.geom_xpos[self.wheel_geoms[0]][:2]
+        right_wheel_pos = self.data.geom_xpos[self.wheel_geoms[1]][:2]
+
+        # Support center is the midpoint between wheels that have contact
+        # Weight by contact force
+        total_force = wheel_forces[0] + wheel_forces[1]
+        if total_force > 1e-3:
+            support_center_xy = (wheel_forces[0] * left_wheel_pos + wheel_forces[1] * right_wheel_pos) / total_force
+        else:
+            # Fallback: midpoint between wheels
+            support_center_xy = 0.5 * (left_wheel_pos + right_wheel_pos)
+
+        p_err = np.linalg.norm(com_pos[:2] - support_center_xy)
+
+        # z_err = |z_target - z|
+        z_err = abs(TARGET_Z - com_pos[2])
+
+        # ω_err = |ω_roll| + |ω_pitch|
+        omega_err = abs(wx) + abs(wy)
+
+        r_stable = math.exp(-(p_err + z_err + omega_err))
+
+        # --- DECOUPLED VELOCITY TRACKING (r_lin) ---
+        # Command velocities (v_cmd_xy)
+        v_cmd_x, v_cmd_y = self.command[0], self.command[1]
+        v_cmd_xy = np.array([v_cmd_x, v_cmd_y])
+        v_xy = np.array([vx, vy])
+
+        v_cmd_norm = np.linalg.norm(v_cmd_xy)
+        v_norm = np.linalg.norm(v_xy)
+
+        if v_cmd_norm > 1e-6 and v_norm > 1e-6:
+            # Direction reward: exp(k_dir * (cos(v_cmd_xy, v_xy) - 1))
+            cos_angle = np.dot(v_cmd_xy, v_xy) / (v_cmd_norm * v_norm)
+            cos_angle = np.clip(cos_angle, -1.0, 1.0)
+            dir_reward = math.exp(K_DIR * (cos_angle - 1.0))
+        else:
+            dir_reward = 1.0  # No command or no velocity -> neutral
+
+        # Magnitude reward: exp(-k_mag * (||v_cmd_xy|| - ||v_xy||)^2)
+        mag_reward = math.exp(-K_MAG * (v_cmd_norm - v_norm)**2)
+
+        r_lin = 0.5 * dir_reward + 0.5 * r_stable * mag_reward
+
+        # --- LOCOMOTION REWARD (r_loco) ---
+        r_loco = 0.0
+
+        # + 0.5 * exp(-4*(wz_cmd - wz)^2) ; ang velocity tracking
+        wz_cmd = self.command[2]
+        r_loco += 0.5 * math.exp(-4.0 * (wz_cmd - wz)**2)
+
+        # - 2.0 * vz^2 # lin velocity in z
+        r_loco -= 2.0 * vz**2
+
+        # - 2.5e-7 * ||qdd||^2 # joint acceleration
+        qdd = self.get_joint_accelerations()
+        r_loco -= 2.5e-7 * float(np.sum(qdd**2))
+
+        # - 2e-5 * Σ(|tau|*|qd|) # joint power
+        tau = d.ctrl[:8]  # leg + wheel torques
+        qd = np.concatenate([d.qvel[self.leg_dof], d.qvel[self.wheel_dof]])
+        joint_power = np.sum(np.abs(tau) * np.abs(qd))
+        r_loco -= 2e-5 * joint_power
+
+        # - 1e-4 * ||tau||^2 # joint torque
+        r_loco -= 1e-4 * float(np.sum(tau**2))
+
+        # - 0.01 * ||a_t - a_(t-1)||^2 # action rate
+        action_rate = np.sum((action - self.prev_action_1)**2)
+        r_loco -= 0.01 * action_rate
+
+        # - 0.01 * ||a_t - 2*a_(t-1) + a_(t-2)||^2 # action smoothness
+        action_smooth = np.sum((action - 2*self.prev_action_1 + self.prev_action_2)**2)
+        r_loco -= 0.01 * action_smooth
+
+        # - 1.0 * n_collision # collision
+        n_collision = self.count_collisions()
+        r_loco -= 1.0 * n_collision
+
+        # - 2.0 * n_limitation # joint limits
+        n_limitation = self.count_joint_limit_violations()
+        r_loco -= 2.0 * n_limitation
+
+        # Total reward: r = r_stable + r_stable * r_lin + r_loco
+        reward = r_stable + r_stable * r_lin + r_loco
+
+        # Update action history for next step
+        self.prev_action_2[:] = self.prev_action_1
+        self.prev_action_1[:] = action
 
         return reward, {
-            'upright': r_upright, 'motion': r_motion, 'symmetry': r_symmetry,
-            'crouch': r_crouch, 'wheel': r_wheel, 'leg_motion': r_leg_motion,
-            'ctrl': r_ctrl, 'smooth': r_smooth
+            'r_stable': r_stable, 'r_lin': r_lin, 'r_loco': r_loco,
+            'p_err': p_err, 'z_err': z_err, 'omega_err': omega_err,
+            'dir_reward': dir_reward, 'mag_reward': mag_reward,
+            'n_collision': n_collision, 'n_limitation': n_limitation
         }
     
     def terminated(self):
@@ -507,8 +624,10 @@ def rollout(robot, policy, norm, rng, joint_noise=0.0, vel_noise=0.0,
     robot.reset(rng, joint_noise=joint_noise, vel_noise=vel_noise)
     # For reward term accumulation when print_rewards=True
     reward_terms_accum = {
-        'upright': 0.0, 'motion': 0.0, 'symmetry': 0.0, 'crouch': 0.0,
-        'wheel': 0.0, 'leg_motion': 0.0, 'ctrl': 0.0, 'smooth': 0.0
+        'r_stable': 0.0, 'r_lin': 0.0, 'r_loco': 0.0,
+        'p_err': 0.0, 'z_err': 0.0, 'omega_err': 0.0,
+        'dir_reward': 0.0, 'mag_reward': 0.0,
+        'n_collision': 0.0, 'n_limitation': 0.0
     }
     prev_action = np.zeros(ACTION_DIM)
     total = 0.0
@@ -558,14 +677,16 @@ def rollout(robot, policy, norm, rng, joint_noise=0.0, vel_noise=0.0,
     # Print reward terms summary once at end of episode if requested
     if print_rewards and steps > 0:
         print(f"  [reward] total={total/steps:.3f} (sum={total:.1f}) steps={steps} "
-              f"upright={reward_terms_accum['upright']/steps:.3f} "
-              f"motion={reward_terms_accum['motion']/steps:.3f} "
-              f"sym={reward_terms_accum['symmetry']/steps:.3f} "
-              f"crouch={reward_terms_accum['crouch']/steps:.3f} "
-              f"wheel={reward_terms_accum['wheel']/steps:.3f} "
-              f"leg_motion={reward_terms_accum['leg_motion']/steps:.3f} "
-              f"ctrl={reward_terms_accum['ctrl']/steps:.3f} "
-              f"smooth={reward_terms_accum['smooth']/steps:.3f}")
+              f"r_stable={reward_terms_accum['r_stable']/steps:.3f} "
+              f"r_lin={reward_terms_accum['r_lin']/steps:.3f} "
+              f"r_loco={reward_terms_accum['r_loco']/steps:.3f} "
+              f"p_err={reward_terms_accum['p_err']/steps:.3f} "
+              f"z_err={reward_terms_accum['z_err']/steps:.3f} "
+              f"omega_err={reward_terms_accum['omega_err']/steps:.3f} "
+              f"dir_reward={reward_terms_accum['dir_reward']/steps:.3f} "
+              f"mag_reward={reward_terms_accum['mag_reward']/steps:.3f} "
+              f"n_collision={reward_terms_accum['n_collision']/steps:.3f} "
+              f"n_limitation={reward_terms_accum['n_limitation']/steps:.3f}")
 
     final = {
         "z": float(robot.data.qpos[2]),
@@ -711,8 +832,7 @@ def ppo_update(transitions, policy, value_net, policy_opt, value_opt):
             # PPO value clipping: clip the value prediction to avoid large updates
             # v_clipped = old_value + clamp(new_value - old_value, -CLIP_EPS, CLIP_EPS)
             # value_loss = max(MSE(v_clipped, ret), MSE(new_value, ret)).mean()
-            value_pred_clipped = values_b + torch.clamp(
-                value_pred - values_b, -CLIP_EPS, CLIP_EPS)
+            value_pred_clipped = values_b + torch.clamp(value_pred - values_b, -CLIP_EPS, CLIP_EPS)
             value_loss_unclipped = F.mse_loss(value_pred, ret_b)
             value_loss_clipped = F.mse_loss(value_pred_clipped, ret_b)
             value_loss = torch.max(value_loss_unclipped, value_loss_clipped)
@@ -928,8 +1048,7 @@ def view_train(max_iters):
 
             # --- evaluation / stopping criterion ------------------------------
             if it % EVAL_EVERY == 0:
-                success, best_return, _ = evaluate_and_check_success(
-                    robot, policy, norm, it, best_return, start)
+                success, best_return, _ = evaluate_and_check_success(robot, policy, norm, it, best_return, start)
                 if success:
                     # Show success in viewer for a bit
                     for _ in range(100):
