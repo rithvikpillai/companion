@@ -228,58 +228,96 @@ class RobotModel:
 
     def step_reward(self, action, prev_action):
         d = self.data
+
+        # ------------------------------------------------------------------
+        # State
+        # ------------------------------------------------------------------
+
         gravity = self.gravity_body()
-        vx, vy, vz = (float(v) for v in d.qvel[0:3])
-        wx, wy, wz = (float(v) for v in d.qvel[3:6])
-        reward = 1.0
-        # Uprightness
         tilt = gravity[0]**2 + gravity[1]**2
-        r_upright = -5.0 * tilt + 3.0 * math.exp(-12.0 * tilt)
-        reward += r_upright
-        # Low body motion
-        r_motion = -0.10 * (vx**2 + vy**2) - 0.15 * (vz**2) - 0.05 * (wx**2 + wy**2) - 0.02 * (wz**2)
-        reward += r_motion
-        # Symmetric leg usage
+
+        vx, vy, vz = map(float, d.qvel[0:3])
+        wx, wy, wz = map(float, d.qvel[3:6])
+
         q = d.qpos[self.leg_qpos]
         left_hip_roll, left_hip_pitch, left_knee = q[0:3]
         right_hip_roll, right_hip_pitch, right_knee = q[3:6]
+        left_wheel_vel, right_wheel_vel = d.qvel[6:8]
+
+        wheel_forces = self.wheel_contact_forces()
+        wheel_support = (min(1.0, wheel_forces[0]) + min(1.0, wheel_forces[1]))
+
+        leg_motion = float(np.sum(d.qvel[self.leg_dof] ** 2))
+        ctrl_effort = float(np.sum(d.ctrl ** 2))
+
+        # ------------------------------------------------------------------
+        # Rewards
+        # ------------------------------------------------------------------
+
+        r_upright = (
+            -5.0 * tilt +
+            3.0 * math.exp(-12.0 * tilt)
+        )
+
+        r_motion = (
+            -0.10 * (vx**2 + vy**2)
+            -0.15 * vz**2
+            -0.05 * (wx**2 + wy**2)
+            -0.10 * wz**2
+        )
+
         symmetry_error = (
-            (left_hip_roll + right_hip_roll)**2 +
-            (left_hip_pitch - right_hip_pitch)**2 +
-            (left_knee - right_knee)**2
+            (left_hip_roll + right_hip_roll) ** 2 +
+            (left_hip_pitch - right_hip_pitch) ** 2 +
+            (left_knee - right_knee) ** 2 +
+            (left_wheel_vel - right_wheel_vel) ** 2
         )
         r_symmetry = -0.25 * symmetry_error
-        reward += r_symmetry
-        # Adaptive crouching
-        knee_bend = 0.5 * (abs(left_knee) + abs(right_knee))
+
+        knee_bend = 0.5 * (
+            abs(left_knee) +
+            abs(right_knee)
+        )
         r_crouch = 0.30 * tilt * knee_bend
-        reward += r_crouch
-        # Prefer wheel support
-        wheel_forces = self.wheel_contact_forces()
-        left_contact = min(1.0, wheel_forces[0])
-        right_contact = min(1.0, wheel_forces[1])
-        wheel_support = left_contact + right_contact
-        r_wheel = 1.0 * wheel_support  # Reduced from 3.0 to balance with upright reward
+
+        r_wheel = wheel_support
         if wheel_support > 1.8:
-            r_wheel += 1.0  # Reduced bonus from 2.0
-        reward += r_wheel
-        # Prefer rolling over stepping
-        leg_vel = d.qvel[self.leg_dof]
-        leg_motion = float(np.sum(leg_vel**2))
+            r_wheel += 1.0
+
         stable_factor = math.exp(-15.0 * tilt)
         r_leg_motion = -0.03 * stable_factor * leg_motion
-        reward += r_leg_motion
-        # Control effort
-        r_ctrl = -1e-5 * float(np.sum(d.ctrl**2))
-        reward += r_ctrl
-        # Action smoothness
-        r_smooth = -0.01 * float(np.sum((action - prev_action)**2))
-        reward += r_smooth
+
+        r_ctrl = -1e-5 * ctrl_effort
+
+        r_smooth = -0.01 * float(
+            np.sum((action - prev_action) ** 2)
+        )
+
+        # ------------------------------------------------------------------
+        # Total
+        # ------------------------------------------------------------------
+
+        reward = (
+            1.0
+            + r_upright
+            + r_motion
+            + r_symmetry
+            + r_crouch
+            + r_wheel
+            + r_leg_motion
+            + r_ctrl
+            + r_smooth
+        )
 
         return reward, {
-            'upright': r_upright, 'motion': r_motion, 'symmetry': r_symmetry,
-            'crouch': r_crouch, 'wheel': r_wheel, 'leg_motion': r_leg_motion,
-            'ctrl': r_ctrl, 'smooth': r_smooth
+            "upright": r_upright,
+            "motion": r_motion,
+            "symmetry": r_symmetry,
+            "crouch": r_crouch,
+            "wheel": r_wheel,
+            "leg_motion": r_leg_motion,
+            "ctrl": r_ctrl,
+            "smooth": r_smooth,
         }
     
     def terminated(self):
