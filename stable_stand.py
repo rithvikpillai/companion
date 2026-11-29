@@ -15,32 +15,26 @@ that
 
 Architecture (PyTorch):
 
-    Actor: observation (174) -> Linear(174, 512) -> ELU
-                          -> Linear(512, 256) -> ELU
-                          -> Linear(256, 128) -> ELU
-                          -> Linear(128, 8)  -> mean of a diagonal Gaussian
-    action             -> 8 joint commands (6 leg targets + 2 wheel torques)
+    observation (34) -> Linear(34, 64) -> tanh
+                     -> Linear(64, 64) -> tanh
+                     -> Linear(64, 8)  -> mean of a diagonal Gaussian
+    action           -> 8 joint commands (6 leg targets + 2 wheel torques)
 
-    Critic: observation (174) -> Linear(174, 512) -> ELU
-                           -> Linear(512, 256) -> ELU
-                           -> Linear(256, 128) -> ELU
-                           -> Linear(128, 1)  -> value baseline for PPO Training uses the standard clipped PPO objective
+A separate value network (34 -> 64 -> 64 -> 1) supplies the baseline for
+PPO's advantage estimate. Training uses the standard clipped PPO objective
 with GAE, minibatches and several epochs per rollout batch, which is far
 more sample-efficient here than the finite-difference search first tried.
 
-Observation (174-d):
-    Current frame (34-d):
-        gravity vector in the base frame (3), base linear velocity in the base
-        frame (3), base angular velocity (3), commands (3: target v_x, v_y, w_yaw),
-        position error for 6 revolute joints (6), all joint velocities (8: 6 leg + 2 wheel),
-        previous action (8).
-    Historical observations (140-d):
-        position errors of 6 revolute joints over last 10 frames (60),
-        joint velocities over last 10 frames (80).
+Observation (34-d):
+    gravity vector in the base frame (3), base linear velocity in the base
+    frame (3), base angular velocity (3), leg joint positions (6), leg joint
+    velocities (6), wheel angular velocities (2), previous action (8), base
+    height (1), wheel contact forces normalised by half the robot's weight
+    (2).
 
 The training loop runs until the policy passes the success criterion
 (standing for the full episode in every evaluation run) or the iteration
-cap is reached, then saves `stand_policy.pt`.
+cap is reached, then saves `stable_spin_policy.pt`.
 
 Run it with:
 
@@ -65,7 +59,7 @@ import torch.nn.functional as F
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 SCENE_PATH = "scene.xml"
-CHECKPOINT_PATH = "drive_policy.pt"
+CHECKPOINT_PATH = "stable_spin_policy.pt"
 
 # ---------------------------------------------------------------------------
 # Task definition
@@ -73,8 +67,6 @@ CHECKPOINT_PATH = "drive_policy.pt"
 START_HEIGHT = 0.65          # initial base robot height
 CROUCH_HIP_PITCH = 0.70       # initial hip pitch (both legs)
 CROUCH_KNEE = -1.5           # initial knee angle (both legs)
-CROUCH_HIP_YAW = 0
-
 
 FALL_HEIGHT = 0.30
 MAX_TILT_DEG = 60.0
@@ -100,14 +92,7 @@ LEG_TORQUE_LIMIT = 30.0
 WHEEL_TORQUE = 10
 
 ACTION_DIM = 8
-# New observation space: 34 (current) + 60 (h_pos) + 80 (h_vel) = 174
-OBS_DIM = 174
-HISTORY_LEN = 10
-
-# New reward hyperparameters
-K_DIR = 2.0       # Direction tracking sharpness
-K_MAG = 1.0       # Magnitude tracking sharpness
-TARGET_Z = 0.65   # Target base height
+OBS_DIM = 34
 
 # PPO hyperparameters.
 GAMMA = 0.995
@@ -121,24 +106,6 @@ MINIBATCH = 512
 ROLLOUT_STEPS = 2048
 MAX_GRAD_NORM = 0.5
 # REWARD_SCALE removed - train on true returns for consistency
-
-# Reward coefficients (named constants for tuning/maintenance)
-# Locomotion reward terms
-# REMOVED: WZ tracking reward (no longer used in step_reward)       # weight for wz tracking: 0.5 * exp(-4*(wz_cmd - wz)^2)
-# REMOVED: VZ penalty (not used in step_reward)        # -2.0 * vz^2
-
-REWARD_ACCEL_PENALTY = 2.5e-7  # -2.5e-7 * ||qdd||^2
-REWARD_POWER_PENALTY = 2e-5    # -2e-5 * Σ(|tau|*|qd|)
-REWARD_TORQUE_PENALTY = 1e-4   # -1e-4 * ||tau||^2
-REWARD_ACTION_RATE_PENALTY = 0.01   # -0.01 * ||a_t - a_(t-1)||^2
-REWARD_ACTION_SMOOTH_PENALTY = 0.01 # -0.01 * ||a_t - 2*a_(t-1) + a_(t-2)||^2
-REWARD_COLLISION_PENALTY = 1.0      # -1.0 * n_collision
-REWARD_JOINT_LIMIT_PENALTY = 2.0    # -2.0 * n_limitation
-REWARD_WHEEL_SYM_WEIGHT = 0.25      # -0.25 * normalized left/right wheel speed mismatch
-
-# r_loco combination: r_lin = 0.5 * dir_reward + 0.5 * r_stable * mag_reward
-# REWARD_LIN_DIR_WEIGHT = 0.5
-# REWARD_LIN_MAG_WEIGHT = 0.5
 
 # Training success criterion, checked on deterministic evaluation episodes.
 EVAL_SEEDS = (11, 22, 33, 44, 55)
@@ -177,7 +144,6 @@ class RobotModel:
         self.base_body = mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_BODY, "base")
         self.leg_qpos = np.array([joint_qpos_adr(self.model, n) for n in LEG_JOINTS])
         self.leg_dof = np.array([joint_dof_adr(self.model, n) for n in LEG_JOINTS])
-        self.wheel_qpos = np.array([joint_qpos_adr(self.model, n) for n in WHEEL_JOINTS])
         self.wheel_dof = np.array([joint_dof_adr(self.model, n) for n in WHEEL_JOINTS])
         self.floor_geom = mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_GEOM, "floor")
         self.wheel_geoms = [
@@ -186,31 +152,6 @@ class RobotModel:
         ]
         self.total_mass = float(np.sum(self.model.body_mass))
         self.force_scale = self.total_mass * 9.81 / 2.0
-
-        # Default joint positions (crouch pose) for computing position errors
-        self.default_qpos = JOINT_CENTERS.copy()
-
-        # History buffers for position errors and velocities
-        self.h_pos = np.zeros((HISTORY_LEN, 6), dtype=np.float64)  # 10 frames × 6 joints
-        self.h_vel = np.zeros((HISTORY_LEN, 8), dtype=np.float64)  # 10 frames × 8 joints
-        self.history_idx = 0
-        self.history_filled = 0
-
-        # Command vector (target v_x, v_y, w_yaw)
-        self.command = np.zeros(3, dtype=np.float64)
-
-        # For action smoothness terms (action rate and action smoothness)
-        self.prev_action_1 = np.zeros(ACTION_DIM)  # a_{t-1}
-        self.prev_action_2 = np.zeros(ACTION_DIM)  # a_{t-2}
-
-        # Joint limits for limitation penalty
-        # Need to get joint IDs first, then use jnt_range
-        self.leg_joint_ids = np.array([mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_JOINT, n) for n in LEG_JOINTS])
-        self.wheel_joint_ids = np.array([mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_JOINT, n) for n in WHEEL_JOINTS])
-        self.joint_limits_lower = self.model.jnt_range[self.leg_joint_ids, 0]
-        self.joint_limits_upper = self.model.jnt_range[self.leg_joint_ids, 1]
-        self.wheel_limits_lower = self.model.jnt_range[self.wheel_joint_ids, 0]
-        self.wheel_limits_upper = self.model.jnt_range[self.wheel_joint_ids, 1]
 
     def reset(self, rng=None, joint_noise=0.0, vel_noise=0.0):
         """Reset the robot to deep crouch starting pose."""
@@ -237,17 +178,6 @@ class RobotModel:
                 d.qvel[:] += vel_noise * rng.standard_normal(self.model.nv)
         mj.mj_forward(m, d)
 
-        # Reset history buffers
-        self.h_pos.fill(0.0)
-        self.h_vel.fill(0.0)
-        self.history_idx = 0
-        self.history_filled = 0
-        # Reset command to zero
-        self.command.fill(0.0)
-        # Reset action history
-        self.prev_action_1.fill(0.0)
-        self.prev_action_2.fill(0.0)
-
     def gravity_body(self):
         R = np.asarray(self.data.xmat[self.base_body]).reshape(3, 3)
         return R.T @ np.array([0.0, 0.0, -1.0])
@@ -268,106 +198,23 @@ class RobotModel:
                     forces[k] += abs(vec[0])
         return forces / self.force_scale
 
-    def get_com_position(self):
-        """Get center of mass position in world frame."""
-        # Compute overall CoM from subtree_com weighted by body mass
-        return np.sum(self.data.subtree_com * self.model.body_mass[:, np.newaxis], axis=0) / np.sum(self.model.body_mass)
-
-    def get_joint_accelerations(self):
-        """Get joint accelerations (qdd) for all actuated joints."""
-        # qacc is the acceleration of all DoFs
-        # We want leg joints (6) + wheel joints (2) = 8
-        leg_acc = self.data.qacc[self.leg_dof]
-        wheel_acc = self.data.qacc[self.wheel_dof]
-        return np.concatenate([leg_acc, wheel_acc])
-
-    def count_collisions(self):
-        """Count non-wheel/floor collisions."""
-        collision_count = 0
-        wheel_geom_set = set(self.wheel_geoms)
-        wheel_geom_set.add(self.floor_geom)
-        for i in range(self.data.ncon):
-            con = self.data.contact[i]
-            if con.geom1 not in wheel_geom_set or con.geom2 not in wheel_geom_set:
-                collision_count += 1
-        return collision_count
-
-    def count_joint_limit_violations(self):
-        """Count joint limit violations for actuated joints."""
-        violations = 0
-        q = self.data.qpos
-        # Check leg joints
-        for i, idx in enumerate(self.leg_qpos):
-            if q[idx] < self.joint_limits_lower[i] + 0.05 or q[idx] > self.joint_limits_upper[i] - 0.05:
-                violations += 1
-        # Check wheel joints
-        for i, idx in enumerate(self.wheel_dof):
-            if q[idx] < self.wheel_limits_lower[i] + 0.05 or q[idx] > self.wheel_limits_upper[i] - 0.05:
-                violations += 1
-        return violations
-
-    def observe(self, prev_action, update_history=True):
+    def observe(self, prev_action):
         d = self.data
         R = np.asarray(d.xmat[self.base_body]).reshape(3, 3)
-
-        # Gravity projection on body axes (g_proj ∈ R^3)
         gravity = R.T @ np.array([0.0, 0.0, -1.0])
-
-        # Linear velocity in body frame (v_t ∈ R^3)
         lin_vel = R.T @ d.qvel[0:3]
-
-        # Angular velocity (w_t ∈ R^3) - already in body frame
         ang_vel = d.qvel[3:6]
-
-        # Position error for 6 revolute joints (e_t = q_t - q_default)
-        leg_qpos = d.qpos[self.leg_qpos]
-        pos_error = leg_qpos - self.default_qpos
-
-        # All joint velocities (q_dot ∈ R^8): 6 leg + 2 wheel
-        leg_vel = d.qvel[self.leg_dof]
-        wheel_vel = d.qvel[self.wheel_dof]
-        all_joint_vel = np.concatenate([leg_vel, wheel_vel])
-
-        # Current frame observation (34 dims):
-        # gravity (3) + lin_vel (3) + ang_vel (3) + command (3) + pos_error (6) + all_joint_vel (8) + prev_action (8) = 34
-        current_obs = np.concatenate([
+        return np.concatenate([
             gravity,
             lin_vel,
             ang_vel,
-            self.command,
-            pos_error,
-            all_joint_vel,
+            d.qpos[self.leg_qpos],
+            d.qvel[self.leg_dof],
+            d.qvel[self.wheel_dof],
             prev_action,
-        ])
-
-        # Update history buffers (after computing current observation)
-        if update_history:
-            self.h_pos[self.history_idx] = pos_error
-            self.h_vel[self.history_idx] = all_joint_vel
-            self.history_idx = (self.history_idx + 1) % HISTORY_LEN
-            self.history_filled = min(self.history_filled + 1, HISTORY_LEN)
-
-        # Flatten history (oldest first): h_pos (60) + h_vel (80) = 140
-        # We need to order from oldest to newest: t-10, t-9, ..., t-1
-        if self.history_filled == HISTORY_LEN:
-            # Buffer is full, start from history_idx (oldest)
-            h_pos_flat = self.h_pos[self.history_idx:].flatten()
-            h_pos_flat = np.concatenate([h_pos_flat, self.h_pos[:self.history_idx].flatten()])
-            h_vel_flat = self.h_vel[self.history_idx:].flatten()
-            h_vel_flat = np.concatenate([h_vel_flat, self.h_vel[:self.history_idx].flatten()])
-        else:
-            # Buffer not full yet, pad with zeros at the beginning (oldest)
-            h_pos_flat = np.zeros(60, dtype=np.float64)
-            h_vel_flat = np.zeros(80, dtype=np.float64)
-            if self.history_filled > 0:
-                # Fill from the end (most recent)
-                start_idx = 60 - self.history_filled * 6
-                h_pos_flat[start_idx:] = self.h_pos[:self.history_filled].flatten()
-                start_idx = 80 - self.history_filled * 8
-                h_vel_flat[start_idx:] = self.h_vel[:self.history_filled].flatten()
-
-        # Full observation: 34 + 140 = 174
-        return np.concatenate([current_obs, h_pos_flat, h_vel_flat]).astype(np.float64)
+            [d.qpos[2]],
+            self.wheel_contact_forces(),
+        ]).astype(np.float64)
 
     def apply_action(self, action):
         d = self.data
@@ -453,24 +300,20 @@ class PolicyNetwork(nn.Module):
 
     Uses SAC-style tanh squashing for bounded actions with correct log-prob correction.
     Action space: [-1, 1]^8
-
-    Architecture: 174 -> 512 -> 256 -> 128 -> 8 (ELU activations)
     """
 
     INIT_LOG_STD = -1.2  # std ~= 0.30
 
     def __init__(self):
         super().__init__()
-        self.fc1 = nn.Linear(OBS_DIM, 512)
-        self.fc2 = nn.Linear(512, 256)
-        self.fc3 = nn.Linear(256, 128)
-        self.mu = nn.Linear(128, ACTION_DIM)
+        self.fc1 = nn.Linear(OBS_DIM, 64)
+        self.fc2 = nn.Linear(64, 64)
+        self.mu = nn.Linear(64, ACTION_DIM)
         self.log_std = nn.Parameter(torch.full((ACTION_DIM,), self.INIT_LOG_STD))
 
     def forward(self, obs):
-        x = F.elu(self.fc1(obs))
-        x = F.elu(self.fc2(x))
-        x = F.elu(self.fc3(x))
+        x = torch.tanh(self.fc1(obs))
+        x = torch.tanh(self.fc2(x))
         return self.mu(x)
 
     def _tanh_squash(self, raw):
@@ -524,22 +367,17 @@ class PolicyNetwork(nn.Module):
 
 
 class ValueNetwork(nn.Module):
-    """Feedforward critic for the PPO advantage baseline.
-
-    Architecture: 174 -> 512 -> 256 -> 128 -> 1 (ELU activations)
-    """
+    """Feedforward critic for the PPO advantage baseline."""
 
     def __init__(self):
         super().__init__()
-        self.fc1 = nn.Linear(OBS_DIM, 512)
-        self.fc2 = nn.Linear(512, 256)
-        self.fc3 = nn.Linear(256, 128)
-        self.out = nn.Linear(128, 1)
+        self.fc1 = nn.Linear(OBS_DIM, 64)
+        self.fc2 = nn.Linear(64, 64)
+        self.out = nn.Linear(64, 1)
 
     def forward(self, obs):
-        x = F.elu(self.fc1(obs))
-        x = F.elu(self.fc2(x))
-        x = F.elu(self.fc3(x))
+        x = torch.tanh(self.fc1(obs))
+        x = torch.tanh(self.fc2(x))
         return self.out(x).squeeze(-1)
 
 
@@ -602,19 +440,9 @@ def rollout(robot, policy, norm, rng, joint_noise=0.0, vel_noise=0.0,
         if deterministic:
             action_t = policy.act(obs_t, deterministic=True)
             action = action_t.squeeze(0).cpu().numpy()
-            # Deterministic actions don't have meaningful raw_actions/log_probs/entropy
-            # Only provide valid values if collecting transitions
-            if collect is not None:
-                # For deterministic evaluation, we don't have meaningful raw actions
-                # Use the action itself as raw (since tanh is deterministic) and compute log_prob
-                # This is a design choice - alternatively could raise an error
-                raw_t = action_t
-                log_prob_t = torch.zeros(1, device=device)
-                entropy_t = torch.zeros(1, device=device)
-            else:
-                raw_t = None
-                log_prob_t = None
-                entropy_t = None
+            raw_t = torch.zeros_like(action_t)  # placeholder for collection
+            log_prob_t = torch.zeros(1, device=device)
+            entropy_t = torch.zeros(1, device=device)
         else:
             action_t, raw_t, log_prob_t, entropy_t = policy.sample(obs_t)
             action = action_t.squeeze(0).cpu().numpy()
@@ -633,7 +461,7 @@ def rollout(robot, policy, norm, rng, joint_noise=0.0, vel_noise=0.0,
         total += reward
 
         if collect is not None:
-            next_obs = robot.observe(action, update_history=False)
+            next_obs = robot.observe(action)
             next_obs_t = torch.from_numpy(norm.normalize(next_obs)).float().squeeze(0).to(device)
             collect.append((obs_t.squeeze(0), raw_t.squeeze(0),
                             log_prob_t.squeeze(0), entropy_t.squeeze(0),
@@ -646,9 +474,15 @@ def rollout(robot, policy, norm, rng, joint_noise=0.0, vel_noise=0.0,
 
     # Print reward terms summary once at end of episode if requested
     if print_rewards and steps > 0:
-        print(f"  [reward] total={total/steps:.3f} (sum={total:.1f}) steps={steps}")
-        print(f"    upright={reward_terms_accum['upright']/steps:.3f} motion={reward_terms_accum['motion']/steps:.3f} symmetry={reward_terms_accum['symmetry']/steps:.3f} crouch={reward_terms_accum['crouch']/steps:.3f}")
-        print(f"    wheel={reward_terms_accum['wheel']/steps:.3f} leg_motion={reward_terms_accum['leg_motion']/steps:.3f} ctrl={reward_terms_accum['ctrl']/steps:.3f} smooth={reward_terms_accum['smooth']/steps:.3f}")
+        print(f"  [reward] total={total/steps:.3f} (sum={total:.1f}) steps={steps} "
+              f"upright={reward_terms_accum['upright']/steps:.3f} "
+              f"motion={reward_terms_accum['motion']/steps:.3f} "
+              f"sym={reward_terms_accum['symmetry']/steps:.3f} "
+              f"crouch={reward_terms_accum['crouch']/steps:.3f} "
+              f"wheel={reward_terms_accum['wheel']/steps:.3f} "
+              f"leg_motion={reward_terms_accum['leg_motion']/steps:.3f} "
+              f"ctrl={reward_terms_accum['ctrl']/steps:.3f} "
+              f"smooth={reward_terms_accum['smooth']/steps:.3f}")
 
     final = {
         "z": float(robot.data.qpos[2]),
@@ -737,7 +571,7 @@ def ppo_update(transitions, policy, value_net, policy_opt, value_opt):
     entropies_old = torch.stack([t[3] for t in transitions]).to(device)
     rewards = torch.tensor([t[4] for t in transitions], dtype=torch.float32, device=device)
     dones = torch.tensor([t[5] for t in transitions], dtype=torch.float32, device=device)
-    # truncated = torch.tensor([t[6] for t in transitions], dtype=torch.float32, device=device)  # UNUSED - not used in PPO update
+    truncated = torch.tensor([t[6] for t in transitions], dtype=torch.float32, device=device)
     next_obs = torch.stack([t[7] for t in transitions]).to(device)
 
     with torch.no_grad():
@@ -794,7 +628,8 @@ def ppo_update(transitions, policy, value_net, policy_opt, value_opt):
             # PPO value clipping: clip the value prediction to avoid large updates
             # v_clipped = old_value + clamp(new_value - old_value, -CLIP_EPS, CLIP_EPS)
             # value_loss = max(MSE(v_clipped, ret), MSE(new_value, ret)).mean()
-            value_pred_clipped = values_b + torch.clamp(value_pred - values_b, -CLIP_EPS, CLIP_EPS)
+            value_pred_clipped = values_b + torch.clamp(
+                value_pred - values_b, -CLIP_EPS, CLIP_EPS)
             value_loss_unclipped = F.mse_loss(value_pred, ret_b)
             value_loss_clipped = F.mse_loss(value_pred_clipped, ret_b)
             value_loss = torch.max(value_loss_unclipped, value_loss_clipped)
@@ -982,7 +817,7 @@ def view_train(max_iters):
                     if done:
                         reward -= FALL_PENALTY
 
-                    next_obs = robot.observe(action, update_history=False)
+                    next_obs = robot.observe(action)
                     next_obs_t = torch.from_numpy(norm.normalize(next_obs)).float().squeeze(0).to(device)
                     transitions.append((obs_t.squeeze(0), raw_t.squeeze(0),
                                         log_prob_t.squeeze(0), entropy_t.squeeze(0),
@@ -1010,7 +845,8 @@ def view_train(max_iters):
 
             # --- evaluation / stopping criterion ------------------------------
             if it % EVAL_EVERY == 0:
-                success, best_return, _ = evaluate_and_check_success(robot, policy, norm, it, best_return, start)
+                success, best_return, _ = evaluate_and_check_success(
+                    robot, policy, norm, it, best_return, start)
                 if success:
                     # Show success in viewer for a bit
                     for _ in range(100):
