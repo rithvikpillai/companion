@@ -208,6 +208,7 @@ class RobotModel:
         ]
         self.total_mass = float(np.sum(self.model.body_mass))
         self.force_scale = self.total_mass * 9.81 / 2.0
+        self.prev_avg_vel = 0.0
 
     def reset(self, rng=None, joint_noise=0.0, vel_noise=0.0):
         """Reset the robot to deep crouch starting pose."""
@@ -317,7 +318,7 @@ class RobotModel:
             -1 * (vx**2 + vy**2)
             -0.15 * vz**2
             -0.5 * (wx**2 + wy**2)
-            -1 * wz**2
+            -2 * wz**2
         )
 
         symmetry_error = (
@@ -334,18 +335,26 @@ class RobotModel:
         )
         r_crouch = 0.30 * tilt * knee_bend
 
-        # Sinusoidal symmetric wheel reward
-        # Encourages wheels to move in opposite-phase sine waves (sin/cos pattern)
-        # This helps with dynamic balance like a Segway
-        wheel_vel_sum = left_wheel_vel + right_wheel_vel
-        wheel_vel_diff = left_wheel_vel - right_wheel_vel
+        # State from previous step
+        avg_vel = 0.5 * (left_wheel_vel + right_wheel_vel)
+        prev_avg_vel = self.prev_avg_vel
 
-        # Reward anti-symmetric motion (left ≈ -right) for steering/balance
-        # and penalize symmetric spinning (both same direction = drifting)
+        # Encourage synchronized wheels
+        sync_reward = math.exp(-(left_wheel_vel - right_wheel_vel)**2 / 2.0)
+
+        # Encourage sign changes (oscillation)
+        osc_reward = 2.0 if avg_vel * prev_avg_vel < 0 else -2
+
+        # Damping
+        energy_penalty = 0.01 * (left_wheel_vel**2 + right_wheel_vel**2)
+
         r_wheel = (
-            -0.5 * wheel_vel_sum**2           # penalize net forward/back drift
-            + 0.3 * math.exp(-wheel_vel_diff**2 / 4.0)  # reward anti-symmetric motion
+            5 * sync_reward
+            + 2 * osc_reward
+            - energy_penalty
         )
+
+        self.prev_avg_vel = avg_vel
 
         stable_factor = math.exp(-15.0 * tilt)
         r_leg_motion = -0.00 * stable_factor * leg_motion
