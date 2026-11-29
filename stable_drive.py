@@ -124,8 +124,9 @@ MAX_GRAD_NORM = 0.5
 
 # Reward coefficients (named constants for tuning/maintenance)
 # Locomotion reward terms
-REWARD_WZ_TRACKING = 0.5       # weight for wz tracking: 0.5 * exp(-4*(wz_cmd - wz)^2)
-REWARD_VZ_PENALTY = 2.0        # -2.0 * vz^2
+# REMOVED: WZ tracking reward (no longer used in step_reward)       # weight for wz tracking: 0.5 * exp(-4*(wz_cmd - wz)^2)
+# REMOVED: VZ penalty (not used in step_reward)        # -2.0 * vz^2
+
 REWARD_ACCEL_PENALTY = 2.5e-7  # -2.5e-7 * ||qdd||^2
 REWARD_POWER_PENALTY = 2e-5    # -2e-5 * Σ(|tau|*|qd|)
 REWARD_TORQUE_PENALTY = 1e-4   # -1e-4 * ||tau||^2
@@ -133,9 +134,11 @@ REWARD_ACTION_RATE_PENALTY = 0.01   # -0.01 * ||a_t - a_(t-1)||^2
 REWARD_ACTION_SMOOTH_PENALTY = 0.01 # -0.01 * ||a_t - 2*a_(t-1) + a_(t-2)||^2
 REWARD_COLLISION_PENALTY = 1.0      # -1.0 * n_collision
 REWARD_JOINT_LIMIT_PENALTY = 2.0    # -2.0 * n_limitation
+REWARD_WHEEL_SYM_WEIGHT = 0.25      # -0.25 * normalized left/right wheel speed mismatch
+
 # r_loco combination: r_lin = 0.5 * dir_reward + 0.5 * r_stable * mag_reward
-REWARD_LIN_DIR_WEIGHT = 0.5
-REWARD_LIN_MAG_WEIGHT = 0.5
+# REWARD_LIN_DIR_WEIGHT = 0.5
+# REWARD_LIN_MAG_WEIGHT = 0.5
 
 # Training success criterion, checked on deterministic evaluation episodes.
 EVAL_SEEDS = (11, 22, 33, 44, 55)
@@ -376,153 +379,60 @@ class RobotModel:
         d.ctrl[6:] = np.clip(action[6:] * WHEEL_TORQUE, -WHEEL_TORQUE, WHEEL_TORQUE)
         mj.mj_step(self.model, d)
 
-    def step_reward(self, action):
+    def step_reward(self, action, prev_action):
         d = self.data
         gravity = self.gravity_body()
         vx, vy, vz = (float(v) for v in d.qvel[0:3])
         wx, wy, wz = (float(v) for v in d.qvel[3:6])
-
-        # --- Velocity tracking ---
-        v_cmd_x, v_cmd_y = self.command[0], self.command[1]
-        v_cmd_xy = np.array([v_cmd_x, v_cmd_y])
-        v_xy = np.array([vx, vy])
-        r_lin_vel = 7.5 * math.exp(-4.0 * np.sum((v_cmd_xy - v_xy)**2))
-        r_ang_vel = 4.0 * math.exp(-4.0 * (self.command[2] - wz)**2)
-
-        # --- Base motion penalties ---
-        r_lin_z = -0.5 * (vz**2)
-        r_ang_xy = -0.06 * (wx**2 + wy**2)
-        r_orientation = -6.0 * (gravity[2]**2)
-
-        # --- Pose / height ---
-        com_pos = self.get_com_position()
-        r_base_height = -10.0 * abs(TARGET_Z - com_pos[2])
-
-        # Foot heights
-        left_wheel_pos = self.data.geom_xpos[self.wheel_geoms[0]][2]
-        right_wheel_pos = self.data.geom_xpos[self.wheel_geoms[1]][2]
-        r_feet_height = -6.0 * ((TARGET_Z - left_wheel_pos)**2 + (TARGET_Z - right_wheel_pos)**2)
-
-        # --- Smoothness ---
-        qdd = self.get_joint_accelerations()
-        r_joint_acc = -2.5e-7 * float(np.sum(qdd**2))
-        r_action_rate = -0.01 * float(np.sum((action - self.prev_action_1)**2))
-
-        # Linear velocity smoothness
-        if not hasattr(self, 'prev_vdot_xy'):
-            self.prev_vdot_xy = np.zeros(2)
-        # Approximate vdot as change in linear velocity
-        vdot_xy = np.array([vx, vy]) - self.prev_vdot_xy
-        r_lin_smooth = -0.05 * float(np.sum((vdot_xy - self.prev_vdot_xy)**2))
-        self.prev_vdot_xy = np.array([vx, vy])
-
-        # --- Feet rewards ---
-        # Air time - using wheel contact forces
-        wheel_forces = self.wheel_contact_forces()
-        t_air = np.maximum(0.0, 1.0 - wheel_forces)  # air time proxy
-        t_min = 0.0
-        r_air_time = 60.0 * float(np.sum(np.maximum(t_air, t_min)))
-
-        # Contact force
-        f_max = 1.0
-        r_contact_force = -0.01 * float(np.sum((wheel_forces - f_max)**2))
-
-        # Contact / no contact
-        r_fn = float(np.sum(wheel_forces > 0.1))  # number of feet in contact
-        r_contact_no = 2.5 * r_fn
-
-        # Feet velocity
-        left_wheel_vel = d.qvel[self.wheel_dof[0]]
-        right_wheel_vel = d.qvel[self.wheel_dof[1]]
-        r_fv = left_wheel_vel**2 + right_wheel_vel**2
-        r_feet_vel = -0.5 * r_fv
-
-        # --- Torque penalties ---
-        tau = d.ctrl[:8]  # leg + wheel torques
-        r_torque = -2.5e-5 * float(np.sum(tau**2))
-        tau_limit = 30.0
-        r_tau_limit = -0.1 * float(np.sum(np.maximum(tau - tau_limit, 0.0)))
-
-        # --- Contact / collision ---
-        n_collision = self.count_collisions()
-        r_collision = -30.0 * n_collision
-
-        # --- Foot symmetry ---
-        left_wheel_xy = self.data.geom_xpos[self.wheel_geoms[0]][:2]
-        right_wheel_xy = self.data.geom_xpos[self.wheel_geoms[1]][:2]
-        r_feet_dist = -100.0 * float(np.sum((left_wheel_xy - right_wheel_xy)**2))
-        r_feet_x = -3.0 * abs(left_wheel_xy[0] - right_wheel_xy[0])
-
-        # Unbalanced height / airtime
-        r_unbal_height = -60.0 * abs(left_wheel_pos - right_wheel_pos)
-        r_unbal_airtime = -300.0 * abs(t_air[0] - t_air[1])
-
-        # --- Hip posture ---
-        hip_roll_indices = [0, 3]  # left_hip_roll, right_hip_roll
-        hip_pitch_indices = [1, 4]  # left_hip_pitch, right_hip_pitch
-        q_hip = d.qpos[self.leg_qpos[hip_roll_indices + hip_pitch_indices]]
-        q_default_hip = JOINT_CENTERS[hip_roll_indices + hip_pitch_indices]
-        r_hip_pos = -1.5 * float(np.sum((q_hip - q_default_hip)**2))
-
-        # --- Survival ---
-        r_survival = -0.05 * (self.history_filled * self.dt if hasattr(self, 'history_filled') else 0.0)
-
-        # Total reward
-        reward = (
-            r_lin_vel +
-            r_ang_vel +
-            r_lin_z +
-            r_ang_xy +
-            r_orientation +
-            r_base_height +
-            r_joint_acc +
-            r_action_rate +
-            r_air_time +
-            r_torque +
-            r_contact_force +
-            r_feet_dist +
-            r_unbal_height +
-            r_unbal_airtime +
-            r_collision +
-            r_tau_limit +
-            r_feet_height +
-            r_feet_x +
-            r_hip_pos +
-            r_contact_no +
-            r_lin_smooth +
-            r_survival +
-            r_feet_vel
+        reward = 1.0
+        # Uprightness
+        tilt = gravity[0]**2 + gravity[1]**2
+        r_upright = -5.0 * tilt + 3.0 * math.exp(-12.0 * tilt)
+        reward += r_upright
+        # Low body motion
+        r_motion = -0.10 * (vx**2 + vy**2) - 0.15 * (vz**2) - 0.05 * (wx**2 + wy**2) - 0.02 * (wz**2)
+        reward += r_motion
+        # Symmetric leg usage
+        q = d.qpos[self.leg_qpos]
+        left_hip_roll, left_hip_pitch, left_knee = q[0:3]
+        right_hip_roll, right_hip_pitch, right_knee = q[3:6]
+        symmetry_error = (
+            (left_hip_roll + right_hip_roll)**2 +
+            (left_hip_pitch - right_hip_pitch)**2 +
+            (left_knee - right_knee)**2
         )
-
-        # Update action history for next step
-        self.prev_action_2[:] = self.prev_action_1
-        self.prev_action_1[:] = action
+        r_symmetry = -0.25 * symmetry_error
+        reward += r_symmetry
+        # Adaptive crouching
+        knee_bend = 0.5 * (abs(left_knee) + abs(right_knee))
+        r_crouch = 0.30 * tilt * knee_bend
+        reward += r_crouch
+        # Prefer wheel support
+        wheel_forces = self.wheel_contact_forces()
+        left_contact = min(1.0, wheel_forces[0])
+        right_contact = min(1.0, wheel_forces[1])
+        wheel_support = left_contact + right_contact
+        r_wheel = 1.0 * wheel_support  # Reduced from 3.0 to balance with upright reward
+        if wheel_support > 1.8:
+            r_wheel += 1.0  # Reduced bonus from 2.0
+        reward += r_wheel
+        # Prefer rolling over stepping
+        leg_vel = d.qvel[self.leg_dof]
+        leg_motion = float(np.sum(leg_vel**2))
+        stable_factor = math.exp(-15.0 * tilt)
+        r_leg_motion = -0.03 * stable_factor * leg_motion
+        reward += r_leg_motion
+        # Control effort
+        r_ctrl = -1e-5 * float(np.sum(d.ctrl**2))
+        reward += r_ctrl
+        # Action smoothness
+        r_smooth = -0.01 * float(np.sum((action - prev_action)**2))
+        reward += r_smooth
 
         return reward, {
-            'r_lin_vel': r_lin_vel,
-            'r_ang_vel': r_ang_vel,
-            'r_lin_z': r_lin_z,
-            'r_ang_xy': r_ang_xy,
-            'r_orientation': r_orientation,
-            'r_base_height': r_base_height,
-            'r_feet_height': r_feet_height,
-            'r_joint_acc': r_joint_acc,
-            'r_action_rate': r_action_rate,
-            'r_air_time': r_air_time,
-            'r_contact_no': r_contact_no,
-            'r_feet_vel': r_feet_vel,
-            'r_torque': r_torque,
-            'r_tau_limit': r_tau_limit,
-            'r_contact_force': r_contact_force,
-            'r_collision': r_collision,
-            'r_feet_dist': r_feet_dist,
-            'r_feet_x': r_feet_x,
-            'r_unbal_height': r_unbal_height,
-            'r_unbal_airtime': r_unbal_airtime,
-            'r_hip_pos': r_hip_pos,
-            'r_survival': r_survival,
-            'r_lin_smooth': r_lin_smooth,
-            'n_collision': n_collision
+            'upright': r_upright, 'motion': r_motion, 'symmetry': r_symmetry,
+            'crouch': r_crouch, 'wheel': r_wheel, 'leg_motion': r_leg_motion,
+            'ctrl': r_ctrl, 'smooth': r_smooth
         }
     
     def terminated(self):
@@ -676,14 +586,8 @@ def rollout(robot, policy, norm, rng, joint_noise=0.0, vel_noise=0.0,
     robot.reset(rng, joint_noise=joint_noise, vel_noise=vel_noise)
     # For reward term accumulation when print_rewards=True
     reward_terms_accum = {
-        'r_lin_vel': 0.0, 'r_ang_vel': 0.0, 'r_lin_z': 0.0, 'r_ang_xy': 0.0,
-        'r_orientation': 0.0, 'r_base_height': 0.0, 'r_feet_height': 0.0,
-        'r_joint_acc': 0.0, 'r_action_rate': 0.0, 'r_air_time': 0.0,
-        'r_contact_no': 0.0, 'r_feet_vel': 0.0, 'r_torque': 0.0,
-        'r_tau_limit': 0.0, 'r_contact_force': 0.0, 'r_collision': 0.0,
-        'r_feet_dist': 0.0, 'r_feet_x': 0.0, 'r_unbal_height': 0.0,
-        'r_unbal_airtime': 0.0, 'r_hip_pos': 0.0, 'r_survival': 0.0,
-        'r_lin_smooth': 0.0, 'n_collision': 0.0
+        'upright': 0.0, 'motion': 0.0, 'symmetry': 0.0, 'crouch': 0.0,
+        'wheel': 0.0, 'leg_motion': 0.0, 'ctrl': 0.0, 'smooth': 0.0
     }
     prev_action = np.zeros(ACTION_DIM)
     total = 0.0
@@ -716,7 +620,7 @@ def rollout(robot, policy, norm, rng, joint_noise=0.0, vel_noise=0.0,
             action = action_t.squeeze(0).cpu().numpy()
 
         robot.apply_action(action)
-        reward, r_terms = robot.step_reward(action)
+        reward, r_terms = robot.step_reward(action, prev_action)
 
         # Accumulate reward terms for final summary
         for k in reward_terms_accum:
@@ -743,14 +647,8 @@ def rollout(robot, policy, norm, rng, joint_noise=0.0, vel_noise=0.0,
     # Print reward terms summary once at end of episode if requested
     if print_rewards and steps > 0:
         print(f"  [reward] total={total/steps:.3f} (sum={total:.1f}) steps={steps}")
-        print(f"    r_lin_vel={reward_terms_accum['r_lin_vel']/steps:.3f} r_ang_vel={reward_terms_accum['r_ang_vel']/steps:.3f} r_lin_z={reward_terms_accum['r_lin_z']/steps:.3f} r_ang_xy={reward_terms_accum['r_ang_xy']/steps:.3f}")
-        print(f"    r_orientation={reward_terms_accum['r_orientation']/steps:.3f} r_base_height={reward_terms_accum['r_base_height']/steps:.3f} r_feet_height={reward_terms_accum['r_feet_height']/steps:.3f}")
-        print(f"    r_joint_acc={reward_terms_accum['r_joint_acc']/steps:.3f} r_action_rate={reward_terms_accum['r_action_rate']/steps:.3f} r_air_time={reward_terms_accum['r_air_time']/steps:.3f}")
-        print(f"    r_contact_no={reward_terms_accum['r_contact_no']/steps:.3f} r_feet_vel={reward_terms_accum['r_feet_vel']/steps:.3f} r_torque={reward_terms_accum['r_torque']/steps:.3f}")
-        print(f"    r_tau_limit={reward_terms_accum['r_tau_limit']/steps:.3f} r_contact_force={reward_terms_accum['r_contact_force']/steps:.3f} r_collision={reward_terms_accum['r_collision']/steps:.3f}")
-        print(f"    r_feet_dist={reward_terms_accum['r_feet_dist']/steps:.3f} r_feet_x={reward_terms_accum['r_feet_x']/steps:.3f} r_unbal_height={reward_terms_accum['r_unbal_height']/steps:.3f}")
-        print(f"    r_unbal_airtime={reward_terms_accum['r_unbal_airtime']/steps:.3f} r_hip_pos={reward_terms_accum['r_hip_pos']/steps:.3f} r_survival={reward_terms_accum['r_survival']/steps:.3f}")
-        print(f"    r_lin_smooth={reward_terms_accum['r_lin_smooth']/steps:.3f} n_collision={reward_terms_accum['n_collision']/steps:.3f}")
+        print(f"    upright={reward_terms_accum['upright']/steps:.3f} motion={reward_terms_accum['motion']/steps:.3f} symmetry={reward_terms_accum['symmetry']/steps:.3f} crouch={reward_terms_accum['crouch']/steps:.3f}")
+        print(f"    wheel={reward_terms_accum['wheel']/steps:.3f} leg_motion={reward_terms_accum['leg_motion']/steps:.3f} ctrl={reward_terms_accum['ctrl']/steps:.3f} smooth={reward_terms_accum['smooth']/steps:.3f}")
 
     final = {
         "z": float(robot.data.qpos[2]),
@@ -1076,7 +974,7 @@ def view_train(max_iters):
                     action = action_t.squeeze(0).cpu().numpy()
 
                     robot.apply_action(action)
-                    reward, _ = robot.step_reward(action)
+                    reward, _ = robot.step_reward(action, prev_action)
 
                     done = robot.terminated()
                     steps_this_ep += 1
