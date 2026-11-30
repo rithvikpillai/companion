@@ -38,7 +38,7 @@ from globals import (
     POLICY_LR,
     ROLLOUT_STEPS,
     SAVE_EVERY,
-    SUCCESS_MAX_ABS_X,
+    SUCCESS_MAX_DRIFT,
     SUCCESS_MAX_TILT_DEG,
     TRAIN_JOINT_NOISE,
     TRAIN_VEL_NOISE,
@@ -72,7 +72,7 @@ class EpisodeStats:
     survived: float           # seconds
     terminated: bool          # ended by failure rather than time limit
     max_tilt: float           # degrees
-    max_abs_x: float          # m
+    max_drift: float          # m from the start position
     reward_terms: dict = field(default_factory=dict)  # summed weighted terms
 
 
@@ -199,7 +199,7 @@ def run_eval_episode(robot, agent, rng):
     ret = 0.0
     done = False
     max_tilt = robot.tilt_deg()
-    max_abs_x = abs(float(robot.data.qpos[0]))
+    max_drift = 0.0
     terms_sum = {}
 
     for _ in range(robot.episode_steps):
@@ -215,7 +215,7 @@ def run_eval_episode(robot, agent, rng):
         for name, value in terms.items():
             terms_sum[name] = terms_sum.get(name, 0.0) + value
         max_tilt = max(max_tilt, robot.tilt_deg())
-        max_abs_x = max(max_abs_x, abs(float(robot.data.qpos[0])))
+        max_drift = max(max_drift, robot.drift())
         prev_action = action
         if done:
             break
@@ -223,7 +223,7 @@ def run_eval_episode(robot, agent, rng):
     steps = robot.step_count
     return EpisodeStats(ret=ret, steps=steps, survived=steps * robot.dt,
                         terminated=done, max_tilt=max_tilt,
-                        max_abs_x=max_abs_x, reward_terms=terms_sum)
+                        max_drift=max_drift, reward_terms=terms_sum)
 
 
 # ---------------------------------------------------------------------------
@@ -321,12 +321,12 @@ class EvalResult:
 
 def is_success(episodes):
     """Every eval episode must reach the time limit (not end by failure)
-    while staying upright and near the origin."""
+    while staying upright and near where it started."""
     return all(
         not ep.terminated
         and ep.survived >= EPISODE_SECONDS - 1e-6
         and ep.max_tilt <= SUCCESS_MAX_TILT_DEG
-        and ep.max_abs_x <= SUCCESS_MAX_ABS_X
+        and ep.max_drift <= SUCCESS_MAX_DRIFT
         for ep in episodes)
 
 

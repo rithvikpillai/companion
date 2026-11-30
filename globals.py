@@ -33,14 +33,14 @@ FALL_PENALTY = 20.0          # terminal penalty when an episode terminates early
 CONTACT_TERMINATION = True   # terminate on body (non-wheel) / floor contact
 HEIGHT_TERMINATION = False   # terminate when base z < FALL_HEIGHT
 TILT_TERMINATION = False     # terminate when tilt > MAX_TILT_DEG
-DRIFT_TERMINATION = False    # terminate when |x| > MAX_ABS_X
+DRIFT_TERMINATION = False    # terminate when drift from start > MAX_DRIFT
 FALL_HEIGHT = 0.30
 MAX_TILT_DEG = 60.0
-MAX_ABS_X = 0.5
+MAX_DRIFT = 0.5
 
 # Success criterion (checked on every eval episode)
 SUCCESS_MAX_TILT_DEG = 15.0
-SUCCESS_MAX_ABS_X = 1.0
+SUCCESS_MAX_DRIFT = 1.0      # horizontal distance from start position (m)
 
 # Robot targets
 TARGET_HEIGHT = 0.71         # target base height (matches scene.xml base pos)

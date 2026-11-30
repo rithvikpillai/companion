@@ -25,7 +25,7 @@ from globals import (
     LEG_KD,
     LEG_KP,
     LEG_TORQUE_LIMIT,
-    MAX_ABS_X,
+    MAX_DRIFT,
     MAX_FOOT_HEIGHT,
     MAX_TILT_DEG,
     OBS_DIM,
@@ -129,6 +129,7 @@ class RobotModel:
         self.step_count = 0
         self.last_step_time = 0.0
         self.next_push_time = 0.0
+        self.start_xy = np.zeros(2)
         self.current_friction = float(self.original_friction[0])
         self.base_mass_perturbation = 0.0
 
@@ -170,6 +171,7 @@ class RobotModel:
 
         mj.mj_forward(m, d)
         self._scan_contacts()
+        self.start_xy = d.qpos[0:2].copy()
         self.com_xy_before = self._com_xy()
         self.support_center_xy_before = self._support_center_xy()
         self.step_count = 0
@@ -207,7 +209,7 @@ class RobotModel:
             (CONTACT_TERMINATION and self._body_contact)
             or (HEIGHT_TERMINATION and d.qpos[2] < FALL_HEIGHT)
             or (TILT_TERMINATION and self.tilt_deg() > MAX_TILT_DEG)
-            or (DRIFT_TERMINATION and abs(d.qpos[0]) > MAX_ABS_X)
+            or (DRIFT_TERMINATION and self.drift() > MAX_DRIFT)
         )
 
     # ---- sensing -----------------------------------------------------------
@@ -246,6 +248,10 @@ class RobotModel:
     def gravity_body(self):
         """Gravity direction expressed in the base frame."""
         return self._base_rot().T @ _DOWN
+
+    def drift(self):
+        """Horizontal distance of the base from its reset position (m)."""
+        return float(np.linalg.norm(self.data.qpos[0:2] - self.start_xy))
 
     def tilt_deg(self):
         return math.degrees(math.acos(max(-1.0, min(1.0, -self.gravity_body()[2]))))
