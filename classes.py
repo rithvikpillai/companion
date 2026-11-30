@@ -11,6 +11,10 @@ from globals import (
     ADDED_MASS_RANGE,
     BASE_XY_RANGE,
     BODY_FLOOR_BODIES,
+    CMD_RESAMPLE_SECONDS,
+    CMD_TYPE_PROBS,
+    CMD_V_MAX_START,
+    CMD_W_MAX_START,
     CONTACT_FORCE_THRESHOLD,
     CONTACT_TERMINATION,
     DECIMATION,
@@ -19,20 +23,20 @@ from globals import (
     FALL_HEIGHT,
     FOLD_POSE,
     FRICTION_RANGE,
-    GAIT_PERIOD,
     HEIGHT_TERMINATION,
+    JOINT_LIMIT_MARGIN,
     LEG_FLOOR_BODIES,
     LEG_JOINTS,
     LEG_KD,
     LEG_KP,
     MAX_DRIFT,
-    MAX_FOOT_HEIGHT,
     MAX_TILT_DEG,
     OBS_DIM,
     OBS_LAYOUT,
     PUSH_INTERVAL,
     PUSH_VEL,
     RESET_POSE_PROBS,
+    REWARD_PHASES,
     REWARD_WEIGHTS,
     RISE_LIFTOFF_HOLD,
     RISE_MAX_TILT_DEG,
@@ -44,6 +48,7 @@ from globals import (
     START_CLEARANCE,
     TILT_TERMINATION,
     TORSIONAL_FRICTION_RATIO,
+    TRACKING_SIGMA,
     WHEEL_BODIES,
     WHEEL_GEOMS,
     WHEEL_JOINTS,
@@ -82,6 +87,28 @@ def joint_qpos_adr(model, name):
 
 def joint_dof_adr(model, name):
     return int(model.jnt_dofadr[_name_id(model, mj.mjtObj.mjOBJ_JOINT, name)])
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+class CommandSampler:
+    """Samples (v, w) commands: a command type by CMD_TYPE_PROBS, then
+    uniform speeds within the current ranges (+/- v_max, +/- w_max), which a
+    curriculum widens over training. Shared by all training environments."""
+
+    def __init__(self, v_max=CMD_V_MAX_START, w_max=CMD_W_MAX_START):
+        self.v_max = v_max
+        self.w_max = w_max
+        self.types = list(CMD_TYPE_PROBS)
+        self.probs = list(CMD_TYPE_PROBS.values())
+
+    def sample(self, rng):
+        kind = self.types[rng.choice(len(self.types), p=self.probs)]
+        v = rng.uniform(-self.v_max, self.v_max) if kind in ("straight", "combined") else 0.0
+        w = rng.uniform(-self.w_max, self.w_max) if kind in ("turn", "combined") else 0.0
+        return np.array([v, w])
 
 
 # ---------------------------------------------------------------------------
@@ -155,9 +182,12 @@ class RobotModel:
 
         self.force_scale = float(np.sum(m.body_mass)) * 9.81 / 2.0
         self.target_height = self._stand_height()
-        self.v_xy_cmd = np.zeros(2)  # commanded base xy velocity (world frame)
-        self.wz_cmd = 0.0            # commanded yaw rate
-        self.pos_target = np.zeros(2)
+        # Command (v, w): held at (0, 0) until risen, then sampled/resampled.
+        # fixed_cmd, if set, replaces sampling (evaluation scenarios, replay).
+        self.command_sampler = CommandSampler()
+        self.cmd = np.zeros(2)
+        self.fixed_cmd = None
+        self.next_cmd_time = 0.0
 
         # Originals, restored before each domain-randomized reset
         self.original_friction = m.geom_friction[self.floor_geom].copy()
@@ -182,7 +212,6 @@ class RobotModel:
 
         # Contact cache (set in _scan_contacts)
         self._wheel_forces = np.zeros(len(self.wheel_geoms))
-        self._wheel_contact_pts = []
         self._body_floor = False
         self._leg_floor = False
         self._self_contacts = 0
@@ -191,8 +220,8 @@ class RobotModel:
         self._leg_floor_any = False
         self._self_contacts_max = 0
 
-        self.com_xy_before = np.zeros(2)
-        self.support_center_xy_before = np.zeros(2)
+        self._h_prev = 0.0            # base height at the start of the step
+        self._just_risen = False      # risen during the last policy step
 
     # ---- episode lifecycle -------------------------------------------------
 
@@ -234,8 +263,6 @@ class RobotModel:
         mj.mj_forward(m, d)
         self._scan_contacts()
         self.start_xy = d.qpos[0:2].copy()
-        self.com_xy_before = self._com_xy()
-        self.support_center_xy_before = self._support_center_xy()
         self.step_count = 0
         self.time = 0.0
         self.last_step_time = 0.0
@@ -247,6 +274,11 @@ class RobotModel:
         self.risen = pose != "fold"
         self.rise_time = None
         self._lifted_time = 0.0
+        self._just_risen = False
+        self._h_prev = float(d.qpos[2])
+        self.cmd = np.zeros(2)
+        if self.risen:
+            self._new_command(rng)
 
     def _lowest_point(self):
         """Signed distance from the floor to the lowest robot geom (m).
@@ -280,6 +312,8 @@ class RobotModel:
         targets = self.q_half * np.clip(action[:n_leg], -1.0, 1.0)
         wheel_tau = self.wheel_tau_max * np.clip(action[n_leg:], -1.0, 1.0)
         t0 = self.time
+        was_risen = self.risen
+        self._h_prev = float(d.qpos[2])
         body_any = leg_any = False
         self_max = 0
 
@@ -309,6 +343,11 @@ class RobotModel:
             d.qvel[0] += PUSH_VEL * math.cos(angle)
             d.qvel[1] += PUSH_VEL * math.sin(angle)
             self.next_push_time = t0 + PUSH_INTERVAL
+
+        # Commands: start when the robot rises, then resample periodically
+        self._just_risen = self.risen and not was_risen
+        if self._just_risen or (self.risen and self.time >= self.next_cmd_time):
+            self._new_command(rng)
 
         self.last_step_time = t0
         self.step_count += 1
@@ -343,11 +382,10 @@ class RobotModel:
     # ---- sensing -----------------------------------------------------------
 
     def _scan_contacts(self):
-        """Single pass over contacts: wheel normal forces and contact points,
-        body/floor and leg/floor contact flags, and self-contact count."""
+        """Single pass over contacts: wheel normal forces, body/floor and
+        leg/floor contact flags, and self-contact count."""
         m, d = self.model, self.data
         forces = np.zeros(len(self.wheel_geoms))
-        pts = []
         body_floor = leg_floor = False
         self_contacts = 0
         vec = np.zeros(6)
@@ -369,9 +407,7 @@ class RobotModel:
                 if other == wheel:
                     mj.mj_contactForce(m, d, i, vec)
                     forces[k] += abs(vec[0])
-                    pts.append(np.asarray(con.pos[:2], dtype=np.float64))
         self._wheel_forces = forces / self.force_scale
-        self._wheel_contact_pts = pts
         self._body_floor = body_floor
         self._leg_floor = leg_floor
         self._self_contacts = self_contacts
@@ -399,6 +435,7 @@ class RobotModel:
         d = self.data
         R = self._base_rot()
         return np.concatenate([
+            self.cmd,                # command
             R.T @ _DOWN,             # gravity
             R.T @ d.qvel[0:3],       # lin_vel
             d.qvel[3:6],             # ang_vel
@@ -417,47 +454,66 @@ class RobotModel:
             noisy[sl] += rng.uniform(-scale, scale, size=sl.stop - sl.start)
         return noisy
 
-    # ---- reward helpers ----------------------------------------------------
+    # ---- commands and tracking --------------------------------------------
 
-    def _com_xy(self):
-        """Whole-robot center-of-mass XY."""
-        return np.asarray(self.data.subtree_com[0][:2], dtype=np.float64)
+    def _new_command(self, rng):
+        """Pick the command for the next CMD_RESAMPLE_SECONDS: the fixed
+        command if one is set, a sampled one with an rng, else (0, 0)."""
+        if self.fixed_cmd is not None:
+            self.cmd = np.asarray(self.fixed_cmd, dtype=np.float64).copy()
+        elif rng is not None:
+            self.cmd = self.command_sampler.sample(rng)
+        else:
+            self.cmd = np.zeros(2)
+        self.next_cmd_time = self.time + CMD_RESAMPLE_SECONDS
 
-    def _support_center_xy(self):
-        """Centroid of wheel/floor contact points (CoM XY if airborne)."""
-        if not self._wheel_contact_pts:
-            return self._com_xy()
-        return np.mean(np.stack(self._wheel_contact_pts), axis=0)
+    def heading_velocity(self):
+        """(forward, lateral) base velocity in the heading frame (the world
+        frame rotated by the base's yaw), and the world-frame yaw rate."""
+        d = self.data
+        R = self._base_rot()
+        fwd = R[0:2, 0]
+        norm = float(np.linalg.norm(fwd))
+        h = fwd / norm if norm > 1e-6 else np.array([1.0, 0.0])
+        v = d.qvel[0:2]  # free joint: world-frame linear velocity
+        v_fwd = float(v @ h)
+        v_lat = float(v @ np.array([-h[1], h[0]]))
+        wz = float((R @ d.qvel[3:6])[2])  # free joint: body-frame angular velocity
+        return v_fwd, v_lat, wz
 
-    def _foot_contact_phase(self):
-        """Actual phase S_i per wheel: 0 in contact, 1 in swing."""
-        return (self._wheel_forces < CONTACT_FORCE_THRESHOLD).astype(np.float64)
+    def tracking_errors(self):
+        """|v_cmd - v_fwd| and |w_cmd - w_z| for the current command."""
+        v_fwd, _v_lat, wz = self.heading_velocity()
+        return abs(self.cmd[0] - v_fwd), abs(self.cmd[1] - wz)
 
-    @staticmethod
-    def _reference_phase(t):
-        """Reference phase C_i: 0 if sin(2*pi*t/T + theta_i) >= 0 else 1,
-        with theta = 0 (left), pi (right)."""
-        phase = 2 * math.pi * t / GAIT_PERIOD
-        return np.array([0.0 if math.sin(phase) >= 0 else 1.0,
-                         0.0 if math.sin(phase + math.pi) >= 0 else 1.0])
+    # ---- reward --------------------------------------------------------------
 
-    @classmethod
-    def _target_foot_height(cls, t):
-        """h_i = 0.5 * h_max * (1 - cos(4*pi*t/T)) * (1 - C_i)."""
-        base_h = 0.5 * (MAX_FOOT_HEIGHT * (1 - math.cos(4 * math.pi * t / GAIT_PERIOD)))
-        return base_h * (1 - cls._reference_phase(t))
-
-    def _foot_heights(self):
-        return np.array([float(self.data.xpos[b][2]) for b in self.wheel_bodies])
+    def _term_active(self, name):
+        phase = REWARD_PHASES.get(name, "always")
+        if phase == "always":
+            return True
+        if phase == "risen":
+            return self.risen
+        if phase == "rising":
+            return not self.risen
+        if phase == "stand_cmd":
+            return self.risen and not np.any(self.cmd)
+        raise KeyError(f"unknown reward phase {phase!r} for {name!r}")
 
     def _reward_term(self, name, action, prev_action):
         """Unweighted value of one reward term (see globals.REWARD_WEIGHTS)."""
         d = self.data
-        if name == "lin_vel_tracking":
-            err = self.v_xy_cmd - d.qvel[0:2]
-            return math.exp(-4.0 * float(err @ err))
-        if name == "yaw_rate_tracking":
-            return math.exp(-4.0 * (self.wz_cmd - d.qvel[5]) ** 2)
+        if name in ("lin_vel_tracking", "yaw_rate_tracking", "lateral_vel"):
+            v_fwd, v_lat, wz = self.heading_velocity()
+            if name == "lin_vel_tracking":
+                return math.exp(-((self.cmd[0] - v_fwd) / TRACKING_SIGMA) ** 2)
+            if name == "yaw_rate_tracking":
+                return math.exp(-((self.cmd[1] - wz) / TRACKING_SIGMA) ** 2)
+            return v_lat ** 2
+        if name == "rise_progress":
+            return max(0.0, float(d.qpos[2]) - self._h_prev) / self.target_height
+        if name == "rise_bonus":
+            return 1.0 if self._just_risen else 0.0
         if name == "z_vel":
             return d.qvel[2] ** 2
         if name == "roll_pitch_rate":
@@ -466,61 +522,38 @@ class RobotModel:
             g = self.gravity_body()
             return g[0] ** 2 + g[1] ** 2
         if name == "height":
-            return abs(self.target_height - float(d.qpos[2]))
-        if name == "joint_acc":
-            return np.sum(d.qacc[self.leg_dof] ** 2)
+            return (float(d.qpos[2]) - self.target_height) ** 2
+        if name == "stand_still":
+            q = d.qpos[self.leg_qpos]
+            return (np.sum(d.qvel[self.wheel_dof] ** 2) + np.sum(d.qvel[self.leg_dof] ** 2)
+                    + np.sum((q - self.poses["stand"]) ** 2))
         if name == "action_rate":
             return np.sum((action - prev_action) ** 2)
         if name == "torque":
-            return np.sum(d.ctrl ** 2)
-        if name == "foot_height":
-            err = self._foot_heights() - self._target_foot_height(self.last_step_time)
-            return np.sum(err ** 2)
-        if name == "foot_phase":
-            S = self._foot_contact_phase()
-            C = self._reference_phase(self.last_step_time)
-            return np.sum(2.0 * (C == S) - 1.0)
+            return (np.sum((d.ctrl[self.leg_act] / self.leg_tau_max) ** 2)
+                    + np.sum((d.ctrl[self.wheel_act] / self.wheel_tau_max) ** 2))
+        if name == "joint_limit":
+            q = np.abs(d.qpos[self.leg_qpos])
+            return np.sum(np.maximum(0.0, q - JOINT_LIMIT_MARGIN * self.q_half))
         if name == "self_collision":
             return float(self._self_contacts_max)
-        if name == "stand_position":
-            dx = d.qpos[0:2] - self.pos_target
-            return math.exp(-10.0 * float(dx @ dx))
-        q = d.qpos[self.leg_qpos]
-        if name == "hip_roll_sym":
-            return (q[0] + q[3]) ** 2
-        if name == "hip_pitch_sym":
-            return (q[1] - q[4]) ** 2
-        if name == "knee_sym":
-            return (q[2] - q[5]) ** 2
-        if name == "wheel_sym":
-            wl, wr = d.qvel[self.wheel_dof]
-            return (wl - wr) ** 2
-        if name == "com_support":
-            before = np.linalg.norm(self.com_xy_before - self.support_center_xy_before)
-            after = np.linalg.norm(self._com_xy() - self._support_center_xy())
-            return before ** 2 - after ** 2
         raise KeyError(f"unknown reward term {name!r}")
 
     def step_reward(self, action, prev_action):
         """Weighted reward for the step just taken.
 
         Returns (total, terms) where terms maps term name -> weighted value.
-        Terms with weight 0 are skipped entirely.
+        Terms with weight 0, or outside their phase (REWARD_PHASES), are
+        skipped.
         """
         total = 0.0
         terms = {}
         for name, weight in REWARD_WEIGHTS.items():
-            if weight == 0.0:
+            if weight == 0.0 or not self._term_active(name):
                 continue
             value = weight * self._reward_term(name, action, prev_action)
             terms[name] = value
             total += value
-
-        # Carry post-step CoM/support state forward for the next com_support term
-        if REWARD_WEIGHTS.get("com_support", 0.0) != 0.0:
-            self.com_xy_before = self._com_xy()
-            self.support_center_xy_before = self._support_center_xy()
-
         return float(total), terms
 
 

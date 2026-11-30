@@ -99,3 +99,112 @@ def test_ppo_update_runs_and_changes_policy(agent):
     pl, vl = train.ppo_update(batch, agent)
     assert np.isfinite(pl) and np.isfinite(vl)
     assert any(not torch.equal(b, p) for b, p in zip(before, agent.policy.parameters()))
+
+
+# ---------------------------------------------------------------------------
+# Commands, heading frame, rise reward terms, checkpoint fingerprint
+# ---------------------------------------------------------------------------
+
+def test_command_sampler_types_and_ranges():
+    from classes import CommandSampler
+    from globals import CMD_TYPE_PROBS
+    s = CommandSampler(v_max=0.5, w_max=0.4)
+    rng = np.random.default_rng(0)
+    cmds = np.array([s.sample(rng) for _ in range(20000)])
+    assert np.all(np.abs(cmds[:, 0]) <= 0.5) and np.all(np.abs(cmds[:, 1]) <= 0.4)
+    zero = np.mean(np.all(cmds == 0, axis=1))
+    v_only = np.mean((cmds[:, 0] != 0) & (cmds[:, 1] == 0))
+    w_only = np.mean((cmds[:, 0] == 0) & (cmds[:, 1] != 0))
+    assert zero == pytest.approx(CMD_TYPE_PROBS["stand"], abs=0.02)
+    assert v_only == pytest.approx(CMD_TYPE_PROBS["straight"], abs=0.02)
+    assert w_only == pytest.approx(CMD_TYPE_PROBS["turn"], abs=0.02)
+
+
+@pytest.fixture()
+def robot():
+    from classes import RobotModel
+    return RobotModel()
+
+
+def test_command_zero_until_risen_then_sampled(robot):
+    rng = np.random.default_rng(3)
+    robot.command_sampler.probs = [0.0, 1.0, 0.0, 0.0]  # always "straight"
+    robot.reset(rng, pose="stand")
+    robot.risen = False          # pretend it started folded
+    robot.cmd[:] = 0.0
+    hold = np.r_[robot.poses["stand"] / robot.q_half, 0.0, 0.0]
+    while not robot.risen:
+        assert not np.any(robot.cmd)
+        assert not np.any(robot.observe(np.zeros(8))[:2])  # command block
+        robot.apply_action(hold, rng)
+    assert robot.cmd[0] != 0.0 and robot.cmd[1] == 0.0
+
+
+def test_command_resamples_after_interval(robot):
+    from globals import CMD_RESAMPLE_SECONDS
+    rng = np.random.default_rng(4)
+    robot.reset(rng, pose="stand")
+    first, t_next = robot.cmd.copy(), robot.next_cmd_time
+    assert t_next == pytest.approx(CMD_RESAMPLE_SECONDS)
+    robot.time = t_next          # jump the clock to the resample time
+    robot.apply_action(np.r_[robot.poses["stand"] / robot.q_half, 0, 0], rng)
+    assert robot.next_cmd_time > t_next
+
+
+def test_fixed_command_overrides_sampling(robot):
+    robot.fixed_cmd = (0.5, -0.2)
+    robot.reset(np.random.default_rng(0), pose="stand")
+    np.testing.assert_allclose(robot.cmd, [0.5, -0.2])
+
+
+def test_heading_frame_velocity(robot):
+    import mujoco as mj
+    robot.reset(rng=None, pose="stand")
+    d = robot.data
+    yaw = np.pi / 2  # facing +y
+    d.qpos[3:7] = [np.cos(yaw / 2), 0, 0, np.sin(yaw / 2)]
+    d.qvel[:] = 0
+    d.qvel[0:2] = [0.3, 1.0]   # world frame: mostly along +y = forward
+    d.qvel[5] = 0.7            # body-frame yaw rate (upright: = world)
+    mj.mj_forward(robot.model, d)
+    v_fwd, v_lat, wz = robot.heading_velocity()
+    assert v_fwd == pytest.approx(1.0, abs=1e-6)
+    assert v_lat == pytest.approx(-0.3, abs=1e-6)  # +x is to the robot's right
+    assert wz == pytest.approx(0.7, abs=1e-6)
+
+
+def test_rise_terms(robot):
+    from globals import REWARD_WEIGHTS
+    robot.reset(rng=None, pose="stand")
+    robot.risen = False
+    hold = np.r_[robot.poses["stand"] / robot.q_half, 0.0, 0.0]
+    bonuses = 0
+    while robot.time < 1.0:
+        robot.apply_action(hold)
+        _, terms = robot.step_reward(hold, hold)
+        if "rise_progress" in terms:
+            assert terms["rise_progress"] >= 0.0
+        bonuses += terms.get("rise_bonus", 0.0) > 0
+        if robot.risen:
+            assert "rise_progress" not in terms  # only before rising
+    assert robot.risen and bonuses == 1
+    assert REWARD_WEIGHTS["rise_bonus"] > 0
+
+
+def test_checkpoint_fingerprint_roundtrip_and_rejection(tmp_path, agent):
+    import torch as _torch
+    from functions import IncompatibleCheckpoint, load_checkpoint
+    path = str(tmp_path / "ok.pt")
+    agent.save(path, {"iteration": 0})
+    policy, norm, extras = load_checkpoint(path)
+    assert "fingerprint" in extras
+    data = _torch.load(path, weights_only=True)
+    data["fingerprint"]["scene_sha256"] = "0" * 16
+    bad = str(tmp_path / "bad.pt")
+    _torch.save(data, bad)
+    with pytest.raises(IncompatibleCheckpoint, match="scene_sha256"):
+        load_checkpoint(bad)
+    del data["fingerprint"]
+    _torch.save(data, bad)
+    with pytest.raises(IncompatibleCheckpoint, match="no model fingerprint"):
+        load_checkpoint(bad)

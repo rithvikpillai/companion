@@ -1,5 +1,6 @@
 """Run directory, logging, and checkpoint I/O."""
 import datetime
+import hashlib
 import os
 import sys
 
@@ -7,7 +8,7 @@ import numpy as np
 import torch
 
 from classes import PolicyNetwork, RunningNorm
-from globals import WEIGHTS_DIR
+from globals import DECIMATION, OBS_LAYOUT, SCENE_PATH, WEIGHTS_DIR
 
 BEST_CHECKPOINT_NAME = "training_current_best.pt"
 
@@ -35,6 +36,27 @@ def _console_safe(text):
 # Checkpoints
 # ---------------------------------------------------------------------------
 
+ACTION_MAPPING = "leg=a*q_half,wheel=a*tau_max"
+
+
+class IncompatibleCheckpoint(ValueError):
+    """The checkpoint was trained with a different model/observation/action
+    definition than the current code."""
+
+
+def model_fingerprint(scene_path=SCENE_PATH):
+    """What a policy depends on: the observation layout, the action mapping
+    and control rate, and the robot model (hash of scene.xml with line
+    endings normalized, so a CRLF checkout matches an LF one)."""
+    with open(scene_path, "rb") as f:
+        scene = f.read().replace(b"\r\n", b"\n")
+    return {
+        "obs_layout": [[name, size] for name, size, _ in OBS_LAYOUT],
+        "action_mapping": ACTION_MAPPING,
+        "decimation": DECIMATION,
+        "scene_sha256": hashlib.sha256(scene).hexdigest()[:16],
+    }
+
 def save_checkpoint(path, policy, norm, metadata, value_net=None,
                     policy_opt=None, value_opt=None):
     data = {
@@ -43,6 +65,7 @@ def save_checkpoint(path, policy, norm, metadata, value_net=None,
         "obs_m2": norm.m2.tolist(),
         "obs_count": float(norm.count),
         "metadata": dict(metadata),
+        "fingerprint": model_fingerprint(),
     }
     if value_net is not None:
         data["value"] = value_net.state_dict()
@@ -57,10 +80,22 @@ def load_checkpoint(path, device="cpu"):
     """Load a checkpoint.
 
     Returns (policy, norm, extras) where extras is the raw dict, so callers can
-    restore the optional "value", "policy_opt" and "value_opt" entries (absent
-    in checkpoints written before they were saved).
+    restore the optional "value", "policy_opt" and "value_opt" entries.
+    Raises IncompatibleCheckpoint if it was trained for a different
+    observation layout, action mapping, control rate or robot model.
     """
     data = torch.load(path, map_location=device, weights_only=True)
+    expected = model_fingerprint()
+    found = data.get("fingerprint")
+    if found != expected:
+        if found is None:
+            why = "it has no model fingerprint (saved by older code)"
+        else:
+            diff = [k for k in expected if found.get(k) != expected[k]]
+            why = "these differ from the current code: " + ", ".join(diff)
+        raise IncompatibleCheckpoint(
+            f"{path} can't be used with the current robot/policy definition: "
+            f"{why}. Train a new policy instead.")
     policy = PolicyNetwork().to(device)
     policy.load_state_dict(data["policy"])
     norm = RunningNorm()

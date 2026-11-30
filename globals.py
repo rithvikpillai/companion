@@ -77,10 +77,19 @@ LEG_KD = 2.0
 # recomputed every physics step.
 DECIMATION = 4
 
-# Gait reference (foot phase / swing height reward terms)
-GAIT_PERIOD = 0.5            # gait period T (s)
-MAX_FOOT_HEIGHT = 0.15       # peak swing height h_max (m)
 CONTACT_FORCE_THRESHOLD = 0.05  # wheel "in contact" if normalized force >= this
+
+# ---------------------------------------------------------------------------
+# Commands: (v, w) = forward speed (m/s) and yaw rate (rad/s), held at (0, 0)
+# until the robot has risen, then resampled every CMD_RESAMPLE_SECONDS.
+# ---------------------------------------------------------------------------
+CMD_RESAMPLE_SECONDS = 10.0      # parameters.md "Resampling time"
+CMD_TYPE_PROBS = {"stand": 0.25, "straight": 0.25, "turn": 0.15, "combined": 0.35}
+CMD_V_MAX_START = 0.3            # curriculum start ranges, +/-
+CMD_W_MAX_START = 0.3
+CMD_V_MAX_LIMIT = 1.0            # curriculum end ranges (parameters.md)
+CMD_W_MAX_LIMIT = 1.0
+CMD_CURRICULUM_STEP = 0.1        # range change per evaluation
 
 # ---------------------------------------------------------------------------
 # Observation noise (from parameters.md)
@@ -100,6 +109,7 @@ ACTION_DIM = len(LEG_JOINTS) + len(WHEEL_JOINTS)
 # Observation vector layout, in order: (name, size, uniform noise half-width).
 # RobotModel.observe() must concatenate the pieces in exactly this order.
 OBS_LAYOUT = [
+    ("command",       2,                 0.0),   # [v_cmd, w_cmd]: given, not measured
     ("gravity",       3,                 NOISE_GRAVITY),
     ("lin_vel",       3,                 NOISE_LIN_VEL),
     ("ang_vel",       3,                 NOISE_ANG_VEL),
@@ -117,26 +127,36 @@ OBS_DIM = sum(size for _, size, _ in OBS_LAYOUT)
 # See RobotModel.step_reward for each term's definition.
 # ---------------------------------------------------------------------------
 REWARD_WEIGHTS = {
-    "lin_vel_tracking":  7.5,     # exp(-4 |v_cmd - v_xy|^2)
-    "yaw_rate_tracking": 4.0,     # exp(-4 (wz_cmd - wz)^2)
-    "z_vel":            -0.5,     # vz^2
-    "roll_pitch_rate":  -0.06,    # wx^2 + wy^2
-    "tilt":             -6.0,     # gx^2 + gy^2 of projected gravity
-    "height":           -10.0,    # |h_target - h|
-    "joint_acc":        -2.5e-7,  # sum(qacc_legs^2)
-    "action_rate":      -0.01,    # sum((a - a_prev)^2)
-    "torque":           -2.5e-5,  # sum(ctrl^2)
-    "foot_height":      -6.0,     # sum((h_feet - h_target_feet)^2)
-    "foot_phase":        2.5,     # sum_i (+1 if C_i == S_i else -1)
+    "lin_vel_tracking":  1.0,     # exp(-((v_cmd - v_fwd) / sigma)^2), heading frame
+    "yaw_rate_tracking": 0.5,     # exp(-((w_cmd - w_z) / sigma)^2)
+    "rise_progress":    20.0,     # max(0, h_t - h_{t-1}) / h_target
+    "rise_bonus":       10.0,     # 1 on the step the robot first counts as risen
+    "lateral_vel":      -1.0,     # v_lat^2 (wheels shouldn't slide sideways)
+    "z_vel":            -0.5,     # v_z^2
+    "roll_pitch_rate":  -0.05,    # w_x^2 + w_y^2
+    "tilt":             -2.0,     # g_x^2 + g_y^2 of projected gravity
+    "height":           -2.0,     # (h - h_target)^2
+    "stand_still":      -0.01,    # |wheel vel|^2 + |leg vel|^2 + |q - q_stand|^2
+    "action_rate":      -0.01,    # |a_t - a_{t-1}|^2
+    "torque":           -0.01,    # |tau / tau_max|^2
+    "joint_limit":      -1.0,     # sum max(0, |q| - margin * q_half)
     "self_collision":   -1.0,     # number of contacts between robot parts
-    # Disabled terms for a stationary wheeled biped
-    "stand_position":    0.0,     # exp(-10 |p_xy - p_target|^2)
-    "hip_roll_sym":      0.0,     # (q_lhr + q_rhr)^2
-    "hip_pitch_sym":     0.0,     # (q_lhp - q_rhp)^2
-    "knee_sym":          0.0,     # (q_lk - q_rk)^2
-    "wheel_sym":         0.0,     # (w_l - w_r)^2
-    "com_support":       0.0,     # |com - support|^2 before - after
 }
+
+# When each term applies (default "always"):
+#   "risen"     only after the robot has risen from the fold
+#   "rising"    only while still folded / getting up
+#   "stand_cmd" only when risen and the command is (0, 0)
+REWARD_PHASES = {
+    "lin_vel_tracking": "risen",
+    "yaw_rate_tracking": "risen",
+    "rise_progress": "rising",
+    "z_vel": "risen",
+    "height": "risen",
+    "stand_still": "stand_cmd",
+}
+TRACKING_SIGMA = 0.25            # tracking kernel width (m/s, rad/s)
+JOINT_LIMIT_MARGIN = 0.9         # joint_limit penalty starts at this x half-range
 
 # ---------------------------------------------------------------------------
 # PPO hyperparameters

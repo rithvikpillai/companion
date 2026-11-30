@@ -18,10 +18,16 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from classes import PolicyNetwork, RobotModel, RunningNorm, ValueNetwork
+from classes import (CommandSampler, PolicyNetwork, RobotModel, RunningNorm,
+                     ValueNetwork)
 from functions import RunLogger, load_checkpoint, save_checkpoint
 from globals import (
     ACTION_DIM,
+    CMD_CURRICULUM_STEP,
+    CMD_V_MAX_LIMIT,
+    CMD_V_MAX_START,
+    CMD_W_MAX_LIMIT,
+    CMD_W_MAX_START,
     CLIP_EPS,
     ENTROPY_COEF,
     EPISODE_SECONDS,
@@ -89,6 +95,8 @@ class EpisodeStats:
     reward_terms: dict = field(default_factory=dict)  # summed weighted terms
     pose: str = "stand"       # reset pose
     rise_time: Optional[float] = None  # s until risen (fold resets that rose)
+    mean_v_err: float = float("nan")   # mean |v_cmd - v_fwd| while risen
+    mean_w_err: float = float("nan")   # mean |w_cmd - w_z| while risen
 
 
 @dataclass
@@ -239,10 +247,42 @@ class VecCollector:
 
 
 def make_collector(agent, rng, robot=None, viewer=None, n_envs=N_ENVS):
-    """Training collector over n_envs environments. `robot`, if given, is
-    used as environment 0 (the one a viewer shows)."""
+    """Training collector over n_envs environments sharing one
+    CommandSampler (so a curriculum widens all of them at once). `robot`, if
+    given, is used as environment 0 (the one a viewer shows)."""
     robots = [robot or RobotModel()] + [RobotModel() for _ in range(n_envs - 1)]
-    return VecCollector(robots, agent, rng, viewer)
+    sampler = CommandSampler()
+    for r in robots:
+        r.command_sampler = sampler
+    collector = VecCollector(robots, agent, rng, viewer)
+    collector.command_sampler = sampler
+    return collector
+
+
+class CommandCurriculum:
+    """Widens the command ranges by CMD_CURRICULUM_STEP after each passed
+    evaluation (up to the limits); narrows them after two failures in a row
+    (down to the start ranges)."""
+
+    def __init__(self, sampler):
+        self.sampler = sampler
+        self.fail_streak = 0
+
+    def update(self, passed):
+        s = self.sampler
+        if passed:
+            self.fail_streak = 0
+            s.v_max = min(CMD_V_MAX_LIMIT, s.v_max + CMD_CURRICULUM_STEP)
+            s.w_max = min(CMD_W_MAX_LIMIT, s.w_max + CMD_CURRICULUM_STEP)
+        else:
+            self.fail_streak += 1
+            if self.fail_streak >= 2:
+                self.fail_streak = 0
+                s.v_max = max(CMD_V_MAX_START, s.v_max - CMD_CURRICULUM_STEP)
+                s.w_max = max(CMD_W_MAX_START, s.w_max - CMD_CURRICULUM_STEP)
+
+    def describe(self):
+        return f"+-{self.sampler.v_max:.1f} m/s, +-{self.sampler.w_max:.1f} rad/s"
 
 
 def run_eval_episode(robot, agent, rng, pose):
@@ -257,6 +297,7 @@ def run_eval_episode(robot, agent, rng, pose):
     max_tilt = robot.tilt_deg()
     max_drift = 0.0
     terms_sum = {}
+    v_errs, w_errs = [], []
 
     for _ in range(robot.episode_steps):
         obs_t = to_tensor(norm, robot.observe(prev_action))
@@ -272,6 +313,10 @@ def run_eval_episode(robot, agent, rng, pose):
             terms_sum[name] = terms_sum.get(name, 0.0) + value
         max_tilt = max(max_tilt, robot.tilt_deg())
         max_drift = max(max_drift, robot.drift())
+        if robot.risen:
+            v_err, w_err = robot.tracking_errors()
+            v_errs.append(v_err)
+            w_errs.append(w_err)
         prev_action = action
         if done:
             break
@@ -280,7 +325,9 @@ def run_eval_episode(robot, agent, rng, pose):
     return EpisodeStats(ret=ret, steps=steps, survived=robot.time,
                         terminated=done, max_tilt=max_tilt,
                         max_drift=max_drift, reward_terms=terms_sum,
-                        pose=pose, rise_time=robot.rise_time)
+                        pose=pose, rise_time=robot.rise_time,
+                        mean_v_err=float(np.mean(v_errs)) if v_errs else float("nan"),
+                        mean_w_err=float(np.mean(w_errs)) if w_errs else float("nan"))
 
 
 # ---------------------------------------------------------------------------
@@ -544,6 +591,7 @@ def _train_loop(collector, agent, logger, max_iters):
     # collector's in-progress training episode.
     eval_robot = RobotModel()
     tracker = EvalTracker(logger, collector.robots + [eval_robot])
+    curriculum = CommandCurriculum(collector.command_sampler)
     best_return = -float("inf")
     iters_done = 0
 
@@ -561,6 +609,10 @@ def _train_loop(collector, agent, logger, max_iters):
                 best_return = result.mean_return
                 logger.save_best(agent, it, best_return)
             tracker.record(it, result, best_return, collector.pop_finished())
+            # Interim curriculum signal until the eval scenarios (step 5):
+            # every eval episode survived the full episode.
+            curriculum.update(all(not ep.terminated for ep in result.episodes))
+            logger.log(f"    commands: {curriculum.describe()}")
 
             if result.success:
                 logger.log(f"SUCCESS at iteration {it}: the policy survives the full "
@@ -580,9 +632,11 @@ def _train_loop(collector, agent, logger, max_iters):
     return 1
 
 
-def view_result(checkpoint_path, pose="fold"):
-    """Replay a checkpoint's deterministic policy in real time from `pose`."""
+def view_result(checkpoint_path, pose="fold", cmd=(0.0, 0.0)):
+    """Replay a checkpoint's deterministic policy in real time from `pose`,
+    following `cmd` = (v, w) once risen."""
     robot = RobotModel()
+    robot.fixed_cmd = cmd
     policy, norm, _ = load_checkpoint(checkpoint_path, device)
     policy.eval()
 
@@ -630,12 +684,16 @@ def main():
     parser.add_argument("--seed", type=int, default=0, help="random seed (default 0)")
     parser.add_argument("--pose", choices=["fold", "stand"], default="fold",
                         help="start pose for --view_result (default fold)")
+    parser.add_argument("--cmd", type=float, nargs=2, default=(0.0, 0.0),
+                        metavar=("V", "W"),
+                        help="command for --view_result once risen: forward "
+                             "speed m/s, yaw rate rad/s (default 0 0)")
     args = parser.parse_args()
 
     if args.view_result:
         if args.load is None:
             parser.error("--view_result requires --load <checkpoint_path>")
-        view_result(args.load, args.pose)
+        view_result(args.load, args.pose, tuple(args.cmd))
         return 0
     return train(args.iters, args.load, args.seed, show_viewer=args.view_train)
 
