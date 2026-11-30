@@ -18,8 +18,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from classes import (CommandSampler, PolicyNetwork, RobotModel, RunningNorm,
-                     ValueNetwork)
+from classes import (CommandSampler, PolicyNetwork, PushSchedule, RobotModel,
+                     RunningNorm, ValueNetwork)
 from functions import RunLogger, load_checkpoint, save_checkpoint
 from globals import (
     ACTION_DIM,
@@ -39,12 +39,18 @@ from globals import (
     EVAL_VEL_NOISE,
     FALL_PENALTY,
     GAMMA,
+    HARD_START_PUSH,
     LAMBDA,
     MAX_GRAD_NORM,
     MINIBATCH,
     N_ENVS,
     OBS_DIM,
     POLICY_LR,
+    PUSH_CURRICULUM_STEP,
+    PUSH_FAIL_RATE,
+    PUSH_MAX_FLOOR,
+    PUSH_MAX_LIMIT,
+    PUSH_PASS_RATE,
     ROLLOUT_STEPS,
     SAVE_EVERY,
     SUCCESS_MAX_DRIFT,
@@ -97,6 +103,8 @@ class EpisodeStats:
     rise_time: Optional[float] = None  # s until risen (fold resets that rose)
     mean_v_err: float = float("nan")   # mean |v_cmd - v_fwd| while risen
     mean_w_err: float = float("nan")   # mean |w_cmd - w_z| while risen
+    step_events: int = 0               # wheel lift-offs >= STEP_MIN_AIR_TIME
+    air_time: float = 0.0              # s, summed over those lift-offs
 
 
 @dataclass
@@ -251,12 +259,38 @@ def make_collector(agent, rng, robot=None, viewer=None, n_envs=N_ENVS):
     CommandSampler (so a curriculum widens all of them at once). `robot`, if
     given, is used as environment 0 (the one a viewer shows)."""
     robots = [robot or RobotModel()] + [RobotModel() for _ in range(n_envs - 1)]
-    sampler = CommandSampler()
+    sampler, pushes = CommandSampler(), PushSchedule()
     for r in robots:
         r.command_sampler = sampler
+        r.push_schedule = pushes
     collector = VecCollector(robots, agent, rng, viewer)
     collector.command_sampler = sampler
+    collector.push_schedule = pushes
     return collector
+
+
+class PushCurriculum:
+    """Raises the push strength by PUSH_CURRICULUM_STEP when push survival is
+    at least PUSH_PASS_RATE, lowers it below PUSH_FAIL_RATE. Once it reaches
+    HARD_START_PUSH, the training robots also get harder starting states."""
+
+    def __init__(self, schedule, robots):
+        self.schedule = schedule
+        self.robots = robots
+
+    def update(self, survival_rate):
+        s = self.schedule
+        if survival_rate >= PUSH_PASS_RATE:
+            s.max_vel = min(PUSH_MAX_LIMIT, s.max_vel + PUSH_CURRICULUM_STEP)
+        elif survival_rate < PUSH_FAIL_RATE:
+            s.max_vel = max(PUSH_MAX_FLOOR, s.max_vel - PUSH_CURRICULUM_STEP)
+        hard = s.max_vel >= HARD_START_PUSH - 1e-9
+        for r in self.robots:
+            r.hard_starts = hard
+
+    def describe(self):
+        hard = " (hard starts on)" if self.robots and self.robots[0].hard_starts else ""
+        return f"pushes up to {self.schedule.max_vel:.1f} m/s{hard}"
 
 
 class CommandCurriculum:
@@ -327,7 +361,8 @@ def run_eval_episode(robot, agent, rng, pose):
                         max_drift=max_drift, reward_terms=terms_sum,
                         pose=pose, rise_time=robot.rise_time,
                         mean_v_err=float(np.mean(v_errs)) if v_errs else float("nan"),
-                        mean_w_err=float(np.mean(w_errs)) if w_errs else float("nan"))
+                        mean_w_err=float(np.mean(w_errs)) if w_errs else float("nan"),
+                        step_events=robot.step_events, air_time=robot.air_time)
 
 
 # ---------------------------------------------------------------------------
@@ -592,6 +627,8 @@ def _train_loop(collector, agent, logger, max_iters):
     eval_robot = RobotModel()
     tracker = EvalTracker(logger, collector.robots + [eval_robot])
     curriculum = CommandCurriculum(collector.command_sampler)
+    push_curriculum = PushCurriculum(collector.push_schedule, collector.robots)
+    eval_robot.push_schedule = collector.push_schedule  # eval at the current push level
     best_return = -float("inf")
     iters_done = 0
 
@@ -611,8 +648,12 @@ def _train_loop(collector, agent, logger, max_iters):
             tracker.record(it, result, best_return, collector.pop_finished())
             # Interim curriculum signal until the eval scenarios (step 5):
             # every eval episode survived the full episode.
-            curriculum.update(all(not ep.terminated for ep in result.episodes))
-            logger.log(f"    commands: {curriculum.describe()}")
+            survived = [not ep.terminated for ep in result.episodes]
+            curriculum.update(all(survived))
+            push_curriculum.update(float(np.mean(survived)))
+            logger.log(f"    curriculum: commands {curriculum.describe()}, "
+                       f"{push_curriculum.describe()}; eval stepping events "
+                       f"{sum(ep.step_events for ep in result.episodes)}")
 
             if result.success:
                 logger.log(f"SUCCESS at iteration {it}: the policy survives the full "

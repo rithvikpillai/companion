@@ -187,5 +187,23 @@ TORSIONAL_FRICTION_RATIO = 0.005
 ROLLING_FRICTION_RATIO = 0.0001
 BASE_XY_RANGE = 1.0            # base horizontal start offset, +/- (m)
 ADDED_MASS_RANGE = (-1.0, 1.0) # payload mass perturbation on base (kg)
-PUSH_INTERVAL = 15.0           # random horizontal push every N seconds
-PUSH_VEL = 0.5                 # push velocity magnitude (m/s)
+# Pushes: sudden horizontal velocity changes, only after the robot has risen.
+PUSH_INTERVAL_RANGE = (2.0, 5.0)  # s between pushes, uniform
+PUSH_MAX_START = 0.3           # push magnitude ~ U(0, PUSH_MAX) m/s; curriculum start
+PUSH_MAX_LIMIT = 1.5           # curriculum ceiling (m/s)
+PUSH_MAX_FLOOR = 0.3           # curriculum floor (m/s)
+PUSH_CURRICULUM_STEP = 0.1     # m/s per evaluation
+PUSH_PASS_RATE = 0.8           # raise PUSH_MAX if push survival >= this
+PUSH_FAIL_RATE = 0.5           # lower it if push survival < this
+PUSH_YAW_KICK = 0.2            # random yaw-rate kick with each push, +/- rad/s
+
+# Harder starting states, switched on once PUSH_MAX reaches HARD_START_PUSH
+HARD_START_PUSH = 1.0
+HARD_START_POSE_PROBS = {"fold": 0.3, "mid": 0.1, "stand": 0.6}  # mid: between fold and stand
+FOLD_TILT_MAX_DEG = 5.0        # random initial body tilt for fold / mid starts
+STAND_TILT_MAX_DEG = 10.0      # ... and for stand starts
+STAND_VEL_MAX = 0.5            # random initial horizontal base speed for stand starts (m/s)
+
+# Stepping metric: a wheel counts as having stepped when it stays off the
+# ground (normalized force < CONTACT_FORCE_THRESHOLD) for at least this long.
+STEP_MIN_AIR_TIME = 0.05       # s

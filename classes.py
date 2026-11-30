@@ -22,7 +22,9 @@ from globals import (
     EPISODE_SECONDS,
     FALL_HEIGHT,
     FOLD_POSE,
+    FOLD_TILT_MAX_DEG,
     FRICTION_RANGE,
+    HARD_START_POSE_PROBS,
     HEIGHT_TERMINATION,
     JOINT_LIMIT_MARGIN,
     LEG_FLOOR_BODIES,
@@ -33,8 +35,9 @@ from globals import (
     MAX_TILT_DEG,
     OBS_DIM,
     OBS_LAYOUT,
-    PUSH_INTERVAL,
-    PUSH_VEL,
+    PUSH_INTERVAL_RANGE,
+    PUSH_MAX_START,
+    PUSH_YAW_KICK,
     RESET_POSE_PROBS,
     REWARD_PHASES,
     REWARD_WEIGHTS,
@@ -45,7 +48,10 @@ from globals import (
     ROLLING_FRICTION_RATIO,
     SCENE_PATH,
     STAND_POSE,
+    STAND_TILT_MAX_DEG,
+    STAND_VEL_MAX,
     START_CLEARANCE,
+    STEP_MIN_AIR_TIME,
     TILT_TERMINATION,
     TORSIONAL_FRICTION_RATIO,
     TRACKING_SIGMA,
@@ -109,6 +115,23 @@ class CommandSampler:
         v = rng.uniform(-self.v_max, self.v_max) if kind in ("straight", "combined") else 0.0
         w = rng.uniform(-self.w_max, self.w_max) if kind in ("turn", "combined") else 0.0
         return np.array([v, w])
+
+
+class PushSchedule:
+    """Current push strength: each push is a velocity change ~ U(0, max_vel)
+    m/s. Shared by all training environments; a curriculum raises it."""
+
+    def __init__(self, max_vel=PUSH_MAX_START):
+        self.max_vel = max_vel
+
+
+def _random_tilt_quat(rng, max_deg):
+    """Unit quaternion (w, x, y, z): rotation by U(0, max_deg) about a random
+    horizontal axis."""
+    angle = math.radians(rng.uniform(0.0, max_deg))
+    phi = rng.uniform(0.0, 2 * math.pi)
+    s = math.sin(angle / 2)
+    return np.array([math.cos(angle / 2), s * math.cos(phi), s * math.sin(phi), 0.0])
 
 
 # ---------------------------------------------------------------------------
@@ -189,6 +212,19 @@ class RobotModel:
         self.fixed_cmd = None
         self.next_cmd_time = 0.0
 
+        # Pushes: random (strength from push_schedule) once risen, or, if
+        # fixed_pushes is set, a scripted list of (time s, magnitude m/s).
+        self.push_schedule = PushSchedule()
+        self.fixed_pushes = None
+        self.push_times = []          # times of the pushes applied this episode
+        self._fixed_push_idx = 0
+        self.hard_starts = False      # tilted / mid-fold starts (curriculum)
+
+        # Stepping metrics (since risen)
+        self.step_events = 0          # wheel lift-offs lasting >= STEP_MIN_AIR_TIME
+        self.air_time = 0.0           # s, summed over those lift-offs
+        self._wheel_air = np.zeros(len(WHEEL_JOINTS))
+
         # Originals, restored before each domain-randomized reset
         self.original_friction = m.geom_friction[self.floor_geom].copy()
         self.original_body_mass = m.body_mass.copy()
@@ -226,18 +262,22 @@ class RobotModel:
     # ---- episode lifecycle -------------------------------------------------
 
     def reset(self, rng=None, joint_noise=0.0, vel_noise=0.0, pose=None):
-        """Reset to a named pose ("fold" or "stand") resting on the floor.
+        """Reset to a pose resting on the floor: "fold", "stand", or "mid"
+        (a random point between the two, which has to rise like the fold).
 
-        pose=None samples from RESET_POSE_PROBS when an rng is given, else
-        uses "stand". With an rng, domain randomization is applied.
+        pose=None samples from RESET_POSE_PROBS (HARD_START_POSE_PROBS when
+        hard_starts is on) when an rng is given, else uses "stand". With an
+        rng, domain randomization is applied; with hard_starts also a random
+        initial tilt, and an initial base velocity for stand starts.
         """
         m, d = self.model, self.data
         if pose is None:
             if rng is None:
                 pose = "stand"
             else:
-                names = list(RESET_POSE_PROBS)
-                pose = names[rng.choice(len(names), p=list(RESET_POSE_PROBS.values()))]
+                probs = HARD_START_POSE_PROBS if self.hard_starts else RESET_POSE_PROBS
+                names = list(probs)
+                pose = names[rng.choice(len(names), p=list(probs.values()))]
         mj.mj_resetData(m, d)
         m.geom_friction[self.floor_geom] = self.original_friction
         m.body_mass[:] = self.original_body_mass
@@ -252,13 +292,24 @@ class RobotModel:
             self.base_mass_perturbation = rng.uniform(*ADDED_MASS_RANGE)
             m.body_mass[self.base_body] += self.base_mass_perturbation
 
-        q = self.poses[pose].copy()
+        if pose == "mid":
+            u = rng.uniform(0.0, 1.0) if rng is not None else 0.5
+            q = self.poses["fold"] + u * (self.poses["stand"] - self.poses["fold"])
+        else:
+            q = self.poses[pose].copy()
         if rng is not None:
             q += rng.uniform(-joint_noise, joint_noise, size=len(q))
         d.qpos[self.leg_qpos] = np.clip(q, -self.q_half, self.q_half)
+        if rng is not None and self.hard_starts:
+            max_tilt = STAND_TILT_MAX_DEG if pose == "stand" else FOLD_TILT_MAX_DEG
+            d.qpos[3:7] = _random_tilt_quat(rng, max_tilt)
         self._place_on_floor(START_CLEARANCE)
         if rng is not None and vel_noise:
             d.qvel[:] += vel_noise * rng.standard_normal(m.nv)
+        if rng is not None and self.hard_starts and pose == "stand":
+            speed, heading = rng.uniform(0, STAND_VEL_MAX), rng.uniform(0, 2 * math.pi)
+            d.qvel[0] += speed * math.cos(heading)
+            d.qvel[1] += speed * math.sin(heading)
 
         mj.mj_forward(m, d)
         self._scan_contacts()
@@ -266,12 +317,17 @@ class RobotModel:
         self.step_count = 0
         self.time = 0.0
         self.last_step_time = 0.0
-        self.next_push_time = PUSH_INTERVAL  # first push after one interval
+        self.next_push_time = None    # scheduled once the robot has risen
+        self.push_times = []
+        self._fixed_push_idx = 0
+        self.step_events = 0
+        self.air_time = 0.0
+        self._wheel_air[:] = 0.0
         self._body_floor_any = self._body_floor
         self._leg_floor_any = self._leg_floor
         self._self_contacts_max = self._self_contacts
         self.reset_pose = pose
-        self.risen = pose != "fold"
+        self.risen = pose == "stand"
         self.rise_time = None
         self._lifted_time = 0.0
         self._just_risen = False
@@ -279,6 +335,7 @@ class RobotModel:
         self.cmd = np.zeros(2)
         if self.risen:
             self._new_command(rng)
+            self.next_push_time = self._next_push(rng)
 
     def _lowest_point(self):
         """Signed distance from the floor to the lowest robot geom (m).
@@ -332,25 +389,67 @@ class RobotModel:
             self_max = max(self_max, self._self_contacts)
             if not self.risen:
                 self._update_rise()
+            else:
+                self._track_wheel_air()
 
         self._body_floor_any = body_any
         self._leg_floor_any = leg_any
         self._self_contacts_max = self_max
 
-        # Domain randomization: random horizontal push every PUSH_INTERVAL s
-        if rng is not None and t0 >= self.next_push_time:
-            angle = rng.uniform(0, 2 * math.pi)
-            d.qvel[0] += PUSH_VEL * math.cos(angle)
-            d.qvel[1] += PUSH_VEL * math.sin(angle)
-            self.next_push_time = t0 + PUSH_INTERVAL
-
-        # Commands: start when the robot rises, then resample periodically
+        # Commands and pushes start when the robot rises
         self._just_risen = self.risen and not was_risen
+        if self._just_risen:
+            self.next_push_time = self._next_push(rng)
         if self._just_risen or (self.risen and self.time >= self.next_cmd_time):
             self._new_command(rng)
+        self._apply_pushes(rng)
 
         self.last_step_time = t0
         self.step_count += 1
+
+    def _next_push(self, rng):
+        """Time of the next random push (None without an rng)."""
+        if rng is None:
+            return None
+        return self.time + rng.uniform(*PUSH_INTERVAL_RANGE)
+
+    def _push(self, magnitude, rng):
+        """Sudden horizontal base velocity change (random direction with an
+        rng, else +x), plus a small random yaw-rate kick."""
+        d = self.data
+        angle = rng.uniform(0, 2 * math.pi) if rng is not None else 0.0
+        d.qvel[0] += magnitude * math.cos(angle)
+        d.qvel[1] += magnitude * math.sin(angle)
+        if rng is not None and PUSH_YAW_KICK:
+            d.qvel[5] += rng.uniform(-PUSH_YAW_KICK, PUSH_YAW_KICK)
+        self.push_times.append(self.time)
+
+    def _apply_pushes(self, rng):
+        """Scripted pushes (fixed_pushes) or random ones, only once risen."""
+        if not self.risen:
+            return
+        if self.fixed_pushes is not None:
+            while (self._fixed_push_idx < len(self.fixed_pushes)
+                   and self.time >= self.fixed_pushes[self._fixed_push_idx][0]):
+                self._push(self.fixed_pushes[self._fixed_push_idx][1], rng)
+                self._fixed_push_idx += 1
+            return
+        if self.next_push_time is not None and self.time >= self.next_push_time:
+            self._push(rng.uniform(0.0, self.push_schedule.max_vel), rng)
+            self.next_push_time = self._next_push(rng)
+
+    def _track_wheel_air(self):
+        """Per physics step once risen: count wheel lift-offs that last at
+        least STEP_MIN_AIR_TIME as stepping events."""
+        off = self._wheel_forces < CONTACT_FORCE_THRESHOLD
+        for k, is_off in enumerate(off):
+            if is_off:
+                self._wheel_air[k] += self.dt
+            elif self._wheel_air[k] > 0.0:
+                if self._wheel_air[k] >= STEP_MIN_AIR_TIME - 1e-9:
+                    self.step_events += 1
+                    self.air_time += self._wheel_air[k]
+                self._wheel_air[k] = 0.0
 
     def _update_rise(self):
         """Per physics step while folded: count how long the risen conditions
