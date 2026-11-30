@@ -117,8 +117,8 @@ class RobotModel:
 
         self.force_scale = float(np.sum(m.body_mass)) * 9.81 / 2.0
         self.target_height = TARGET_HEIGHT
-        self.v_xy_cmd = 0.0
-        self.wz_cmd = 0.0
+        self.v_xy_cmd = np.zeros(2)  # commanded base xy velocity (world frame)
+        self.wz_cmd = 0.0            # commanded yaw rate
         self.pos_target = np.zeros(2)
 
         # Originals, restored before each domain-randomized reset
@@ -314,10 +314,10 @@ class RobotModel:
         """Unweighted value of one reward term (see globals.REWARD_WEIGHTS)."""
         d = self.data
         if name == "lin_vel_tracking":
-            v_xy = math.sqrt(d.qvel[0] ** 2 + d.qvel[1] ** 2)
-            return math.exp(-4.0 * (self.v_xy_cmd ** 2 + v_xy ** 2))
+            err = self.v_xy_cmd - d.qvel[0:2]
+            return math.exp(-4.0 * float(err @ err))
         if name == "yaw_rate_tracking":
-            return math.exp(-4.0 * (self.wz_cmd ** 2 + d.qvel[5] ** 2))
+            return math.exp(-4.0 * (self.wz_cmd - d.qvel[5]) ** 2)
         if name == "z_vel":
             return d.qvel[2] ** 2
         if name == "roll_pitch_rate":

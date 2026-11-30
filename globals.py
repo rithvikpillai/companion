@@ -106,8 +106,8 @@ OBS_DIM = sum(size for _, size, _ in OBS_LAYOUT)
 # See RobotModel.step_reward for each term's definition.
 # ---------------------------------------------------------------------------
 REWARD_WEIGHTS = {
-    "lin_vel_tracking":  7.5,     # exp(-4 (v_cmd^2 + |v_xy|^2))
-    "yaw_rate_tracking": 4.0,     # exp(-4 (wz_cmd^2 + wz^2))
+    "lin_vel_tracking":  7.5,     # exp(-4 |v_cmd - v_xy|^2)
+    "yaw_rate_tracking": 4.0,     # exp(-4 (wz_cmd - wz)^2)
     "z_vel":            -0.5,     # vz^2
     "roll_pitch_rate":  -0.06,    # wx^2 + wy^2
     "tilt":             -6.0,     # gx^2 + gy^2 of projected gravity
