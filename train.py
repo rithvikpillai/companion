@@ -2,7 +2,7 @@
 
   python train.py [--iters N] [--load CKPT] [--seed S]   train headless
   python train.py --view_train [--iters N] [--load CKPT]  train with live viewer
-  python train.py --view_result --load CKPT               replay a policy
+  python train.py --view_result --load CKPT [--pose P]    replay a policy (P = fold|stand)
 """
 import argparse
 import contextlib
@@ -10,7 +10,7 @@ import csv
 import sys
 import time
 from dataclasses import dataclass, field
-from typing import NamedTuple
+from typing import NamedTuple, Optional
 
 import mujoco
 import mujoco.viewer
@@ -28,6 +28,7 @@ from globals import (
     EPOCHS,
     EVAL_EVERY,
     EVAL_JOINT_NOISE,
+    EVAL_POSES,
     EVAL_SEEDS,
     EVAL_VEL_NOISE,
     FALL_PENALTY,
@@ -74,6 +75,8 @@ class EpisodeStats:
     max_tilt: float           # degrees
     max_drift: float          # m from the start position
     reward_terms: dict = field(default_factory=dict)  # summed weighted terms
+    pose: str = "stand"       # reset pose
+    rise_time: Optional[float] = None  # s until risen (fold resets that rose)
 
 
 @dataclass
@@ -190,11 +193,12 @@ class RolloutCollector:
         return finished
 
 
-def run_eval_episode(robot, agent, rng):
-    """One deterministic episode: mean action, no observation noise, frozen
-    observation normalization. Returns EpisodeStats."""
+def run_eval_episode(robot, agent, rng, pose):
+    """One deterministic episode from `pose`: mean action, no observation
+    noise, frozen observation normalization. Returns EpisodeStats."""
     policy, norm = agent.policy, agent.norm
-    robot.reset(rng, joint_noise=EVAL_JOINT_NOISE, vel_noise=EVAL_VEL_NOISE)
+    robot.reset(rng, joint_noise=EVAL_JOINT_NOISE, vel_noise=EVAL_VEL_NOISE,
+                pose=pose)
     prev_action = np.zeros(ACTION_DIM)
     ret = 0.0
     done = False
@@ -223,7 +227,8 @@ def run_eval_episode(robot, agent, rng):
     steps = robot.step_count
     return EpisodeStats(ret=ret, steps=steps, survived=steps * robot.dt,
                         terminated=done, max_tilt=max_tilt,
-                        max_drift=max_drift, reward_terms=terms_sum)
+                        max_drift=max_drift, reward_terms=terms_sum,
+                        pose=pose, rise_time=robot.rise_time)
 
 
 # ---------------------------------------------------------------------------
@@ -317,6 +322,8 @@ class EvalResult:
     per_step_reward: float
     per_step_terms: dict
     success: bool
+    rise_rate: float          # fraction of fold episodes that rose
+    mean_rise_time: float     # s, over fold episodes that rose (nan if none)
 
 
 def is_success(episodes):
@@ -331,8 +338,10 @@ def is_success(episodes):
 
 
 def evaluate(robot, agent):
-    episodes = [run_eval_episode(robot, agent, np.random.default_rng(seed))
-                for seed in EVAL_SEEDS]
+    episodes = [run_eval_episode(robot, agent, np.random.default_rng(seed), pose)
+                for seed in EVAL_SEEDS for pose in EVAL_POSES]
+    folds = [ep for ep in episodes if ep.pose == "fold"]
+    rise_times = [ep.rise_time for ep in folds if ep.rise_time is not None]
     total_steps = sum(ep.steps for ep in episodes)
     mean_return = float(np.mean([ep.ret for ep in episodes]))
     mean_len = total_steps / len(episodes)
@@ -347,6 +356,8 @@ def evaluate(robot, agent):
         per_step_reward=mean_return / mean_len if mean_len else 0.0,
         per_step_terms={k: v / max(total_steps, 1) for k, v in terms.items()},
         success=is_success(episodes),
+        rise_rate=len(rise_times) / len(folds) if folds else float("nan"),
+        mean_rise_time=float(np.mean(rise_times)) if rise_times else float("nan"),
     )
 
 
@@ -354,7 +365,7 @@ class EvalTracker:
     """Formats eval log lines and records history for debug.csv / plots."""
 
     COLUMNS = ["It", "Eval", "Best", "Reward", "Survival", "Elapsed", "Delta",
-               "SimSpeed", "TrainEpLen", "TrainEps"]
+               "SimSpeed", "TrainEpLen", "TrainEps", "RiseRate", "RiseTime"]
 
     def __init__(self, logger, robots):
         """robots: every RobotModel that steps physics (for SimSpeed)."""
@@ -385,6 +396,7 @@ class EvalTracker:
             f"Eval {result.mean_return:9.0f} ({best_return:9.0f}) | "
             f"Reward {result.per_step_reward:7.2f} | "
             f"Survival {result.mean_survived:5.2f}s | "
+            f"Rise {result.rise_rate:4.0%} {result.mean_rise_time:4.2f}s | "
             f"TrainEp {train_len:5.2f}s (n={n_train}) | "
             f"Elapsed {elapsed:6.1f}s | "
             f"Delta {delta:5.1f}s | "
@@ -394,7 +406,7 @@ class EvalTracker:
 
         self.rows.append([it, result.mean_return, best_return, result.per_step_reward,
                           result.mean_survived, elapsed, delta, sim_speed,
-                          train_len, n_train])
+                          train_len, n_train, result.rise_rate, result.mean_rise_time])
         with open(self.logger.path("debug.csv"), "w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
             writer.writerow(self.COLUMNS)
@@ -513,8 +525,8 @@ def _train_loop(collector, agent, logger, max_iters):
     return 1
 
 
-def view_result(checkpoint_path):
-    """Replay a checkpoint's deterministic policy in real time."""
+def view_result(checkpoint_path, pose="fold"):
+    """Replay a checkpoint's deterministic policy in real time from `pose`."""
     robot = RobotModel()
     policy, norm, _ = load_checkpoint(checkpoint_path, device)
     policy.eval()
@@ -524,7 +536,7 @@ def view_result(checkpoint_path):
         while viewer.is_running():
             episode += 1
             print(f"=== Episode {episode} ===", flush=True)
-            robot.reset(rng=None)
+            robot.reset(rng=None, pose=pose)
             prev_action = np.zeros(ACTION_DIM)
 
             for step in range(robot.episode_steps):
@@ -561,12 +573,14 @@ def main():
     parser.add_argument("--load", type=str, default=None,
                         help="path to an existing .pt checkpoint to resume from")
     parser.add_argument("--seed", type=int, default=0, help="random seed (default 0)")
+    parser.add_argument("--pose", choices=["fold", "stand"], default="fold",
+                        help="start pose for --view_result (default fold)")
     args = parser.parse_args()
 
     if args.view_result:
         if args.load is None:
             parser.error("--view_result requires --load <checkpoint_path>")
-        view_result(args.load)
+        view_result(args.load, args.pose)
         return 0
     return train(args.iters, args.load, args.seed, show_viewer=args.view_train)
 

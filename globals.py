@@ -3,7 +3,6 @@
 Constants only: nothing in this module is mutated at runtime. Per-run state
 (run directory, log lines) lives in `functions.RunLogger`.
 """
-import numpy as np
 
 # ---------------------------------------------------------------------------
 # Task definition
@@ -11,11 +10,18 @@ import numpy as np
 SCENE_PATH = "scene.xml"
 WEIGHTS_DIR = "weights"
 
-# Initial pose
-START_HEIGHT = 0.65          # initial base height (m)
-START_HEIGHT_JITTER = 0.1    # base height randomization, +/- (m)
-CROUCH_HIP_PITCH = 0.70      # initial hip pitch, both legs (rad)
-CROUCH_KNEE = -1.5           # initial knee angle, both legs (rad)
+# Reset poses: per-leg (hip_roll, hip_pitch, knee) in rad, applied to both
+# legs. All joint ranges are symmetric about 0, and 0 = straight leg.
+FOLD_POSE = (0.0, -2.5, 2.5)   # transport fold: body + both wheels on the floor
+STAND_POSE = (0.0, -0.5, 1.0)  # nominal stance; the target height is derived from it
+RESET_POSE_PROBS = {"fold": 0.3, "stand": 0.7}  # training reset mix
+START_CLEARANCE = 0.002        # lowest robot part starts this far above the floor (m)
+
+# Rising from the fold: body/floor contact is allowed until the body has been
+# off the floor for RISE_LIFTOFF_HOLD seconds; not rising by RISE_TIMEOUT ends
+# the episode.
+RISE_LIFTOFF_HOLD = 0.2        # s
+RISE_TIMEOUT = 5.0             # s
 
 # Reset noise applied to training episodes
 TRAIN_JOINT_NOISE = 0.03     # uniform +/- on leg joint angles (rad)
@@ -30,7 +36,7 @@ EPISODE_SECONDS = 20         # episode time limit (s)
 FALL_PENALTY = 20.0          # terminal penalty when an episode terminates early
 
 # Termination conditions
-CONTACT_TERMINATION = True   # terminate on body (non-wheel) / floor contact
+CONTACT_TERMINATION = True   # terminate on leg/floor contact, or body/floor after rising
 HEIGHT_TERMINATION = False   # terminate when base z < FALL_HEIGHT
 TILT_TERMINATION = False     # terminate when tilt > MAX_TILT_DEG
 DRIFT_TERMINATION = False    # terminate when drift from start > MAX_DRIFT
@@ -42,9 +48,6 @@ MAX_DRIFT = 0.5
 SUCCESS_MAX_TILT_DEG = 15.0
 SUCCESS_MAX_DRIFT = 1.0      # horizontal distance from start position (m)
 
-# Robot targets
-TARGET_HEIGHT = 0.71         # target base height (matches scene.xml base pos)
-
 # ---------------------------------------------------------------------------
 # Robot set-up
 # ---------------------------------------------------------------------------
@@ -55,12 +58,14 @@ LEG_JOINTS = [
 WHEEL_JOINTS = ["left_wheel", "right_wheel"]
 WHEEL_GEOMS = ["left_wheel_geom", "right_wheel_geom"]
 WHEEL_BODIES = ["left_wheel", "right_wheel"]
-# Bodies whose contact with the floor ends the episode
-BODY_CONTACT_BODIES = ["base", "left_thigh", "left_shin", "right_thigh", "right_shin"]
+# Floor contact by these bodies ends the episode (BODY_FLOOR_BODIES only once
+# the robot has risen from the fold; LEG_FLOOR_BODIES always).
+BODY_FLOOR_BODIES = ["base"]
+LEG_FLOOR_BODIES = ["left_hip", "left_thigh", "left_shin",
+                    "right_hip", "right_thigh", "right_shin"]
 
-JOINT_CENTERS = np.array([0.0, CROUCH_HIP_PITCH, CROUCH_KNEE,
-                          0.0, CROUCH_HIP_PITCH, CROUCH_KNEE], dtype=np.float64)
-JOINT_HALF_RANGES = np.array([0.6, 1.2, 1.0, 0.6, 1.2, 1.0], dtype=np.float64)
+# Leg action a in [-1, 1] maps to the joint target a * (joint half-range), with
+# the half-ranges read from scene.xml: a = 0 is straight, a = +-1 a joint limit.
 LEG_KP = 40.0
 LEG_KD = 2.0
 LEG_TORQUE_LIMIT = 30.0
@@ -117,6 +122,7 @@ REWARD_WEIGHTS = {
     "torque":           -2.5e-5,  # sum(ctrl^2)
     "foot_height":      -6.0,     # sum((h_feet - h_target_feet)^2)
     "foot_phase":        2.5,     # sum_i (+1 if C_i == S_i else -1)
+    "self_collision":   -1.0,     # number of contacts between robot parts
     # Disabled terms for a stationary wheeled biped
     "stand_position":    0.0,     # exp(-10 |p_xy - p_target|^2)
     "hip_roll_sym":      0.0,     # (q_lhr + q_rhr)^2
@@ -142,6 +148,7 @@ MAX_GRAD_NORM = 0.5
 
 # Evaluation / saving
 EVAL_SEEDS = (42,)
+EVAL_POSES = ("fold", "stand")  # every seed is evaluated from each pose
 EVAL_EVERY = 10              # evaluate every N iterations
 SAVE_EVERY = 100             # save weights + log snapshot every N iterations
 

@@ -10,17 +10,17 @@ from globals import (
     ACTION_DIM,
     ADDED_MASS_RANGE,
     BASE_XY_RANGE,
-    BODY_CONTACT_BODIES,
+    BODY_FLOOR_BODIES,
     CONTACT_FORCE_THRESHOLD,
     CONTACT_TERMINATION,
     DRIFT_TERMINATION,
     EPISODE_SECONDS,
     FALL_HEIGHT,
+    FOLD_POSE,
     FRICTION_RANGE,
     GAIT_PERIOD,
     HEIGHT_TERMINATION,
-    JOINT_CENTERS,
-    JOINT_HALF_RANGES,
+    LEG_FLOOR_BODIES,
     LEG_JOINTS,
     LEG_KD,
     LEG_KP,
@@ -32,12 +32,14 @@ from globals import (
     OBS_LAYOUT,
     PUSH_INTERVAL,
     PUSH_VEL,
+    RESET_POSE_PROBS,
     REWARD_WEIGHTS,
+    RISE_LIFTOFF_HOLD,
+    RISE_TIMEOUT,
     ROLLING_FRICTION_RATIO,
     SCENE_PATH,
-    START_HEIGHT,
-    START_HEIGHT_JITTER,
-    TARGET_HEIGHT,
+    STAND_POSE,
+    START_CLEARANCE,
     TILT_TERMINATION,
     TORSIONAL_FRICTION_RATIO,
     WHEEL_BODIES,
@@ -111,12 +113,28 @@ class RobotModel:
         self.leg_qpos = np.array([joint_qpos_adr(m, n) for n in LEG_JOINTS])
         self.leg_dof = np.array([joint_dof_adr(m, n) for n in LEG_JOINTS])
         self.wheel_dof = np.array([joint_dof_adr(m, n) for n in WHEEL_JOINTS])
-        contact_bodies = {body(n) for n in BODY_CONTACT_BODIES}
-        self.body_geoms = {g for g in range(m.ngeom)
-                           if m.geom_bodyid[g] in contact_bodies}
+
+        def geoms_of(bodies):
+            ids = {body(n) for n in bodies}
+            return {g for g in range(m.ngeom) if m.geom_bodyid[g] in ids}
+
+        self.body_floor_geoms = geoms_of(BODY_FLOOR_BODIES)
+        self.leg_floor_geoms = geoms_of(LEG_FLOOR_BODIES)
+        self.robot_geoms = [g for g in range(m.ngeom) if g != self.floor_geom]
+
+        # Leg joints: action a in [-1, 1] -> target a * half-range (0 = straight)
+        leg_jnt = [_name_id(m, mj.mjtObj.mjOBJ_JOINT, n) for n in LEG_JOINTS]
+        lo, hi = m.jnt_range[leg_jnt, 0], m.jnt_range[leg_jnt, 1]
+        if not np.allclose(lo, -hi):
+            raise ValueError(f"leg joint ranges in {SCENE_PATH} must be symmetric about 0")
+        self.q_half = hi.copy()
+        self.poses = {"fold": np.tile(FOLD_POSE, 2), "stand": np.tile(STAND_POSE, 2)}
+        for name, q in self.poses.items():
+            if np.any(np.abs(q) > self.q_half):
+                raise ValueError(f"{name} pose {q} is outside the joint ranges")
 
         self.force_scale = float(np.sum(m.body_mass)) * 9.81 / 2.0
-        self.target_height = TARGET_HEIGHT
+        self.target_height = self._stand_height()
         self.v_xy_cmd = np.zeros(2)  # commanded base xy velocity (world frame)
         self.wz_cmd = 0.0            # commanded yaw rate
         self.pos_target = np.zeros(2)
@@ -135,19 +153,37 @@ class RobotModel:
         self.current_friction = float(self.original_friction[0])
         self.base_mass_perturbation = 0.0
 
+        # Rising from the fold (set in reset, updated in apply_action)
+        self.reset_pose = "stand"
+        self.risen = True
+        self.rise_time = None         # s from reset until risen (fold resets only)
+        self._lifted_time = 0.0       # how long the body has been off the floor
+
         # Contact cache (set in _scan_contacts)
         self._wheel_forces = np.zeros(len(self.wheel_geoms))
         self._wheel_contact_pts = []
-        self._body_contact = False
+        self._body_floor = False
+        self._leg_floor = False
+        self._self_contacts = 0
 
         self.com_xy_before = np.zeros(2)
         self.support_center_xy_before = np.zeros(2)
 
     # ---- episode lifecycle -------------------------------------------------
 
-    def reset(self, rng=None, joint_noise=0.0, vel_noise=0.0):
-        """Reset to the crouch pose. With an rng, apply domain randomization."""
+    def reset(self, rng=None, joint_noise=0.0, vel_noise=0.0, pose=None):
+        """Reset to a named pose ("fold" or "stand") resting on the floor.
+
+        pose=None samples from RESET_POSE_PROBS when an rng is given, else
+        uses "stand". With an rng, domain randomization is applied.
+        """
         m, d = self.model, self.data
+        if pose is None:
+            if rng is None:
+                pose = "stand"
+            else:
+                names = list(RESET_POSE_PROBS)
+                pose = names[rng.choice(len(names), p=list(RESET_POSE_PROBS.values()))]
         mj.mj_resetData(m, d)
         m.geom_friction[self.floor_geom] = self.original_friction
         m.body_mass[:] = self.original_body_mass
@@ -162,14 +198,13 @@ class RobotModel:
             self.base_mass_perturbation = rng.uniform(*ADDED_MASS_RANGE)
             m.body_mass[self.base_body] += self.base_mass_perturbation
 
-        d.qpos[2] = START_HEIGHT
-        d.qpos[self.leg_qpos] = JOINT_CENTERS
+        q = self.poses[pose].copy()
         if rng is not None:
-            d.qpos[2] += rng.uniform(-START_HEIGHT_JITTER, START_HEIGHT_JITTER)
-            d.qpos[self.leg_qpos] += rng.uniform(-joint_noise, joint_noise,
-                                                 size=len(self.leg_qpos))
-            if vel_noise:
-                d.qvel[:] += vel_noise * rng.standard_normal(m.nv)
+            q += rng.uniform(-joint_noise, joint_noise, size=len(q))
+        d.qpos[self.leg_qpos] = np.clip(q, -self.q_half, self.q_half)
+        self._place_on_floor(START_CLEARANCE)
+        if rng is not None and vel_noise:
+            d.qvel[:] += vel_noise * rng.standard_normal(m.nv)
 
         mj.mj_forward(m, d)
         self._scan_contacts()
@@ -179,12 +214,40 @@ class RobotModel:
         self.step_count = 0
         self.last_step_time = 0.0
         self.next_push_time = PUSH_INTERVAL  # first push after one interval
+        self.reset_pose = pose
+        self.risen = pose != "fold"
+        self.rise_time = None
+        self._lifted_time = 0.0
+
+    def _lowest_point(self):
+        """Signed distance from the floor to the lowest robot geom (m).
+        Needs up-to-date kinematics (mj_kinematics or mj_forward)."""
+        m, d = self.model, self.data
+        return min(mj.mj_geomDistance(m, d, g, self.floor_geom, 2.0, None)
+                   for g in self.robot_geoms)
+
+    def _place_on_floor(self, clearance):
+        """Shift the base vertically so the lowest robot part sits
+        `clearance` above the floor, for the current joint angles."""
+        mj.mj_kinematics(self.model, self.data)
+        self.data.qpos[2] += clearance - self._lowest_point()
+        mj.mj_kinematics(self.model, self.data)
+
+    def _stand_height(self):
+        """Base height with STAND_POSE resting on the floor (the target)."""
+        d = self.data
+        mj.mj_resetData(self.model, d)
+        d.qpos[self.leg_qpos] = self.poses["stand"]
+        self._place_on_floor(0.0)
+        height = float(d.qpos[2])
+        mj.mj_resetData(self.model, d)
+        return height
 
     def apply_action(self, action, rng=None):
         """PD leg control + wheel torque, one physics step, optional push."""
         d = self.data
         n_leg = len(self.leg_qpos)
-        targets = JOINT_CENTERS + JOINT_HALF_RANGES * action[:n_leg]
+        targets = self.q_half * action[:n_leg]
         q = d.qpos[self.leg_qpos]
         qd = d.qvel[self.leg_dof]
         d.ctrl[:n_leg] = np.clip(LEG_KP * (targets - q) - LEG_KD * qd,
@@ -206,10 +269,20 @@ class RobotModel:
         self.step_count += 1
         self.total_steps += 1
 
+        # Rising from the fold: risen once the body stays off the floor
+        if not self.risen:
+            self._lifted_time = 0.0 if self._body_floor else self._lifted_time + self.dt
+            if self._lifted_time >= RISE_LIFTOFF_HOLD:
+                self.risen = True
+                self.rise_time = self.step_count * self.dt
+
     def terminated(self):
         d = self.data
+        floor_contact = self._leg_floor or (self._body_floor and self.risen)
+        rise_timed_out = not self.risen and self.step_count * self.dt >= RISE_TIMEOUT
         return bool(
-            (CONTACT_TERMINATION and self._body_contact)
+            (CONTACT_TERMINATION and floor_contact)
+            or rise_timed_out
             or (HEIGHT_TERMINATION and d.qpos[2] < FALL_HEIGHT)
             or (TILT_TERMINATION and self.tilt_deg() > MAX_TILT_DEG)
             or (DRIFT_TERMINATION and self.drift() > MAX_DRIFT)
@@ -218,12 +291,13 @@ class RobotModel:
     # ---- sensing -----------------------------------------------------------
 
     def _scan_contacts(self):
-        """Single pass over contacts: wheel normal forces, wheel contact
-        points, and whether any non-wheel body touches the floor."""
+        """Single pass over contacts: wheel normal forces and contact points,
+        body/floor and leg/floor contact flags, and self-contact count."""
         m, d = self.model, self.data
         forces = np.zeros(len(self.wheel_geoms))
         pts = []
-        body_contact = False
+        body_floor = leg_floor = False
+        self_contacts = 0
         vec = np.zeros(6)
         floor = self.floor_geom
         for i in range(d.ncon):
@@ -233,9 +307,12 @@ class RobotModel:
             elif con.geom2 == floor:
                 other = con.geom1
             else:
+                self_contacts += 1  # robot part touching robot part
                 continue
-            if other in self.body_geoms:
-                body_contact = True
+            if other in self.body_floor_geoms:
+                body_floor = True
+            elif other in self.leg_floor_geoms:
+                leg_floor = True
             for k, wheel in enumerate(self.wheel_geoms):
                 if other == wheel:
                     mj.mj_contactForce(m, d, i, vec)
@@ -243,7 +320,9 @@ class RobotModel:
                     pts.append(np.asarray(con.pos[:2], dtype=np.float64))
         self._wheel_forces = forces / self.force_scale
         self._wheel_contact_pts = pts
-        self._body_contact = body_contact
+        self._body_floor = body_floor
+        self._leg_floor = leg_floor
+        self._self_contacts = self_contacts
 
     def _base_rot(self):
         return np.asarray(self.data.xmat[self.base_body]).reshape(3, 3)
@@ -349,6 +428,8 @@ class RobotModel:
             S = self._foot_contact_phase()
             C = self._reference_phase(self.last_step_time)
             return np.sum(2.0 * (C == S) - 1.0)
+        if name == "self_collision":
+            return float(self._self_contacts)
         if name == "stand_position":
             dx = d.qpos[0:2] - self.pos_target
             return math.exp(-10.0 * float(dx @ dx))

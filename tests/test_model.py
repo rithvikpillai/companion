@@ -80,3 +80,88 @@ def test_urdf_matches_mjcf_joints(mjcf, urdf, name):
         np.testing.assert_allclose(urdf.jnt_range[ju], mjcf.jnt_range[jm], atol=1e-9)
     assert urdf.dof_damping[urdf.jnt_dofadr[ju]] == pytest.approx(
         mjcf.dof_damping[mjcf.jnt_dofadr[jm]])
+
+
+# ---------------------------------------------------------------------------
+# Reset poses (uses RobotModel from classes.py)
+# ---------------------------------------------------------------------------
+
+@pytest.fixture()
+def robot():
+    from classes import RobotModel
+    return RobotModel(SCENE)
+
+
+def _floor_gaps(robot):
+    """Signed floor distance of every robot geom, by name."""
+    m, d = robot.model, robot.data
+    return {mj.mj_id2name(m, mj.mjtObj.mjOBJ_GEOM, g):
+            mj.mj_geomDistance(m, d, g, robot.floor_geom, 2.0, None)
+            for g in robot.robot_geoms}
+
+
+def test_fold_pose_rests_on_body_and_wheels(robot):
+    robot.reset(rng=None, pose="fold")
+    robot._place_on_floor(0.0)
+    mj.mj_forward(robot.model, robot.data)
+    gaps = _floor_gaps(robot)
+    for name in ("base_box", "left_wheel_geom", "right_wheel_geom"):
+        assert abs(gaps[name]) < 1e-3, f"{name} should rest on the floor ({gaps[name]:.4f})"
+    for name, gap in gaps.items():
+        if name not in ("base_box", "left_wheel_geom", "right_wheel_geom"):
+            assert gap > 1e-3, f"{name} touches the floor in the fold ({gap:.4f})"
+    robot._scan_contacts()
+    assert robot._self_contacts == 0, "robot parts overlap in the fold pose"
+
+
+def test_stand_pose_rests_on_wheels_only(robot):
+    robot.reset(rng=None, pose="stand")
+    robot._place_on_floor(0.0)
+    mj.mj_forward(robot.model, robot.data)
+    gaps = _floor_gaps(robot)
+    for name, gap in gaps.items():
+        if "wheel" in name:
+            assert abs(gap) < 1e-3
+        else:
+            assert gap > 0.05, f"{name} is too close to the floor when standing"
+
+
+def test_action_maps_to_symmetric_joint_targets(robot):
+    for a in (-1.0, 0.0, 1.0):
+        np.testing.assert_allclose(robot.q_half * a,
+                                   a * robot.model.jnt_range[
+                                       [_joint(robot.model, n) for n in HINGES], 1])
+
+
+def test_randomized_resets_start_just_above_floor(robot):
+    from globals import START_CLEARANCE, TRAIN_JOINT_NOISE, TRAIN_VEL_NOISE
+    rng = np.random.default_rng(0)
+    poses = set()
+    for _ in range(100):
+        robot.reset(rng, TRAIN_JOINT_NOISE, TRAIN_VEL_NOISE)
+        poses.add(robot.reset_pose)
+        assert robot._lowest_point() == pytest.approx(START_CLEARANCE, abs=1e-6)
+        assert robot.risen == (robot.reset_pose != "fold")
+    assert poses == {"fold", "stand"}
+
+
+def test_holding_the_fold_sits_still_then_times_out(robot):
+    from globals import RISE_TIMEOUT
+    robot.reset(rng=None, pose="fold")
+    action = np.zeros(8)
+    action[:6] = robot.poses["fold"] / robot.q_half
+    while not robot.terminated():
+        robot.apply_action(action)
+        if robot.step_count * robot.dt < RISE_TIMEOUT - 1e-9:
+            assert not robot.terminated(), "terminated before the rise timeout"
+    assert robot.step_count * robot.dt == pytest.approx(RISE_TIMEOUT, abs=robot.dt)
+    assert robot._body_floor and not robot._leg_floor and not robot.risen
+
+
+def test_holding_the_stand_has_no_early_leg_contact(robot):
+    robot.reset(rng=None, pose="stand")
+    action = np.zeros(8)
+    action[:6] = robot.poses["stand"] / robot.q_half
+    for _ in range(int(0.5 / robot.dt)):
+        robot.apply_action(action)
+        assert not robot._leg_floor and not robot._body_floor
