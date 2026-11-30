@@ -13,6 +13,7 @@ from globals import (
     BODY_FLOOR_BODIES,
     CONTACT_FORCE_THRESHOLD,
     CONTACT_TERMINATION,
+    DECIMATION,
     DRIFT_TERMINATION,
     EPISODE_SECONDS,
     FALL_HEIGHT,
@@ -24,7 +25,6 @@ from globals import (
     LEG_JOINTS,
     LEG_KD,
     LEG_KP,
-    LEG_TORQUE_LIMIT,
     MAX_DRIFT,
     MAX_FOOT_HEIGHT,
     MAX_TILT_DEG,
@@ -35,6 +35,8 @@ from globals import (
     RESET_POSE_PROBS,
     REWARD_WEIGHTS,
     RISE_LIFTOFF_HOLD,
+    RISE_MAX_TILT_DEG,
+    RISE_MIN_HEIGHT_FRAC,
     RISE_TIMEOUT,
     ROLLING_FRICTION_RATIO,
     SCENE_PATH,
@@ -45,7 +47,6 @@ from globals import (
     WHEEL_BODIES,
     WHEEL_GEOMS,
     WHEEL_JOINTS,
-    WHEEL_TORQUE,
 )
 
 _DOWN = np.array([0.0, 0.0, -1.0])
@@ -90,15 +91,20 @@ def joint_dof_adr(model, name):
 class RobotModel:
     """MuJoCo scene wrapper: reset, observe, act, reward, terminate.
 
-    Per-step call order is: observe() -> apply_action() -> step_reward()
-    -> terminated(). Contacts are scanned once per physics update and cached.
+    Per policy step: observe() -> apply_action() -> step_reward()
+    -> terminated(). One policy step is DECIMATION physics steps; contacts
+    are scanned after every physics step and aggregated over the policy step.
+
+    Time: `dt` is the physics step, `control_dt` the policy step, `time` the
+    simulated seconds since reset, `step_count` policy steps since reset.
     """
 
     def __init__(self, path=SCENE_PATH):
         m = self.model = mj.MjModel.from_xml_path(path)
         self.data = mj.MjData(m)
         self.dt = float(m.opt.timestep)
-        self.episode_steps = int(round(EPISODE_SECONDS / self.dt))
+        self.control_dt = self.dt * DECIMATION
+        self.episode_steps = int(round(EPISODE_SECONDS / self.control_dt))
 
         def body(n):
             return _name_id(m, mj.mjtObj.mjOBJ_BODY, n)
@@ -133,6 +139,20 @@ class RobotModel:
             if np.any(np.abs(q) > self.q_half):
                 raise ValueError(f"{name} pose {q} is outside the joint ranges")
 
+        # Actuators, found by the joint they drive (not by ctrl order).
+        # Torque limits come from each actuator's ctrlrange in scene.xml.
+        def actuator_for(joint_name):
+            jid = _name_id(m, mj.mjtObj.mjOBJ_JOINT, joint_name)
+            acts = [a for a in range(m.nu) if m.actuator_trnid[a, 0] == jid]
+            if len(acts) != 1:
+                raise ValueError(f"joint {joint_name!r} needs exactly one actuator")
+            return acts[0]
+
+        self.leg_act = np.array([actuator_for(n) for n in LEG_JOINTS])
+        self.wheel_act = np.array([actuator_for(n) for n in WHEEL_JOINTS])
+        self.leg_tau_max = m.actuator_ctrlrange[self.leg_act, 1].copy()
+        self.wheel_tau_max = m.actuator_ctrlrange[self.wheel_act, 1].copy()
+
         self.force_scale = float(np.sum(m.body_mass)) * 9.81 / 2.0
         self.target_height = self._stand_height()
         self.v_xy_cmd = np.zeros(2)  # commanded base xy velocity (world frame)
@@ -147,6 +167,7 @@ class RobotModel:
 
         # Per-episode state (set in reset)
         self.step_count = 0
+        self.time = 0.0
         self.last_step_time = 0.0
         self.next_push_time = 0.0
         self.start_xy = np.zeros(2)
@@ -165,6 +186,10 @@ class RobotModel:
         self._body_floor = False
         self._leg_floor = False
         self._self_contacts = 0
+        # Aggregated over the substeps of the last policy step
+        self._body_floor_any = False
+        self._leg_floor_any = False
+        self._self_contacts_max = 0
 
         self.com_xy_before = np.zeros(2)
         self.support_center_xy_before = np.zeros(2)
@@ -212,8 +237,12 @@ class RobotModel:
         self.com_xy_before = self._com_xy()
         self.support_center_xy_before = self._support_center_xy()
         self.step_count = 0
+        self.time = 0.0
         self.last_step_time = 0.0
         self.next_push_time = PUSH_INTERVAL  # first push after one interval
+        self._body_floor_any = self._body_floor
+        self._leg_floor_any = self._leg_floor
+        self._self_contacts_max = self._self_contacts
         self.reset_pose = pose
         self.risen = pose != "fold"
         self.rise_time = None
@@ -244,42 +273,65 @@ class RobotModel:
         return height
 
     def apply_action(self, action, rng=None):
-        """PD leg control + wheel torque, one physics step, optional push."""
+        """One policy step: hold the leg targets for DECIMATION physics steps
+        (PD torque recomputed each step), wheel torque, optional push."""
         d = self.data
         n_leg = len(self.leg_qpos)
-        targets = self.q_half * action[:n_leg]
-        q = d.qpos[self.leg_qpos]
-        qd = d.qvel[self.leg_dof]
-        d.ctrl[:n_leg] = np.clip(LEG_KP * (targets - q) - LEG_KD * qd,
-                                 -LEG_TORQUE_LIMIT, LEG_TORQUE_LIMIT)
-        d.ctrl[n_leg:] = np.clip(action[n_leg:] * WHEEL_TORQUE,
-                                 -WHEEL_TORQUE, WHEEL_TORQUE)
-        mj.mj_step(self.model, d)
-        self._scan_contacts()
+        targets = self.q_half * np.clip(action[:n_leg], -1.0, 1.0)
+        wheel_tau = self.wheel_tau_max * np.clip(action[n_leg:], -1.0, 1.0)
+        t0 = self.time
+        body_any = leg_any = False
+        self_max = 0
+
+        for _ in range(DECIMATION):
+            q = d.qpos[self.leg_qpos]
+            qd = d.qvel[self.leg_dof]
+            d.ctrl[self.leg_act] = np.clip(LEG_KP * (targets - q) - LEG_KD * qd,
+                                           -self.leg_tau_max, self.leg_tau_max)
+            d.ctrl[self.wheel_act] = wheel_tau
+            mj.mj_step(self.model, d)
+            self._scan_contacts()
+            self.time += self.dt
+            self.total_steps += 1
+            body_any |= self._body_floor
+            leg_any |= self._leg_floor
+            self_max = max(self_max, self._self_contacts)
+            if not self.risen:
+                self._update_rise()
+
+        self._body_floor_any = body_any
+        self._leg_floor_any = leg_any
+        self._self_contacts_max = self_max
 
         # Domain randomization: random horizontal push every PUSH_INTERVAL s
-        t = self.step_count * self.dt
-        if rng is not None and t >= self.next_push_time:
+        if rng is not None and t0 >= self.next_push_time:
             angle = rng.uniform(0, 2 * math.pi)
             d.qvel[0] += PUSH_VEL * math.cos(angle)
             d.qvel[1] += PUSH_VEL * math.sin(angle)
-            self.next_push_time = t + PUSH_INTERVAL
+            self.next_push_time = t0 + PUSH_INTERVAL
 
-        self.last_step_time = t
+        self.last_step_time = t0
         self.step_count += 1
-        self.total_steps += 1
 
-        # Rising from the fold: risen once the body stays off the floor
-        if not self.risen:
-            self._lifted_time = 0.0 if self._body_floor else self._lifted_time + self.dt
-            if self._lifted_time >= RISE_LIFTOFF_HOLD:
-                self.risen = True
-                self.rise_time = self.step_count * self.dt
+    def _update_rise(self):
+        """Per physics step while folded: count how long the risen conditions
+        (body off the floor, both wheels down, high enough, upright) have held
+        continuously; risen once that reaches RISE_LIFTOFF_HOLD."""
+        standing_up = (
+            not self._body_floor
+            and bool(np.all(self._wheel_forces >= CONTACT_FORCE_THRESHOLD))
+            and self.data.qpos[2] >= RISE_MIN_HEIGHT_FRAC * self.target_height
+            and self.tilt_deg() < RISE_MAX_TILT_DEG
+        )
+        self._lifted_time = self._lifted_time + self.dt if standing_up else 0.0
+        if self._lifted_time >= RISE_LIFTOFF_HOLD - 1e-9:
+            self.risen = True
+            self.rise_time = self.time
 
     def terminated(self):
         d = self.data
-        floor_contact = self._leg_floor or (self._body_floor and self.risen)
-        rise_timed_out = not self.risen and self.step_count * self.dt >= RISE_TIMEOUT
+        floor_contact = self._leg_floor_any or (self._body_floor_any and self.risen)
+        rise_timed_out = not self.risen and self.time >= RISE_TIMEOUT - 1e-9
         return bool(
             (CONTACT_TERMINATION and floor_contact)
             or rise_timed_out
@@ -429,7 +481,7 @@ class RobotModel:
             C = self._reference_phase(self.last_step_time)
             return np.sum(2.0 * (C == S) - 1.0)
         if name == "self_collision":
-            return float(self._self_contacts)
+            return float(self._self_contacts_max)
         if name == "stand_position":
             dx = d.qpos[0:2] - self.pos_target
             return math.exp(-10.0 * float(dx @ dx))

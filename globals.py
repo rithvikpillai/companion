@@ -20,8 +20,10 @@ START_CLEARANCE = 0.002        # lowest robot part starts this far above the flo
 # Rising from the fold: body/floor contact is allowed until the body has been
 # off the floor for RISE_LIFTOFF_HOLD seconds; not rising by RISE_TIMEOUT ends
 # the episode.
-RISE_LIFTOFF_HOLD = 0.2        # s
+RISE_LIFTOFF_HOLD = 0.2        # s the risen conditions must hold continuously
 RISE_TIMEOUT = 5.0             # s
+RISE_MIN_HEIGHT_FRAC = 0.7     # risen needs base height >= this x target height
+RISE_MAX_TILT_DEG = 30.0       # ... and tilt below this, with both wheels down
 
 # Reset noise applied to training episodes
 TRAIN_JOINT_NOISE = 0.03     # uniform +/- on leg joint angles (rad)
@@ -68,8 +70,12 @@ LEG_FLOOR_BODIES = ["left_hip", "left_thigh", "left_shin",
 # the half-ranges read from scene.xml: a = 0 is straight, a = +-1 a joint limit.
 LEG_KP = 40.0
 LEG_KD = 2.0
-LEG_TORQUE_LIMIT = 30.0
-WHEEL_TORQUE = 30
+# Torque limits are read from each actuator's ctrlrange in scene.xml.
+
+# Control: the policy acts every DECIMATION physics steps (2 ms each), so it
+# runs at 1 / (0.002 * 4) = 125 Hz. Joint targets are held; PD torques are
+# recomputed every physics step.
+DECIMATION = 4
 
 # Gait reference (foot phase / swing height reward terms)
 GAIT_PERIOD = 0.5            # gait period T (s)

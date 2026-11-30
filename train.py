@@ -182,7 +182,7 @@ class RolloutCollector:
                 self.viewer.sync()
 
             if done or truncated:
-                self.finished.append((self.ep_return, robot.step_count * robot.dt))
+                self.finished.append((self.ep_return, robot.time))
                 self._start_episode()
             else:
                 self.obs, self.prev_action = next_obs, action
@@ -191,6 +191,15 @@ class RolloutCollector:
     def pop_finished(self):
         finished, self.finished = self.finished, []
         return finished
+
+    def sim_seconds(self):
+        """Simulated seconds stepped so far by this collector's robot."""
+        return self.robot.total_steps * self.robot.dt
+
+
+def make_collector(agent, rng, robot=None, viewer=None):
+    """Training collector on `robot` (a new RobotModel if None)."""
+    return RolloutCollector(robot or RobotModel(), agent, rng, viewer)
 
 
 def run_eval_episode(robot, agent, rng, pose):
@@ -225,7 +234,7 @@ def run_eval_episode(robot, agent, rng, pose):
             break
 
     steps = robot.step_count
-    return EpisodeStats(ret=ret, steps=steps, survived=steps * robot.dt,
+    return EpisodeStats(ret=ret, steps=steps, survived=robot.time,
                         terminated=done, max_tilt=max_tilt,
                         max_drift=max_drift, reward_terms=terms_sum,
                         pose=pose, rise_time=robot.rise_time)
@@ -549,8 +558,8 @@ def view_result(checkpoint_path, pose="fold"):
                 prev_action = action
                 viewer.sync()
 
-                sim_time = robot.step_count * robot.dt
-                if step % 250 == 0:
+                sim_time = robot.time
+                if step % int(round(0.5 / robot.control_dt)) == 0:
                     print(f"  t={sim_time:4.1f}s  z={robot.data.qpos[2]:.3f}  "
                           f"tilt={robot.tilt_deg():5.1f}  x={robot.data.qpos[0]:6.2f}",
                           flush=True)
@@ -558,7 +567,7 @@ def view_result(checkpoint_path, pose="fold"):
                     print(f"  episode ended at t={sim_time:.2f}s "
                           f"(z={robot.data.qpos[2]:.3f})", flush=True)
                     break
-                time.sleep(max(0.0, robot.dt - (time.perf_counter() - step_start)))
+                time.sleep(max(0.0, robot.control_dt - (time.perf_counter() - step_start)))
 
 
 def main():

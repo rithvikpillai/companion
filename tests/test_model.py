@@ -152,16 +152,16 @@ def test_holding_the_fold_sits_still_then_times_out(robot):
     action[:6] = robot.poses["fold"] / robot.q_half
     while not robot.terminated():
         robot.apply_action(action)
-        if robot.step_count * robot.dt < RISE_TIMEOUT - 1e-9:
+        if robot.time < RISE_TIMEOUT - 1e-9:
             assert not robot.terminated(), "terminated before the rise timeout"
-    assert robot.step_count * robot.dt == pytest.approx(RISE_TIMEOUT, abs=robot.dt)
-    assert robot._body_floor and not robot._leg_floor and not robot.risen
+    assert robot.time == pytest.approx(RISE_TIMEOUT, abs=robot.control_dt)
+    assert robot._body_floor_any and not robot._leg_floor_any and not robot.risen
 
 
 def test_holding_the_stand_has_no_early_leg_contact(robot):
     robot.reset(rng=None, pose="stand")
     action = np.zeros(8)
     action[:6] = robot.poses["stand"] / robot.q_half
-    for _ in range(int(0.5 / robot.dt)):
+    for _ in range(int(0.5 / robot.control_dt)):
         robot.apply_action(action)
-        assert not robot._leg_floor and not robot._body_floor
+        assert not robot._leg_floor_any and not robot._body_floor_any
