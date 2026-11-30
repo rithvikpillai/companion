@@ -506,7 +506,6 @@ def _train_loop(collector, agent, logger, max_iters):
         if it > 0 and it % SAVE_EVERY == 0:
             logger.save_weights(agent, it, best_return)
 
-    logger.save_best(agent, iters_done, best_return)
     tracker.save_plots()
     logger.log(f"stopped after {iters_done} iterations without meeting the success "
                f"criterion; weights and logs are saved in {logger.run_dir}.")
