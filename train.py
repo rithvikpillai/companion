@@ -1,4 +1,6 @@
 import argparse
+import csv
+import os
 import sys
 import time
 import mujoco.viewer
@@ -20,6 +22,7 @@ from globals import (
     EVAL_SEEDS,
     EVAL_VEL_NOISE,
     FALL_PENALTY,
+    LOG_EVERY,
     GAMMA,
     LAMBDA,
     MAX_GRAD_NORM,
@@ -300,6 +303,8 @@ def ppo_update(transitions, policy, value_net, policy_opt, value_opt):
 
 _eval_prev = None  # will hold dict of previous eval metrics
 _best_episode_return = -1e18  # best single episode return seen in eval
+_debug_rows = []  # (it, mean_return, best_return, mean_survived, elapsed, delta) for debug CSV/plots
+_last_elapsed = 0.0  # previous eval's elapsed time, for delta
 
 def evaluate_and_check_success(robot, policy, norm, it, best_return, start_time):
     """Run evaluation and check if success criteria are met.
@@ -329,6 +334,7 @@ def evaluate_and_check_success(robot, policy, norm, it, best_return, start_time)
     mean_x = float(np.mean([f["x"] for f in finals]))
     mean_max_vel = float(np.mean([f["max_lin_vel"] for f in finals]))
     mean_ctrl = float(np.mean([f["mean_ctrl_effort"] for f in finals]))
+    per_step_reward = mean_return / mean_len if mean_len else 0.0
 
     # Count falls (episodes that terminated early)
     n_falls = sum(1 for s in survived if s < EPISODE_SECONDS - 1e-6)
@@ -337,50 +343,32 @@ def evaluate_and_check_success(robot, policy, norm, it, best_return, start_time)
         best_return = mean_return
         save_current_checkpoint(policy, norm, it, best_return, success=False)
 
-    # ---- Header line ----
-    prev_ret = _eval_prev["mean_return"] if _eval_prev else None
-    prev_surv = _eval_prev["mean_survived"] if _eval_prev else None
-    ret_delta = _delta_str(mean_return, prev_ret)
-    surv_delta = _delta_str(mean_survived, prev_surv)
-    per_step_reward = mean_return / mean_len if mean_len else 0.0
-    log_print(f"Iter {it:3d} | Eval {mean_return:9.0f} {ret_delta} | "
-          f"Reward {per_step_reward:7.2f} | Best {best_return:9.0f} | "
-          f"Survival {mean_survived:5.2f}s {surv_delta}")
-
     best_return_disp = best_return if best_return > -1e17 else float("nan")
-    log_print(f"{'Mean Return':32s} {mean_return:>12.0f} {_delta_str(mean_return, prev_ret):>10s} "
-          f"{best_return_disp:>12.0f}")
-    log_print(f"{'Best Episode Return':32s} {best_episode_return:>12.0f} {'    --':>10s} "
-          f"{_best_episode_return:>12.0f}")
-    prev_mean_len = _eval_prev["mean_len"] if _eval_prev else None
-    best_mean_len = _eval_prev.get("best_mean_len", float("nan")) if _eval_prev else float("nan")
-    log_print(f"{'Mean Length':32s} {mean_len:>10.0f} stp {_delta_str(mean_len, prev_mean_len):>9s} "
-          f"{best_mean_len:>12.0f}")
-    log_print(f"{'Episodes / Rollout':32s} {n_eval:>12d}")
 
-    prev_mean_x = _eval_prev["mean_x"] if _eval_prev else None
-    prev_max_vel = _eval_prev["mean_max_vel"] if _eval_prev else None
-    log_print(f"{'Distance':32s} {abs(mean_x):>10.2f} m {_delta_str(abs(mean_x), prev_mean_x):>9s} "
-          f"{_eval_prev.get('best_dist', float('nan')) if _eval_prev else float('nan'):>10.2f} m")
-    log_print(f"{'Avg Forward Speed':32s} {mean_max_vel:>10.2f} m/s {_delta_str(mean_max_vel, prev_max_vel):>9s} "
-          f"{_eval_prev.get('best_max_vel', float('nan')) if _eval_prev else float('nan'):>10.2f} m/s")
-    log_print(f"{'Survival':32s} {mean_survived:>10.2f} s {surv_delta:>10s} "
-          f"{_eval_prev.get('best_survived', float('nan')) if _eval_prev else float('nan'):>10.2f} s")
-    log_print(f"{'Falls':32s} {n_falls:>12d}")
-
-    prev_mean_z = _eval_prev["mean_z"] if _eval_prev else None
-    prev_mean_tilt = _eval_prev["mean_tilt"] if _eval_prev else None
-    log_print(f"{'Height (z)':32s} {mean_z:>10.3f} {_delta_str(mean_z, prev_mean_z):>10s} "
-          f"{_eval_prev.get('best_z', float('nan')) if _eval_prev else float('nan'):>10.3f}")
-    log_print(f"{'Avg Tilt':32s} {mean_tilt:>8.1f}° {_delta_str(mean_tilt, prev_mean_tilt):>9s} "
-          f"{_eval_prev.get('best_tilt', float('nan')) if _eval_prev else float('nan'):>10.1f}°")
-    max_tilt_eval = max(f["tilt"] for f in finals)
-    log_print(f"{'Max Tilt':32s} {max_tilt_eval:>8.1f}°")
+    # ---- Concise debug line (every LOG_EVERY iterations) ----
+    if LOG_EVERY > 0 and it % LOG_EVERY == 0:
+        global _last_elapsed
+        elapsed = time.time() - start_time
+        delta = elapsed - _last_elapsed
+        _last_elapsed = elapsed
+        # Sim speed: simulated time per iteration / real time per iteration
+        # Each iteration collects ROLLOUT_STEPS transitions = ROLLOUT_STEPS * dt sim seconds
+        # Between evals: EVAL_EVERY iterations, so sim time = EVAL_EVERY * ROLLOUT_STEPS * dt
+        sim_per_eval = EVAL_EVERY * ROLLOUT_STEPS * robot.dt
+        sim_speed = sim_per_eval / delta if delta > 0 else 0.0
+        log_print(
+            f"Iter {it:3d} | "
+            f"Eval {mean_return:9.0f} ({best_return_disp:9.0f}) | "
+            f"Reward {per_step_reward:7.2f} | "
+            f"Survival {mean_survived:5.2f}s | "
+            f"Elapsed {elapsed:6.1f}s | "
+            f"Delta {delta:5.1f}s | "
+            f"SimSpeed {sim_speed:5.1f}x"
+        )
+        # _debug_rows.append((it, mean_return, best_return_disp, mean_survived, elapsed, delta, sim_speed))
+        # _save_debug_csv()
 
     ctrl_cost = mean_ctrl
-    prev_ctrl = _eval_prev["mean_ctrl"] if _eval_prev else None
-    log_print(f"{'Control Cost':32s} {ctrl_cost:>10.2f} {_delta_str(ctrl_cost, prev_ctrl):>10s} "
-          f"{_eval_prev.get('best_ctrl', float('nan')) if _eval_prev else float('nan'):>10.2f}")
 
     # ---- Save prev state for next eval ----
     _eval_prev = {
@@ -404,7 +392,6 @@ def evaluate_and_check_success(robot, policy, norm, it, best_return, start_time)
     # ---- Periodic save every SAVE_EVERY iterations ----
     if it > 0 and it % SAVE_EVERY == 0:
         save_run_weights(policy, norm, it, best_return)
-        save_run_log(it)
 
     if is_success(results):
         log_print(f"SUCCESS at iteration {it}: the policy stands for the "
@@ -413,6 +400,81 @@ def evaluate_and_check_success(robot, policy, norm, it, best_return, start_time)
         return True, best_return, results
 
     return False, best_return, results
+
+
+# ---------------------------------------------------------------------------
+# Debug CSV + plots
+# ---------------------------------------------------------------------------
+
+def _debug_csv_path():
+    if RUN_DIR is None:
+        return None
+    return os.path.join(RUN_DIR, "debug.csv")
+
+
+def _save_debug_csv():
+    """Append/rewrite the debug CSV (It, Eval, Reward, Survival, Elapsed, Delta, SimSpeed) to RUN_DIR."""
+    path = _debug_csv_path()
+    if path is None:
+        return
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(["It", "Eval", "Reward", "Survival", "Elapsed", "Delta", "SimSpeed"])
+        for row in _debug_rows:
+            writer.writerow(row)
+
+
+def save_debug_plots():
+    """Create 3 plots: Eval vs It, Reward vs It, Survival vs It."""
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        log_print("matplotlib not available; skipping debug plots.")
+        return
+
+    if not _debug_rows:
+        return
+
+    iters, evals, rewards, survivals, elapsed, deltas, sim_speeds = zip(*_debug_rows)
+
+    fig, axes = plt.subplots(5, 1, figsize=(8, 14), sharex=True)
+
+    axes[0].plot(iters, evals, marker="o")
+    axes[0].set_ylabel("Eval (mean return)")
+    axes[0].set_title("Eval vs Iteration")
+    axes[0].grid(True, alpha=0.3)
+
+    axes[1].plot(iters, rewards, marker="o", color="orange")
+    axes[1].set_ylabel("Reward (per-step)")
+    axes[1].set_title("Reward vs Iteration")
+    axes[1].grid(True, alpha=0.3)
+
+    axes[2].plot(iters, survivals, marker="o", color="green")
+    axes[2].set_xlabel("Iteration")
+    axes[2].set_ylabel("Survival (s)")
+    axes[2].set_title("Survival vs Iteration")
+    axes[2].grid(True, alpha=0.3)
+
+    axes[3].plot(iters, deltas, marker="o", color="red")
+    axes[3].set_xlabel("Iteration")
+    axes[3].set_ylabel("Delta (s)")
+    axes[3].set_title("Time per Iteration (Delta)")
+    axes[3].grid(True, alpha=0.3)
+
+    axes[4].plot(iters, sim_speeds, marker="o", color="purple")
+    axes[4].set_xlabel("Iteration")
+    axes[4].set_ylabel("SimSpeed (sim/real)")
+    axes[4].set_title("Simulation Speed (Sim/Real Time)")
+    axes[4].grid(True, alpha=0.3)
+
+    fig.tight_layout()
+    path = os.path.join(RUN_DIR, "debug_plots.png") if RUN_DIR else "debug_plots.png"
+    fig.savefig(path, dpi=120)
+    plt.close(fig)
+    log_print(f"Saved debug plots to {path}")
+
 
 # ---------------------------------------------------------------------------
 # Main Function Options
@@ -519,7 +581,7 @@ def view_train(max_iters, checkpoint_path=None):
                     robot, policy, norm, it, best_return, start)
                 if success:
                     save_run_weights(policy, norm, it, best_return, success=True)
-                    save_run_log(it)
+                    save_debug_plots()
                     # Show success in viewer for a bit
                     for _ in range(100):
                         if not viewer.is_running():
@@ -530,6 +592,7 @@ def view_train(max_iters, checkpoint_path=None):
 
     # Final save when the cap is reached
     save_run_weights(policy, norm, max_iters, best_return)
+    save_debug_plots()
     save_run_log(max_iters)
     save_current_checkpoint(policy, norm, max_iters, best_return)
     log_print(f"stopped after {max_iters} iterations without meeting the success "
@@ -569,12 +632,12 @@ def train(max_iters, checkpoint_path=None):
                 robot, policy, norm, it, best_return, start)
             if success:
                 save_run_weights(policy, norm, it, best_return, success=True)
-                save_run_log(it)
+                save_debug_plots()
                 return 0
 
     # Final save when the cap is reached
     save_run_weights(policy, norm, max_iters, best_return)
-    save_run_log(max_iters)
+    save_debug_plots()
     save_current_checkpoint(policy, norm, max_iters, best_return)
     log_print(f"stopped after {max_iters} iterations without meeting the success "
           f"criterion; weights and logs are saved in {RUN_DIR}.")

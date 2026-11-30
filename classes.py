@@ -376,18 +376,18 @@ class RobotModel:
             6.0 * foot_height_error +                         # foot height tracking
             # add Feet position (x) ||(p left x − p right x )|| -3.0
             # add Hip Position ||qhip − q default hip || -1.5
-            2.5 * r_fn +                                      # foot phase reward
+            2.5 * r_fn                                    # foot phase reward
             # add Lin. velocity smooth ||v˙ t xy − v˙ t−1 xy || -0.05
             # add Survival tsurvival -0.05
             # add Feet Velocity r fv -0.5
 
             # Other terms for stationary wheeled biped help
-            5.0 * math.exp(-10.0 * pos_error)                 # standing position error
-            -0.25 * (left_hip_roll + right_hip_roll)**2 +     # hip roll symmetry
-            -0.25 * (left_hip_pitch - right_hip_pitch)**2 +   # hip symmetry
-            -0.25 * (left_knee - right_knee)**2 +             # knee symmetry
-            -0.1 * (wlv - wrv)**2 +                               # wheel symmetry
-            2.0 * (com_error_before**2 - com_error_after**2) # CoM to Support Polygon Error   
+            # 5.0 * math.exp(-10.0 * pos_error)                 # standing position error
+            # -0.25 * (left_hip_roll + right_hip_roll)**2 +     # hip roll symmetry
+            # -0.25 * (left_hip_pitch - right_hip_pitch)**2 +   # hip symmetry
+            # -0.25 * (left_knee - right_knee)**2 +             # knee symmetry
+            # -0.1 * (wlv - wrv)**2 +                               # wheel symmetry
+            # 2.0 * (com_error_before**2 - com_error_after**2) # CoM to Support Polygon Error   
         )
 
         # Carry the post-step values forward as the next step's "before" state
@@ -412,10 +412,10 @@ class RobotModel:
                     break
 
         return (
-                d.qpos[2] < FALL_HEIGHT
-                or self.tilt_deg() > MAX_TILT_DEG
-                or abs(d.qpos[0]) > MAX_ABS_X
-                or contact_terminated
+                # d.qpos[2] < FALL_HEIGHT
+                # or self.tilt_deg() > MAX_TILT_DEG
+                # or abs(d.qpos[0]) > MAX_ABS_X or
+                contact_terminated
             )
 
 # ---------------------------------------------------------------------------

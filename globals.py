@@ -48,21 +48,22 @@ GAMMA = 0.995
 LAMBDA = 0.95
 CLIP_EPS = 0.2
 POLICY_LR = 5e-4
-VALUE_LR = 1e-3
+VALUE_LR = 0.001
 ENTROPY_COEF = 0.01
-EPOCHS = 4
+EPOCHS = 5
 MINIBATCH = 512
 ROLLOUT_STEPS = 2048
 MAX_GRAD_NORM = 0.5
-EVAL_SEEDS = (11, 22, 33, 44, 55)
-EVAL_EVERY = 5
+EVAL_SEEDS = (42, )
+EVAL_EVERY = 10
+LOG_EVERY = 1          # print the concise debug line every N rollout iterations
 
 # Domain Randomization
 FRICTION_RANGE = (0.5, 1.25)           # ground friction coefficient range
 BASE_XY_RANGE = 1.0                    # base horizontal position offset range (±m)
 ADDED_MASS_RANGE = (-1.0, 1.0)         # payload mass perturbation (kg)
 PUSH_INTERVAL = 15.0                   # random horizontal push every N seconds
-PUSH_VEL = 1.0                         # push velocity magnitude (m/s)
+PUSH_VEL = 0.5                         # push velocity magnitude (m/s)
 
 # Observation Noise (from parameters.md)
 NOISE_DOF_POS = 0.01                   # joint position sensing noise (rad)
