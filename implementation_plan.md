@@ -8,7 +8,20 @@
 
 **Out of scope for now:** rough terrain, getting up after a full fall, GPU simulation.
 
-**Status:** Step 0 (robot model revision) is done, on branch `one-policy`. Steps 1–5 haven't started.
+**Status:** Steps 0–5 are implemented on branch `one-policy`, with 56 unit tests passing.
+
+| Step | Commit |
+|---|---|
+| Step 0 | `fa05800`, `219007d`, `d3a1ed9` |
+| Step 1 | `a9eceb3` |
+| Step 2 | `bca13e0` |
+| Step 3 | `038565f` |
+| Step 4 | `93aa525` |
+| Step 5 | `e09648a` |
+
+**Not done:**
+- The multi-process environments from §2.1 (the optional second version).
+- The training exit checks. A 400-iteration run (about 820k steps) doesn't rise or balance yet: from the fold, the policy ends episodes early on purpose, because that costs the same −20 as the rise timeout. See README §5–6. **Next:** rebalance the termination penalties, add a reward for staying alive after rising, and run a much longer training.
 
 The work is in steps, done in order. Each step is a set of small commits that can each be tested or A/B'd on its own. Every step ends with an exit check that has to pass before the next step starts.
 
