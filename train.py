@@ -124,49 +124,91 @@ def to_tensor(norm, obs):
 # Rollouts
 # ---------------------------------------------------------------------------
 
-def rollout(robot, agent, rng, joint_noise=0.0, vel_noise=0.0, collect=None,
-            update_norm=True, deterministic=False, viewer=None):
-    """Run one episode and return its EpisodeStats.
+class RolloutCollector:
+    """Collects training transitions from one persistent environment.
 
-    deterministic=True: mean action, no observation noise (evaluation).
-    collect: if a list, Transition tuples are appended to it.
-    viewer: if given, synced every step; the episode stops if it is closed.
+    The episode in progress carries over between batches, so no simulation
+    is thrown away and the policy also sees late-episode states. Episodes
+    reset only when they terminate or reach the time limit.
     """
-    assert not (deterministic and collect is not None), \
-        "transitions are only collected from stochastic rollouts"
+
+    def __init__(self, robot, agent, rng, viewer=None):
+        self.robot, self.agent, self.rng, self.viewer = robot, agent, rng, viewer
+        self.finished = []  # (return, seconds) of episodes completed since last pop
+        self._start_episode()
+
+    def _start_episode(self):
+        self.ep_rng = np.random.default_rng(int(self.rng.integers(1 << 30)))
+        self.robot.reset(self.ep_rng, joint_noise=TRAIN_JOINT_NOISE,
+                         vel_noise=TRAIN_VEL_NOISE)
+        self.prev_action = np.zeros(ACTION_DIM)
+        self.ep_return = 0.0
+        self.obs = self._observe(self.prev_action)
+
+    def _observe(self, prev_action):
+        return self.robot.add_observation_noise(self.robot.observe(prev_action),
+                                                self.ep_rng)
+
+    def collect(self, n_steps=ROLLOUT_STEPS):
+        """Return n_steps Transitions, or None if the viewer was closed."""
+        robot, policy, norm = self.robot, self.agent.policy, self.agent.norm
+        transitions = []
+        while len(transitions) < n_steps:
+            if self.viewer is not None and not self.viewer.is_running():
+                return None
+            # Normalize with stats from before this observation, then update
+            obs_t = to_tensor(norm, self.obs)
+            norm.update(self.obs)
+            with torch.no_grad():  # don't build a graph during collection
+                action_t, raw_t, log_prob_t, entropy_t = policy.sample(obs_t)
+            action = action_t.squeeze(0).cpu().numpy()
+
+            robot.apply_action(action, self.ep_rng)
+            reward, _terms = robot.step_reward(action, self.prev_action)
+            done = robot.terminated()
+            truncated = not done and robot.step_count >= robot.episode_steps
+            if done:
+                reward -= FALL_PENALTY
+            self.ep_return += reward
+
+            next_obs = self._observe(action)
+            transitions.append(Transition(
+                obs_t.squeeze(0), raw_t.squeeze(0), log_prob_t.squeeze(0),
+                entropy_t.squeeze(0), reward, done, truncated,
+                to_tensor(norm, next_obs).squeeze(0)))
+            if self.viewer is not None:
+                self.viewer.sync()
+
+            if done or truncated:
+                self.finished.append((self.ep_return, robot.step_count * robot.dt))
+                self._start_episode()
+            else:
+                self.obs, self.prev_action = next_obs, action
+        return transitions
+
+    def pop_finished(self):
+        finished, self.finished = self.finished, []
+        return finished
+
+
+def run_eval_episode(robot, agent, rng):
+    """One deterministic episode: mean action, no observation noise, frozen
+    observation normalization. Returns EpisodeStats."""
     policy, norm = agent.policy, agent.norm
-    robot.reset(rng, joint_noise=joint_noise, vel_noise=vel_noise)
+    robot.reset(rng, joint_noise=EVAL_JOINT_NOISE, vel_noise=EVAL_VEL_NOISE)
     prev_action = np.zeros(ACTION_DIM)
     ret = 0.0
-    steps = 0
     done = False
     max_tilt = robot.tilt_deg()
     max_abs_x = abs(float(robot.data.qpos[0]))
     terms_sum = {}
 
     for _ in range(robot.episode_steps):
-        if viewer is not None and not viewer.is_running():
-            break
-        obs = robot.observe(prev_action)
-        if not deterministic:
-            obs = robot.add_observation_noise(obs, rng)
-        # Normalize with stats from before this observation, then update
-        obs_t = to_tensor(norm, obs)
-        if update_norm:
-            norm.update(obs)
-
-        if deterministic:
-            action = policy.act(obs_t).squeeze(0).cpu().numpy()
-        else:
-            with torch.no_grad():  # don't build a graph during collection
-                action_t, raw_t, log_prob_t, entropy_t = policy.sample(obs_t)
-            action = action_t.squeeze(0).cpu().numpy()
-
+        obs_t = to_tensor(norm, robot.observe(prev_action))
+        action = policy.act(obs_t).squeeze(0).cpu().numpy()
         robot.apply_action(action, rng)
         reward, terms = robot.step_reward(action, prev_action)
-        steps += 1
         done = robot.terminated()
-        truncated = not done and steps >= robot.episode_steps
         if done:
             reward -= FALL_PENALTY
         ret += reward
@@ -175,35 +217,14 @@ def rollout(robot, agent, rng, joint_noise=0.0, vel_noise=0.0, collect=None,
             terms_sum[name] = terms_sum.get(name, 0.0) + value
         max_tilt = max(max_tilt, robot.tilt_deg())
         max_abs_x = max(max_abs_x, abs(float(robot.data.qpos[0])))
-
-        if collect is not None:
-            next_obs = robot.add_observation_noise(robot.observe(action), rng)
-            collect.append(Transition(
-                obs_t.squeeze(0), raw_t.squeeze(0), log_prob_t.squeeze(0),
-                entropy_t.squeeze(0), reward, done, truncated,
-                to_tensor(norm, next_obs).squeeze(0)))
-
-        if viewer is not None:
-            viewer.sync()
         prev_action = action
         if done:
             break
 
+    steps = robot.step_count
     return EpisodeStats(ret=ret, steps=steps, survived=steps * robot.dt,
                         terminated=done, max_tilt=max_tilt,
                         max_abs_x=max_abs_x, reward_terms=terms_sum)
-
-
-def collect_batch(robot, agent, rng, viewer=None):
-    """Collect ROLLOUT_STEPS training transitions (None if viewer closed)."""
-    transitions = []
-    while len(transitions) < ROLLOUT_STEPS:
-        if viewer is not None and not viewer.is_running():
-            return None
-        ep_rng = np.random.default_rng(int(rng.integers(1 << 30)))
-        rollout(robot, agent, ep_rng, joint_noise=TRAIN_JOINT_NOISE,
-                vel_noise=TRAIN_VEL_NOISE, collect=transitions, viewer=viewer)
-    return transitions[:ROLLOUT_STEPS]
 
 
 # ---------------------------------------------------------------------------
@@ -310,11 +331,8 @@ def is_success(episodes):
 
 
 def evaluate(robot, agent):
-    episodes = [
-        rollout(robot, agent, np.random.default_rng(seed),
-                joint_noise=EVAL_JOINT_NOISE, vel_noise=EVAL_VEL_NOISE,
-                update_norm=False, deterministic=True)
-        for seed in EVAL_SEEDS]
+    episodes = [run_eval_episode(robot, agent, np.random.default_rng(seed))
+                for seed in EVAL_SEEDS]
     total_steps = sum(ep.steps for ep in episodes)
     mean_return = float(np.mean([ep.ret for ep in episodes]))
     mean_len = total_steps / len(episodes)
@@ -335,7 +353,8 @@ def evaluate(robot, agent):
 class EvalTracker:
     """Formats eval log lines and records history for debug.csv / plots."""
 
-    COLUMNS = ["It", "Eval", "Best", "Reward", "Survival", "Elapsed", "Delta", "SimSpeed"]
+    COLUMNS = ["It", "Eval", "Best", "Reward", "Survival", "Elapsed", "Delta",
+               "SimSpeed", "TrainEpLen", "TrainEps"]
 
     def __init__(self, logger, dt):
         self.logger = logger
@@ -344,18 +363,24 @@ class EvalTracker:
         self.last_elapsed = 0.0
         self.rows = []
 
-    def record(self, it, result, best_return):
+    def record(self, it, result, best_return, train_episodes):
+        """train_episodes: (return, seconds) of training episodes finished
+        since the previous record."""
         elapsed = time.time() - self.start
         delta = elapsed - self.last_elapsed
         self.last_elapsed = elapsed
         sim_seconds = EVAL_EVERY * ROLLOUT_STEPS * self.dt
         sim_speed = sim_seconds / delta if delta > 0 else 0.0
+        n_train = len(train_episodes)
+        train_len = (float(np.mean([s for _, s in train_episodes]))
+                     if train_episodes else float("nan"))
 
         self.logger.log(
             f"Iter {it:3d} | "
             f"Eval {result.mean_return:9.0f} ({best_return:9.0f}) | "
             f"Reward {result.per_step_reward:7.2f} | "
             f"Survival {result.mean_survived:5.2f}s | "
+            f"TrainEp {train_len:5.2f}s (n={n_train}) | "
             f"Elapsed {elapsed:6.1f}s | "
             f"Delta {delta:5.1f}s | "
             f"SimSpeed {sim_speed:5.1f}x")
@@ -363,7 +388,8 @@ class EvalTracker:
             f"{name} {value:+.3f}" for name, value in result.per_step_terms.items()))
 
         self.rows.append([it, result.mean_return, best_return, result.per_step_reward,
-                          result.mean_survived, elapsed, delta, sim_speed])
+                          result.mean_survived, elapsed, delta, sim_speed,
+                          train_len, n_train])
         with open(self.logger.path("debug.csv"), "w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
             writer.writerow(self.COLUMNS)
@@ -437,16 +463,20 @@ def train(max_iters, checkpoint_path=None, seed=0, show_viewer=False):
 
     viewer_ctx = open_viewer(robot) if show_viewer else contextlib.nullcontext()
     with viewer_ctx as viewer:
-        return _train_loop(robot, agent, rng, logger, max_iters, viewer)
+        collector = RolloutCollector(robot, agent, rng, viewer)
+        return _train_loop(collector, agent, logger, max_iters)
 
 
-def _train_loop(robot, agent, rng, logger, max_iters, viewer):
-    tracker = EvalTracker(logger, robot.dt)
+def _train_loop(collector, agent, logger, max_iters):
+    # Separate model for evaluation so eval resets don't clobber the
+    # collector's in-progress training episode.
+    eval_robot = RobotModel()
+    tracker = EvalTracker(logger, eval_robot.dt)
     best_return = -float("inf")
     iters_done = 0
 
     for it in range(max_iters):
-        transitions = collect_batch(robot, agent, rng, viewer)
+        transitions = collector.collect()
         if transitions is None:
             logger.log(f"viewer closed at iteration {it}")
             break
@@ -454,11 +484,11 @@ def _train_loop(robot, agent, rng, logger, max_iters, viewer):
         iters_done = it + 1
 
         if it % EVAL_EVERY == 0:
-            result = evaluate(robot, agent)
+            result = evaluate(eval_robot, agent)
             if result.mean_return > best_return:
                 best_return = result.mean_return
                 logger.save_best(agent, it, best_return)
-            tracker.record(it, result, best_return)
+            tracker.record(it, result, best_return, collector.pop_finished())
 
             if result.success:
                 logger.log(f"SUCCESS at iteration {it}: the policy survives the full "
