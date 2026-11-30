@@ -1,433 +1,400 @@
+"""Simulation model (RobotModel), policy/value networks, and observation norm."""
 import math
+
 import mujoco as mj
 import numpy as np
 import torch
 import torch.nn as nn
 
-from functions import joint_qpos_adr, joint_dof_adr
 from globals import (
-    SCENE_PATH,
+    ACTION_DIM,
+    ADDED_MASS_RANGE,
+    BASE_XY_RANGE,
+    BODY_CONTACT_BODIES,
+    CONTACT_FORCE_THRESHOLD,
+    CONTACT_TERMINATION,
+    DRIFT_TERMINATION,
     EPISODE_SECONDS,
-    LEG_JOINTS,
-    WHEEL_JOINTS,
-    TARGET_HEIGHT,
-    START_HEIGHT,
-    CROUCH_HIP_PITCH,
-    CROUCH_KNEE,
+    FALL_HEIGHT,
+    FRICTION_RANGE,
+    GAIT_PERIOD,
+    HEIGHT_TERMINATION,
     JOINT_CENTERS,
     JOINT_HALF_RANGES,
-    LEG_KP,
+    LEG_JOINTS,
     LEG_KD,
+    LEG_KP,
     LEG_TORQUE_LIMIT,
-    WHEEL_TORQUE,
-    FALL_HEIGHT,
-    MAX_TILT_DEG,
     MAX_ABS_X,
+    MAX_FOOT_HEIGHT,
+    MAX_TILT_DEG,
     OBS_DIM,
-    ACTION_DIM,
-    FRICTION_RANGE,
-    BASE_XY_RANGE,
-    ADDED_MASS_RANGE,
+    OBS_LAYOUT,
     PUSH_INTERVAL,
     PUSH_VEL,
-    NOISE_DOF_POS,
-    NOISE_DOF_VEL,
-    NOISE_LIN_VEL,
-    NOISE_ANG_VEL,
-    NOISE_GRAVITY,
-    CONTACT_TERMINATION,
+    REWARD_WEIGHTS,
+    ROLLING_FRICTION_RATIO,
+    SCENE_PATH,
+    START_HEIGHT,
+    START_HEIGHT_JITTER,
+    TARGET_HEIGHT,
+    TILT_TERMINATION,
+    TORSIONAL_FRICTION_RATIO,
+    WHEEL_BODIES,
+    WHEEL_GEOMS,
+    WHEEL_JOINTS,
+    WHEEL_TORQUE,
 )
 
+_DOWN = np.array([0.0, 0.0, -1.0])
+
+
+def _obs_noise_slices():
+    """(slice, noise half-width) for every OBS_LAYOUT block that gets noise."""
+    slices, offset = [], 0
+    for _name, size, scale in OBS_LAYOUT:
+        if scale > 0:
+            slices.append((slice(offset, offset + size), scale))
+        offset += size
+    return slices
+
+
+_OBS_NOISE_SLICES = _obs_noise_slices()
+
+
+# ---------------------------------------------------------------------------
+# MuJoCo name lookups
+# ---------------------------------------------------------------------------
+
+def _name_id(model, obj_type, name):
+    oid = mj.mj_name2id(model, obj_type, name)
+    if oid < 0:
+        raise ValueError(f"{obj_type.name} {name!r} not found in {SCENE_PATH}")
+    return oid
+
+
+def joint_qpos_adr(model, name):
+    return int(model.jnt_qposadr[_name_id(model, mj.mjtObj.mjOBJ_JOINT, name)])
+
+
+def joint_dof_adr(model, name):
+    return int(model.jnt_dofadr[_name_id(model, mj.mjtObj.mjOBJ_JOINT, name)])
+
+
+# ---------------------------------------------------------------------------
+# Robot / simulation
+# ---------------------------------------------------------------------------
+
 class RobotModel:
-    """Precomputed ids/addresses for the scene."""
+    """MuJoCo scene wrapper: reset, observe, act, reward, terminate.
+
+    Per-step call order is: observe() -> apply_action() -> step_reward()
+    -> terminated(). Contacts are scanned once per physics update and cached.
+    """
 
     def __init__(self, path=SCENE_PATH):
-        self.model = mj.MjModel.from_xml_path(path)
-        self.data = mj.MjData(self.model)
-        self.dt = float(self.model.opt.timestep)
+        m = self.model = mj.MjModel.from_xml_path(path)
+        self.data = mj.MjData(m)
+        self.dt = float(m.opt.timestep)
         self.episode_steps = int(round(EPISODE_SECONDS / self.dt))
 
-        self.base_body = mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_BODY, "base")
-        self.leg_qpos = np.array([joint_qpos_adr(self.model, n) for n in LEG_JOINTS])
-        self.leg_dof = np.array([joint_dof_adr(self.model, n) for n in LEG_JOINTS])
-        self.wheel_dof = np.array([joint_dof_adr(self.model, n) for n in WHEEL_JOINTS])
-        self.floor_geom = mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_GEOM, "floor")
-        self.wheel_geoms = [
-            mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_GEOM, "left_wheel_geom"),
-            mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_GEOM, "right_wheel_geom"),
-        ]
-        self.wheel_bodies = [
-            mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_BODY, "left_wheel"),
-            mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_BODY, "right_wheel"),
-        ]
-        # Get body geoms for contact termination (non-wheel body contacts)
-        self.body_geoms = []
-        for body_name in ["base", "left_thigh", "left_shin", "right_thigh", "right_shin"]:
-            bid = mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_BODY, body_name)
-            if bid >= 0:
-                # Get all geoms belonging to this body
-                for geom_id in range(self.model.ngeom):
-                    if self.model.geom_bodyid[geom_id] == bid:
-                        self.body_geoms.append(geom_id)
+        def body(n):
+            return _name_id(m, mj.mjtObj.mjOBJ_BODY, n)
 
-        self.total_mass = float(np.sum(self.model.body_mass))
-        self.force_scale = self.total_mass * 9.81 / 2.0
-        self.prev_avg_vel = 0.0
+        def geom(n):
+            return _name_id(m, mj.mjtObj.mjOBJ_GEOM, n)
+
+        self.base_body = body("base")
+        self.floor_geom = geom("floor")
+        self.wheel_geoms = [geom(n) for n in WHEEL_GEOMS]
+        self.wheel_bodies = [body(n) for n in WHEEL_BODIES]
+        self.leg_qpos = np.array([joint_qpos_adr(m, n) for n in LEG_JOINTS])
+        self.leg_dof = np.array([joint_dof_adr(m, n) for n in LEG_JOINTS])
+        self.wheel_dof = np.array([joint_dof_adr(m, n) for n in WHEEL_JOINTS])
+        contact_bodies = {body(n) for n in BODY_CONTACT_BODIES}
+        self.body_geoms = {g for g in range(m.ngeom)
+                           if m.geom_bodyid[g] in contact_bodies}
+
+        self.force_scale = float(np.sum(m.body_mass)) * 9.81 / 2.0
         self.target_height = TARGET_HEIGHT
-        self.v_xy_cmd = 0
-        self.wz_cmd = 0
-        self.com_xy_before = self._com_xy()
-        self.support_center_xy_before = self._support_center_xy()
-        self.pos_target = np.array([0.0, 0.0], dtype=np.float64)
-        # Foot phase tracking
-        self.T_period = 0.5  # gait period (seconds)
-        self.max_foot_height = 0.15  # max foot height (from scene: wheel radius ~0.08 + shin 0.30)
-        self.step_count = 0
+        self.v_xy_cmd = 0.0
+        self.wz_cmd = 0.0
+        self.pos_target = np.zeros(2)
 
-        # Domain randomization state
+        # Originals, restored before each domain-randomized reset
+        self.original_friction = m.geom_friction[self.floor_geom].copy()
+        self.original_body_mass = m.body_mass.copy()
+
+        # Per-episode state (set in reset)
+        self.step_count = 0
+        self.last_step_time = 0.0
         self.next_push_time = 0.0
-        self.current_friction = 1.0
+        self.current_friction = float(self.original_friction[0])
         self.base_mass_perturbation = 0.0
 
-        # Store original floor friction for restoration
-        self.floor_geom = mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_GEOM, "floor")
-        self.original_friction = self.model.geom_friction[self.floor_geom].copy()
-        # Original body masses
-        self.original_body_mass = self.model.body_mass.copy()
+        # Contact cache (set in _scan_contacts)
+        self._wheel_forces = np.zeros(len(self.wheel_geoms))
+        self._wheel_contact_pts = []
+        self._body_contact = False
+
+        self.com_xy_before = np.zeros(2)
+        self.support_center_xy_before = np.zeros(2)
+
+    # ---- episode lifecycle -------------------------------------------------
 
     def reset(self, rng=None, joint_noise=0.0, vel_noise=0.0):
-        """Reset the robot to deep crouch starting pose with domain randomization."""
+        """Reset to the crouch pose. With an rng, apply domain randomization."""
         m, d = self.model, self.data
         mj.mj_resetData(m, d)
+        m.geom_friction[self.floor_geom] = self.original_friction
+        m.body_mass[:] = self.original_body_mass
 
-        # Domain Randomization: Restore original friction and mass first
-        m.geom_friction[self.floor_geom] = self.original_friction.copy()
-        m.body_mass[:] = self.original_body_mass.copy()
-
-        # Randomize ground friction coefficient
         if rng is not None:
-            self.current_friction = rng.uniform(FRICTION_RANGE[0], FRICTION_RANGE[1])
-            m.geom_friction[self.floor_geom, 0] = self.current_friction  # sliding friction
-            # Also set torsional and rolling friction proportionally
-            m.geom_friction[self.floor_geom, 1] = self.current_friction * 0.005  # torsional
-            m.geom_friction[self.floor_geom, 2] = self.current_friction * 0.0001  # rolling
-
-            # Randomize base horizontal position offset
+            mu = rng.uniform(*FRICTION_RANGE)
+            self.current_friction = mu
+            m.geom_friction[self.floor_geom] = [
+                mu, mu * TORSIONAL_FRICTION_RATIO, mu * ROLLING_FRICTION_RATIO]
             d.qpos[0] += rng.uniform(-BASE_XY_RANGE, BASE_XY_RANGE)
             d.qpos[1] += rng.uniform(-BASE_XY_RANGE, BASE_XY_RANGE)
+            self.base_mass_perturbation = rng.uniform(*ADDED_MASS_RANGE)
+            m.body_mass[self.base_body] += self.base_mass_perturbation
 
-            # Randomize added mass perturbation (on base body)
-            self.base_mass_perturbation = rng.uniform(ADDED_MASS_RANGE[0], ADDED_MASS_RANGE[1])
-            base_body_id = mj.mj_name2id(m, mj.mjtObj.mjOBJ_BODY, "base")
-            if base_body_id >= 0:
-                m.body_mass[base_body_id] += self.base_mass_perturbation
-
-        d.qpos[2] = START_HEIGHT  # fixed starting height
-        # Set all leg joints to starting positions
-        d.qpos[self.leg_qpos[0]] = 0.0  # left_hip_roll
-        d.qpos[self.leg_qpos[1]] = CROUCH_HIP_PITCH  # left_hip_pitch
-        d.qpos[self.leg_qpos[2]] = CROUCH_KNEE  # left_knee
-        d.qpos[self.leg_qpos[3]] = 0.0  # right_hip_roll
-        d.qpos[self.leg_qpos[4]] = CROUCH_HIP_PITCH  # right_hip_pitch
-        d.qpos[self.leg_qpos[5]] = CROUCH_KNEE  # right_knee
+        d.qpos[2] = START_HEIGHT
+        d.qpos[self.leg_qpos] = JOINT_CENTERS
         if rng is not None:
-            # Apply random height delta: +/- 5cm height variation
-            d.qpos[2] += rng.uniform(-0.1, 0.1)
-
-            # Apply joint noise
-            for idx in range(6):
-                d.qpos[self.leg_qpos[idx]] += rng.uniform(-joint_noise, joint_noise)
-
-            # Apply velocity noise if requested
+            d.qpos[2] += rng.uniform(-START_HEIGHT_JITTER, START_HEIGHT_JITTER)
+            d.qpos[self.leg_qpos] += rng.uniform(-joint_noise, joint_noise,
+                                                 size=len(self.leg_qpos))
             if vel_noise:
-                d.qvel[:] += vel_noise * rng.standard_normal(self.model.nv)
+                d.qvel[:] += vel_noise * rng.standard_normal(m.nv)
+
         mj.mj_forward(m, d)
+        self._scan_contacts()
         self.com_xy_before = self._com_xy()
         self.support_center_xy_before = self._support_center_xy()
         self.step_count = 0
-        # Reset push timer
+        self.last_step_time = 0.0
         self.next_push_time = 0.0
 
-    def gravity_body(self):
-        R = np.asarray(self.data.xmat[self.base_body]).reshape(3, 3)
-        return R.T @ np.array([0.0, 0.0, -1.0])
+    def apply_action(self, action, rng=None):
+        """PD leg control + wheel torque, one physics step, optional push."""
+        d = self.data
+        n_leg = len(self.leg_qpos)
+        targets = JOINT_CENTERS + JOINT_HALF_RANGES * action[:n_leg]
+        q = d.qpos[self.leg_qpos]
+        qd = d.qvel[self.leg_dof]
+        d.ctrl[:n_leg] = np.clip(LEG_KP * (targets - q) - LEG_KD * qd,
+                                 -LEG_TORQUE_LIMIT, LEG_TORQUE_LIMIT)
+        d.ctrl[n_leg:] = np.clip(action[n_leg:] * WHEEL_TORQUE,
+                                 -WHEEL_TORQUE, WHEEL_TORQUE)
+        mj.mj_step(self.model, d)
+        self._scan_contacts()
 
-    def _com_xy(self):
-        """Total center-of-mass XY position of the whole robot."""
-        return np.asarray(self.data.subtree_com[0][:2], dtype=np.float64)
+        # Domain randomization: random horizontal push every PUSH_INTERVAL s
+        t = self.step_count * self.dt
+        if rng is not None and t >= self.next_push_time:
+            angle = rng.uniform(0, 2 * math.pi)
+            d.qvel[0] += PUSH_VEL * math.cos(angle)
+            d.qvel[1] += PUSH_VEL * math.sin(angle)
+            self.next_push_time = t + PUSH_INTERVAL
 
-    def _support_center_xy(self):
-        """Centroid of floor contact points (support polygon center).
+        self.last_step_time = t
+        self.step_count += 1
 
-        Falls back to the CoM XY when there are no floor contacts, so the
-        CoM-to-support error stays well-defined in the air.
-        """
+    def terminated(self):
+        d = self.data
+        return bool(
+            (CONTACT_TERMINATION and self._body_contact)
+            or (HEIGHT_TERMINATION and d.qpos[2] < FALL_HEIGHT)
+            or (TILT_TERMINATION and self.tilt_deg() > MAX_TILT_DEG)
+            or (DRIFT_TERMINATION and abs(d.qpos[0]) > MAX_ABS_X)
+        )
+
+    # ---- sensing -----------------------------------------------------------
+
+    def _scan_contacts(self):
+        """Single pass over contacts: wheel normal forces, wheel contact
+        points, and whether any non-wheel body touches the floor."""
+        m, d = self.model, self.data
+        forces = np.zeros(len(self.wheel_geoms))
         pts = []
-        for i in range(self.data.ncon):
-            con = self.data.contact[i]
-            pair = {con.geom1, con.geom2}
-            if pair == {self.wheel_geoms[0], self.floor_geom} or pair == {
-                self.wheel_geoms[1],
-                self.floor_geom,
-            }:
-                pts.append(np.asarray(con.pos[:2], dtype=np.float64))
-        if not pts:
-            return self._com_xy()
-        return np.mean(np.stack(pts), axis=0)
+        body_contact = False
+        vec = np.zeros(6)
+        floor = self.floor_geom
+        for i in range(d.ncon):
+            con = d.contact[i]
+            if con.geom1 == floor:
+                other = con.geom2
+            elif con.geom2 == floor:
+                other = con.geom1
+            else:
+                continue
+            if other in self.body_geoms:
+                body_contact = True
+            for k, wheel in enumerate(self.wheel_geoms):
+                if other == wheel:
+                    mj.mj_contactForce(m, d, i, vec)
+                    forces[k] += abs(vec[0])
+                    pts.append(np.asarray(con.pos[:2], dtype=np.float64))
+        self._wheel_forces = forces / self.force_scale
+        self._wheel_contact_pts = pts
+        self._body_contact = body_contact
 
-    def _foot_contact_phase(self):
-        """Actual phase S_i for each foot: 0 if in contact, 1 if not.
+    def _base_rot(self):
+        return np.asarray(self.data.xmat[self.base_body]).reshape(3, 3)
 
-        Uses wheel contact forces to detect contact (same logic as wheel_contact_forces).
-        Returns array of shape (2,): [left, right] with 0/1 values.
-        """
-        forces = self.wheel_contact_forces()
-        # Contact if normal force > small threshold
-        S = (forces < 0.05).astype(np.float64)
-        return S
-
-    def _reference_phase(self, t):
-        """Reference phase C_i for each foot at time t.
-
-        C_i = 0 if sin(2πt/T + θ) >= 0 else 1
-        θ = 0 for left, π for right (anti-phase)
-        """
-        phase = 2 * math.pi * t / self.T_period
-        C_left = 0.0 if math.sin(phase) >= 0 else 1.0
-        C_right = 0.0 if math.sin(phase + math.pi) >= 0 else 1.0
-        return np.array([C_left, C_right], dtype=np.float64)
-
-    def _target_foot_height(self, t):
-        """Target foot height h_target_feet for each foot at time t.
-
-        h = 0.5 * max(h_max * (1 - cos(4πt/T)), 0) * (1 - C_i)
-        """
-        base_h = 0.5 * max(self.max_foot_height * (1 - math.cos(4 * math.pi * t / self.T_period)), 0)
-        C = self._reference_phase(t)
-        # (1 - C_i): height is non-zero only during swing phase (C_i = 1 -> 0, C_i = 0 -> 1)
-        return base_h * (1 - C)
-
-    def _foot_heights(self):
-        """Current Z position of each wheel body relative to floor."""
-        z_left = float(self.data.xpos[self.wheel_bodies[0]][2])
-        z_right = float(self.data.xpos[self.wheel_bodies[1]][2])
-        return np.array([z_left, z_right], dtype=np.float64)
+    def gravity_body(self):
+        """Gravity direction expressed in the base frame."""
+        return self._base_rot().T @ _DOWN
 
     def tilt_deg(self):
         return math.degrees(math.acos(max(-1.0, min(1.0, -self.gravity_body()[2]))))
 
     def wheel_contact_forces(self):
         """Normal contact force on each wheel, in units of half the weight."""
-        forces = np.zeros(2)
-        vec = np.zeros(6)
-        for i in range(self.data.ncon):
-            con = self.data.contact[i]
-            pair = {con.geom1, con.geom2}
-            for k, wheel in enumerate(self.wheel_geoms):
-                if pair == {wheel, self.floor_geom}:
-                    mj.mj_contactForce(self.model, self.data, i, vec)
-                    forces[k] += abs(vec[0])
-        return forces / self.force_scale
+        return self._wheel_forces
 
     def observe(self, prev_action):
+        """Observation vector; block order must match globals.OBS_LAYOUT."""
         d = self.data
-        R = np.asarray(d.xmat[self.base_body]).reshape(3, 3)
-        gravity = R.T @ np.array([0.0, 0.0, -1.0])
-        lin_vel = R.T @ d.qvel[0:3]
-        ang_vel = d.qvel[3:6]
-        obs = np.concatenate([
-            gravity,
-            lin_vel,
-            ang_vel,
-            d.qpos[self.leg_qpos],
-            d.qvel[self.leg_dof],
-            d.qvel[self.wheel_dof],
-            prev_action,
-            [d.qpos[2]],
-            self.wheel_contact_forces(),
+        R = self._base_rot()
+        return np.concatenate([
+            R.T @ _DOWN,             # gravity
+            R.T @ d.qvel[0:3],       # lin_vel
+            d.qvel[3:6],             # ang_vel
+            d.qpos[self.leg_qpos],   # dof_pos
+            d.qvel[self.leg_dof],    # dof_vel
+            d.qvel[self.wheel_dof],  # wheel_vel
+            prev_action,             # prev_action
+            [d.qpos[2]],             # height
+            self._wheel_forces,      # contact_force
         ]).astype(np.float64)
 
-        # Add observation noise (if rng available, use it - but we don't have rng here)
-        # The noise will be added externally during rollout
-        return obs
-
     def add_observation_noise(self, obs, rng):
-        """Add parameterized additive noise to observation: n ~ U(-s, s)"""
-        # obs layout: gravity(3), lin_vel(3), ang_vel(3), dof_pos(6), dof_vel(6), wheel_vel(2), prev_action(8), height(1), contact_forces(2) = 34
-        noisy_obs = obs.copy()
+        """Additive uniform noise n ~ U(-s, s) per OBS_LAYOUT block."""
+        noisy = obs.copy()
+        for sl, scale in _OBS_NOISE_SLICES:
+            noisy[sl] += rng.uniform(-scale, scale, size=sl.stop - sl.start)
+        return noisy
 
-        # Gravity noise (indices 0-2)
-        noisy_obs[0:3] += rng.uniform(-NOISE_GRAVITY, NOISE_GRAVITY, size=3)
-        # Linear velocity noise (indices 3-5)
-        noisy_obs[3:6] += rng.uniform(-NOISE_LIN_VEL, NOISE_LIN_VEL, size=3)
-        # Angular velocity noise (indices 6-8)
-        noisy_obs[6:9] += rng.uniform(-NOISE_ANG_VEL, NOISE_ANG_VEL, size=3)
-        # Dof pos noise (indices 9-14)
-        noisy_obs[9:15] += rng.uniform(-NOISE_DOF_POS, NOISE_DOF_POS, size=6)
-        # Dof vel noise (indices 15-20)
-        noisy_obs[15:21] += rng.uniform(-NOISE_DOF_VEL, NOISE_DOF_VEL, size=6)
-        # Wheel vel noise (indices 21-22) - small noise
-        noisy_obs[21:23] += rng.uniform(-0.1, 0.1, size=2)
-        # Note: prev_action (23-30), height (30), contact_forces (31-32) - no noise added
+    # ---- reward helpers ----------------------------------------------------
 
-        return noisy_obs
+    def _com_xy(self):
+        """Whole-robot center-of-mass XY."""
+        return np.asarray(self.data.subtree_com[0][:2], dtype=np.float64)
 
-    def apply_action(self, action, rng=None):
+    def _support_center_xy(self):
+        """Centroid of wheel/floor contact points (CoM XY if airborne)."""
+        if not self._wheel_contact_pts:
+            return self._com_xy()
+        return np.mean(np.stack(self._wheel_contact_pts), axis=0)
+
+    def _foot_contact_phase(self):
+        """Actual phase S_i per wheel: 0 in contact, 1 in swing."""
+        return (self._wheel_forces < CONTACT_FORCE_THRESHOLD).astype(np.float64)
+
+    @staticmethod
+    def _reference_phase(t):
+        """Reference phase C_i: 0 if sin(2*pi*t/T + theta_i) >= 0 else 1,
+        with theta = 0 (left), pi (right)."""
+        phase = 2 * math.pi * t / GAIT_PERIOD
+        return np.array([0.0 if math.sin(phase) >= 0 else 1.0,
+                         0.0 if math.sin(phase + math.pi) >= 0 else 1.0])
+
+    @classmethod
+    def _target_foot_height(cls, t):
+        """h_i = 0.5 * h_max * (1 - cos(4*pi*t/T)) * (1 - C_i)."""
+        base_h = 0.5 * (MAX_FOOT_HEIGHT * (1 - math.cos(4 * math.pi * t / GAIT_PERIOD)))
+        return base_h * (1 - cls._reference_phase(t))
+
+    def _foot_heights(self):
+        return np.array([float(self.data.xpos[b][2]) for b in self.wheel_bodies])
+
+    def _reward_term(self, name, action, prev_action):
+        """Unweighted value of one reward term (see globals.REWARD_WEIGHTS)."""
         d = self.data
-        targets = JOINT_CENTERS + JOINT_HALF_RANGES * action[:6]
+        if name == "lin_vel_tracking":
+            v_xy = math.sqrt(d.qvel[0] ** 2 + d.qvel[1] ** 2)
+            return math.exp(-4.0 * (self.v_xy_cmd ** 2 + v_xy ** 2))
+        if name == "yaw_rate_tracking":
+            return math.exp(-4.0 * (self.wz_cmd ** 2 + d.qvel[5] ** 2))
+        if name == "z_vel":
+            return d.qvel[2] ** 2
+        if name == "roll_pitch_rate":
+            return d.qvel[3] ** 2 + d.qvel[4] ** 2
+        if name == "tilt":
+            g = self.gravity_body()
+            return g[0] ** 2 + g[1] ** 2
+        if name == "height":
+            return abs(self.target_height - float(d.qpos[2]))
+        if name == "joint_acc":
+            return np.sum(d.qacc[self.leg_dof] ** 2)
+        if name == "action_rate":
+            return np.sum((action - prev_action) ** 2)
+        if name == "torque":
+            return np.sum(d.ctrl ** 2)
+        if name == "foot_height":
+            err = self._foot_heights() - self._target_foot_height(self.last_step_time)
+            return np.sum(err ** 2)
+        if name == "foot_phase":
+            S = self._foot_contact_phase()
+            C = self._reference_phase(self.last_step_time)
+            return np.sum(2.0 * (C == S) - 1.0)
+        if name == "stand_position":
+            dx = d.qpos[0:2] - self.pos_target
+            return math.exp(-10.0 * float(dx @ dx))
         q = d.qpos[self.leg_qpos]
-        qd = d.qvel[self.leg_dof]
-        d.ctrl[:6] = np.clip(LEG_KP * (targets - q) - LEG_KD * qd,
-                             -LEG_TORQUE_LIMIT, LEG_TORQUE_LIMIT)
-        d.ctrl[6:] = np.clip(action[6:] * WHEEL_TORQUE, -WHEEL_TORQUE, WHEEL_TORQUE)
-        mj.mj_step(self.model, d)
-
-        # Domain randomization: Apply random horizontal push every PUSH_INTERVAL seconds
-        sim_time = self.step_count * self.dt
-        if rng is not None and sim_time >= self.next_push_time:
-            # Apply random horizontal velocity impulse to base
-            push_angle = rng.uniform(0, 2 * math.pi)
-            push_vx = PUSH_VEL * math.cos(push_angle)
-            push_vy = PUSH_VEL * math.sin(push_angle)
-            d.qvel[0] += push_vx
-            d.qvel[1] += push_vy
-            self.next_push_time = sim_time + PUSH_INTERVAL
+        if name == "hip_roll_sym":
+            return (q[0] + q[3]) ** 2
+        if name == "hip_pitch_sym":
+            return (q[1] - q[4]) ** 2
+        if name == "knee_sym":
+            return (q[2] - q[5]) ** 2
+        if name == "wheel_sym":
+            wl, wr = d.qvel[self.wheel_dof]
+            return (wl - wr) ** 2
+        if name == "com_support":
+            before = np.linalg.norm(self.com_xy_before - self.support_center_xy_before)
+            after = np.linalg.norm(self._com_xy() - self._support_center_xy())
+            return before ** 2 - after ** 2
+        raise KeyError(f"unknown reward term {name!r}")
 
     def step_reward(self, action, prev_action):
-        d = self.data
-        # Commanded
-        v_xy_cmd = self.v_xy_cmd
-        wz_cmd = self.wz_cmd
-        # Base velocities
-        vx, vy, vz = d.qvel[0:3]
-        wx, wy, wz = d.qvel[3:6]
+        """Weighted reward for the step just taken.
 
-        # Combined linear velocity
-        v_xy = math.sqrt(vx**2 + vy**2)
-        
-        # Uprightness from projected gravity
-        gravity = self.gravity_body()
-        tilt = gravity[0]**2 + gravity[1]**2
+        Returns (total, terms) where terms maps term name -> weighted value.
+        Terms with weight 0 are skipped entirely.
+        """
+        total = 0.0
+        terms = {}
+        for name, weight in REWARD_WEIGHTS.items():
+            if weight == 0.0:
+                continue
+            value = weight * self._reward_term(name, action, prev_action)
+            terms[name] = value
+            total += value
 
-        # Height tracking
-        h = float(d.qpos[2])
-        h_target = self.target_height
+        # Carry post-step CoM/support state forward for the next com_support term
+        if REWARD_WEIGHTS.get("com_support", 0.0) != 0.0:
+            self.com_xy_before = self._com_xy()
+            self.support_center_xy_before = self._support_center_xy()
 
-        # Joint acceleration
-        joint_acc = getattr(d, "qacc", np.zeros_like(d.qvel))
-        joint_acc_penalty = np.sum(joint_acc[self.leg_dof] ** 2)
+        return float(total), terms
 
-        # Torque penalty
-        torque_norm_squared = np.sum(d.ctrl ** 2)
-        reward = 1.0
-
-        # Symmetry
-        q = d.qpos[self.leg_qpos]
-        left_hip_roll, left_hip_pitch, left_knee = q[0:3]
-        right_hip_roll, right_hip_pitch, right_knee = q[3:6]
-        wlv, wrv = (float(v) for v in d.qvel[self.wheel_dof])
-
-        # Support Polygon Reward
-        com_xy_after = self._com_xy()
-        support_center_xy_after = self._support_center_xy()
-
-        com_error_before = np.linalg.norm(
-            self.com_xy_before - self.support_center_xy_before
-        )
-        com_error_after = np.linalg.norm(
-            com_xy_after - support_center_xy_after
-        )
-
-        # Position error from target XY
-        x, y = float(d.qpos[0]), float(d.qpos[1])
-        x0, y0 = self.pos_target
-        pos_error = (x - x0)**2 + (y - y0)**2
-
-        # Foot phase reward (r_fn) and foot height tracking
-        t = self.step_count * self.dt
-        S = self._foot_contact_phase()        # actual phase (0=contact, 1=swing)
-        C = self._reference_phase(t)          # reference phase
-        # r_fn = sum_i (1 * (C_i == S_i) + (-1) * (C_i != S_i)) = sum_i (2*(C_i==S_i) - 1)
-        r_fn = np.sum(2.0 * (C == S) - 1.0)
-
-        # Foot height tracking: target height during swing, 0 during stance
-        h_target_feet = self._target_foot_height(t)
-        h_actual = self._foot_heights()
-        foot_height_error = np.sum((h_actual - h_target_feet) ** 2)
-
-        # Reward terms
-        reward = (
-            7.5 * math.exp(-4.0 * (v_xy_cmd**2 + v_xy**2)) +  # xy vel tracking (target = 0)
-            4.0 * math.exp(-4.0 * (wz_cmd**2 + wz**2)) +      # yaw rate tracking (target = 0)
-            -0.5  * (vz**2) +                                 # z velocity penalty
-            -0.06 * (wx**2 + wy**2) +                         # roll/pitch rate penalty
-            -6.0 * tilt # + 3.0 * math.exp(-12.0 * tilt) +    # tilt penalty
-            -10.0 * abs(h_target - h) +                       # height tracking
-            -2.5e-7 * joint_acc_penalty +                     # joint acceleration penalty
-            -0.01 * np.sum((action - prev_action)**2) +       # action rate penalty
-            # add Feet air time ||max(tair, tmin)|| 60f
-            -2.5e-5 * torque_norm_squared +                   # torque penalty
-            # add Feet contact force ||ffeet − fmax||2 2 -0.01
-            # add Feet distance ||pleft − pright||2 2 -100
-            # add Unbalance feet height ||hmax left − hmax right|| -60
-            # add Unbalance feet air time ||tmaxleft − tmax right|| -300
-            # add Collision ncollisin|| -30
-            # add Joint torque limitation max(τ − τlimit, 0) -0.1
-            6.0 * foot_height_error +                         # foot height tracking
-            # add Feet position (x) ||(p left x − p right x )|| -3.0
-            # add Hip Position ||qhip − q default hip || -1.5
-            2.5 * r_fn                                    # foot phase reward
-            # add Lin. velocity smooth ||v˙ t xy − v˙ t−1 xy || -0.05
-            # add Survival tsurvival -0.05
-            # add Feet Velocity r fv -0.5
-
-            # Other terms for stationary wheeled biped help
-            # 5.0 * math.exp(-10.0 * pos_error)                 # standing position error
-            # -0.25 * (left_hip_roll + right_hip_roll)**2 +     # hip roll symmetry
-            # -0.25 * (left_hip_pitch - right_hip_pitch)**2 +   # hip symmetry
-            # -0.25 * (left_knee - right_knee)**2 +             # knee symmetry
-            # -0.1 * (wlv - wrv)**2 +                               # wheel symmetry
-            # 2.0 * (com_error_before**2 - com_error_after**2) # CoM to Support Polygon Error   
-        )
-
-        # Carry the post-step values forward as the next step's "before" state
-        self.com_xy_before = com_xy_after
-        self.support_center_xy_before = support_center_xy_after
-        self.step_count += 1
-
-        return float(reward)
-    
-    def terminated(self):
-        d = self.data
-        # Check for body contact with floor (non-wheel geoms)
-        contact_terminated = False
-        if CONTACT_TERMINATION:
-            for i in range(d.ncon):
-                con = d.contact[i]
-                geom1, geom2 = con.geom1, con.geom2
-                # Check if any body geom (non-wheel) contacts the floor
-                if (geom1 in self.body_geoms and geom2 == self.floor_geom) or \
-                   (geom2 in self.body_geoms and geom1 == self.floor_geom):
-                    contact_terminated = True
-                    break
-
-        return (
-                # d.qpos[2] < FALL_HEIGHT
-                # or self.tilt_deg() > MAX_TILT_DEG
-                # or abs(d.qpos[0]) > MAX_ABS_X or
-                contact_terminated
-            )
 
 # ---------------------------------------------------------------------------
 # Networks
 # ---------------------------------------------------------------------------
 
-class PolicyNetwork(nn.Module):
-    """Tanh-squashed Gaussian policy: observation -> mean of 8 joint commands.
+def _tanh_squash(raw):
+    """tanh(raw) and the log-det-Jacobian correction sum(log(1 - tanh^2))."""
+    action = torch.tanh(raw)
+    correction = torch.log(1.0 - action.pow(2) + 1e-6).sum(-1)
+    return action, correction
 
-    Uses SAC-style tanh squashing for bounded actions with correct log-prob correction.
-    Action space: [-1, 1]^8
-    """
+
+class PolicyNetwork(nn.Module):
+    """Tanh-squashed Gaussian policy over [-1, 1]^ACTION_DIM."""
 
     INIT_LOG_STD = -1.2  # std ~= 0.30
 
@@ -443,54 +410,27 @@ class PolicyNetwork(nn.Module):
         x = torch.tanh(self.fc2(x))
         return self.mu(x)
 
-    def _tanh_squash(self, raw):
-        """Apply tanh squashing and compute log-prob correction."""
-        action = torch.tanh(raw)
-        # Log-prob correction for tanh squashing (from SAC paper)
-        # log_prob = log_prob_raw - sum(log(1 - tanh^2(raw) + eps))
-        log_prob_correction = torch.log(1.0 - action.pow(2) + 1e-6).sum(-1)
-        return action, log_prob_correction
+    def _dist(self, obs):
+        return torch.distributions.Normal(self.forward(obs), torch.exp(self.log_std))
 
     @torch.no_grad()
-    def act(self, obs, deterministic=True):
-        """Deterministic action only - returns tanh(mean)."""
-        mean = self.forward(obs)
-        if deterministic:
-            return torch.tanh(mean)
-        # Stochastic evaluation (not typically used)
-        std = torch.exp(self.log_std)
-        dist = torch.distributions.Normal(mean, std)
-        raw = dist.sample()
-        action, _ = self._tanh_squash(raw)
-        return action
+    def act(self, obs):
+        """Deterministic action tanh(mean)."""
+        return torch.tanh(self.forward(obs))
 
     def sample(self, obs):
-        """Sample action from policy for training - returns (action, raw, log_prob, entropy).
-
-        Uses tanh-squashed Gaussian with correct log-prob:
-        log_prob(tanh(u)) = log_prob_normal(u) - sum(log(1 - tanh^2(u) + eps))
-
-        Returns entropy of the unsquashed Gaussian distribution (correct for PPO entropy bonus).
-        """
-        mean = self.forward(obs)
-        std = torch.exp(self.log_std)
-        dist = torch.distributions.Normal(mean, std)
+        """Sample for training. Returns (action, raw, log_prob, entropy);
+        entropy is that of the unsquashed Gaussian."""
+        dist = self._dist(obs)
         raw = dist.sample()
-        log_prob_raw = dist.log_prob(raw).sum(-1)
-        action, log_prob_correction = self._tanh_squash(raw)
-        log_prob = log_prob_raw - log_prob_correction
-        entropy = dist.entropy().sum(-1)  # Correct entropy of the Gaussian
-        return action, raw, log_prob, entropy
+        action, correction = _tanh_squash(raw)
+        log_prob = dist.log_prob(raw).sum(-1) - correction
+        return action, raw, log_prob, dist.entropy().sum(-1)
 
     def log_prob(self, obs, raw_actions):
-        """Compute log-prob of given raw actions (for PPO update)."""
-        mean = self.forward(obs)
-        std = torch.exp(self.log_std)
-        dist = torch.distributions.Normal(mean, std)
-        log_prob_raw = dist.log_prob(raw_actions).sum(-1)
-        action = torch.tanh(raw_actions)
-        log_prob_correction = torch.log(1.0 - action.pow(2) + 1e-6).sum(-1)
-        return log_prob_raw - log_prob_correction
+        """Log-prob of previously sampled raw (pre-tanh) actions."""
+        _, correction = _tanh_squash(raw_actions)
+        return self._dist(obs).log_prob(raw_actions).sum(-1) - correction
 
 
 class ValueNetwork(nn.Module):
@@ -528,4 +468,3 @@ class RunningNorm:
 
     def normalize(self, x):
         return (x - self.mean) / self.std
-

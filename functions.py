@@ -1,134 +1,122 @@
+"""Run directory, logging, and checkpoint I/O."""
 import datetime
 import os
 import sys
-import mujoco as mj
+
+import numpy as np
 import torch
 
-from globals import LOG_BUFFER, SCENE_PATH
+from classes import PolicyNetwork, RunningNorm
+from globals import WEIGHTS_DIR
 
-# ---------------------------------------------------------------------------
-# Logging / run directory
-# ---------------------------------------------------------------------------
+BEST_CHECKPOINT_NAME = "training_current_best.pt"
+
+
+def _timestamp(now=None):
+    """Human-readable timestamp, e.g. 'nov29_6.42pm'."""
+    now = now or datetime.datetime.now()
+    month = now.strftime("%b").lower()
+    day = now.strftime("%d").lstrip("0")
+    hour = now.strftime("%I").lstrip("0")
+    return f"{month}{day}_{hour}.{now.strftime('%M')}{now.strftime('%p').lower()}"
+
 
 def _console_safe(text):
-    """Encode text for the console, replacing chars the console can't show."""
+    """Replace characters the console encoding can't display."""
+    enc = getattr(sys.stdout, "encoding", None) or "utf-8"
     try:
-        text.encode(sys.stdout.encoding or "utf-8", errors="strict")
+        text.encode(enc)
         return text
-    except (UnicodeEncodeError, LookupError, AttributeError):
-        return text.encode(sys.stdout.encoding or "utf-8",
-                          errors="replace").decode(sys.stdout.encoding or "utf-8")
+    except (UnicodeEncodeError, LookupError):
+        return text.encode(enc, errors="replace").decode(enc)
 
-
-def log_print(*args, **kwargs):
-    """Print to stdout and append to the run log buffer."""
-    safe_args = [_console_safe(str(a)) for a in args]
-    print(*safe_args, **kwargs)
-    msg = " ".join(str(a) for a in args)
-    LOG_BUFFER.append(msg)
-
-
-def init_run_dir():
-    """Create a timestamped run directory under weights/."""
-    global RUN_DIR
-    now = datetime.datetime.now()
-    # Format: run_nov29_6.42pm (more human-readable)
-    month = now.strftime("%b").lower()  # e.g., "nov"
-    day = now.strftime("%d").lstrip("0")  # e.g., "29"
-    hour_12 = now.strftime("%I").lstrip("0")  # e.g., "6"
-    minute = now.strftime("%M")  # e.g., "42"
-    ampm = now.strftime("%p").lower()  # e.g., "pm"
-    ts = f"{month}{day}_{hour_12}.{minute}{ampm}"
-    run_name = f"run_{ts}"
-    run_dir = os.path.join("weights", run_name)
-    os.makedirs(run_dir, exist_ok=True)
-    RUN_DIR = run_dir
-    return run_dir
-
-
-def save_run_log(it_cap):
-    """Save the accumulated log to a .txt file in RUN_DIR."""
-    if RUN_DIR is None:
-        return None
-    now = datetime.datetime.now()
-    month = now.strftime("%b").lower()
-    day = now.strftime("%d").lstrip("0")
-    hour_12 = now.strftime("%I").lstrip("0")
-    minute = now.strftime("%M")
-    ampm = now.strftime("%p").lower()
-    ts = f"{month}{day}_{hour_12}.{minute}{ampm}"
-    log_name = f"it{it_cap}_{ts}.txt"
-    log_path = os.path.join(RUN_DIR, log_name)
-    with open(log_path, "w", encoding="utf-8") as f:
-        f.write("\n".join(LOG_BUFFER))
-    return log_path
-
-def save_run_weights(policy, norm, it_cap, best_return, success=False):
-    """Save the best weights to RUN_DIR."""
-    if RUN_DIR is None:
-        return None
-    now = datetime.datetime.now()
-    month = now.strftime("%b").lower()
-    day = now.strftime("%d").lstrip("0")
-    hour_12 = now.strftime("%I").lstrip("0")
-    minute = now.strftime("%M")
-    ampm = now.strftime("%p").lower()
-    ts = f"{month}{day}_{hour_12}.{minute}{ampm}"
-    wname = f"t{it_cap}_{ts}.pt"
-    wpath = os.path.join(RUN_DIR, wname)
-    save_checkpoint(wpath, policy, norm,
-                    {"iteration": it_cap, "success": success, "best_return": best_return})
-    return wpath
 
 # ---------------------------------------------------------------------------
-# Model helpers
+# Checkpoints
 # ---------------------------------------------------------------------------
 
-def joint_qpos_adr(model, name):
-    jid = mj.mj_name2id(model, mj.mjtObj.mjOBJ_JOINT, name)
-    if jid < 0:
-        raise ValueError(f"joint {name!r} not found in {SCENE_PATH}")
-    return int(model.jnt_qposadr[jid])
-
-
-def joint_dof_adr(model, name):
-    jid = mj.mj_name2id(model, mj.mjtObj.mjOBJ_JOINT, name)
-    if jid < 0:
-        raise ValueError(f"joint {name!r} not found in {SCENE_PATH}")
-    return int(model.jnt_dofadr[jid])
-
-# ---------------------------------------------------------------------------
-# Checkpointing
-# ---------------------------------------------------------------------------
-
-def save_checkpoint(path, policy, norm, metadata):
-    torch.save({
+def save_checkpoint(path, policy, norm, metadata, value_net=None,
+                    policy_opt=None, value_opt=None):
+    data = {
         "policy": policy.state_dict(),
         "obs_mean": norm.mean.tolist(),
         "obs_m2": norm.m2.tolist(),
         "obs_count": float(norm.count),
-        "metadata": str(metadata),
-    }, path)
+        "metadata": dict(metadata),
+    }
+    if value_net is not None:
+        data["value"] = value_net.state_dict()
+    if policy_opt is not None:
+        data["policy_opt"] = policy_opt.state_dict()
+    if value_opt is not None:
+        data["value_opt"] = value_opt.state_dict()
+    torch.save(data, path)
 
 
-def save_current_checkpoint(policy, norm, it, best_return, success=False):
-    """Save the current best checkpoint into the run directory.
+def load_checkpoint(path, device="cpu"):
+    """Load a checkpoint.
 
-    Named: training_current.pt (always overwrites with latest best)
+    Returns (policy, norm, extras) where extras is the raw dict, so callers can
+    restore the optional "value", "policy_opt" and "value_opt" entries (absent
+    in checkpoints written before they were saved).
     """
-    if RUN_DIR is None:
-        return None
-    wname = "training_current_best.pt"
-    wpath = os.path.join(RUN_DIR, wname)
-    save_checkpoint(wpath, policy, norm,
-                    {"iteration": it, "success": success, "best_return": best_return})
-    return wpath
+    data = torch.load(path, map_location=device, weights_only=True)
+    policy = PolicyNetwork().to(device)
+    policy.load_state_dict(data["policy"])
+    norm = RunningNorm()
+    norm.count = float(data.get("obs_count", 1.0))
+    norm.mean = np.asarray(data["obs_mean"], dtype=np.float64)
+    norm.m2 = np.asarray(data["obs_m2"], dtype=np.float64)
+    return policy, norm, data
 
 
-def _delta_str(curr, prev):
-    """Return a signed delta string with up/down arrow."""
-    if prev is None:
-        return "    --"
-    d = curr - prev
-    arrow = "▲" if d > 0 else ("▼" if d < 0 else "–")
-    return f"{d:+.2f} {arrow}"
+# ---------------------------------------------------------------------------
+# Run logger
+# ---------------------------------------------------------------------------
+
+class RunLogger:
+    """Owns one training run's directory and log lines."""
+
+    def __init__(self, run_dir):
+        self.run_dir = run_dir
+        self.lines = []
+
+    @classmethod
+    def create(cls, root=WEIGHTS_DIR):
+        """Create weights/run_<timestamp>[_N]/ (never reuses an existing dir)."""
+        base = os.path.join(root, f"run_{_timestamp()}")
+        run_dir, n = base, 2
+        while os.path.exists(run_dir):
+            run_dir, n = f"{base}_{n}", n + 1
+        os.makedirs(run_dir)
+        return cls(run_dir)
+
+    def path(self, name):
+        return os.path.join(self.run_dir, name)
+
+    def log(self, *args):
+        msg = " ".join(str(a) for a in args)
+        print(_console_safe(msg), flush=True)
+        self.lines.append(msg)
+
+    def save_log(self, it):
+        """Write the accumulated log to it<it>_<timestamp>.txt."""
+        path = self.path(f"it{it}_{_timestamp()}.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(self.lines))
+        return path
+
+    def save_weights(self, agent, it, best_return, success=False):
+        """Snapshot weights to t<it>_<timestamp>.pt, plus a log snapshot."""
+        path = self.path(f"t{it}_{_timestamp()}.pt")
+        agent.save(path, {"iteration": it, "success": success,
+                          "best_return": best_return})
+        self.save_log(it)
+        return path
+
+    def save_best(self, agent, it, best_return, success=False):
+        """Overwrite training_current_best.pt."""
+        path = self.path(BEST_CHECKPOINT_NAME)
+        agent.save(path, {"iteration": it, "success": success,
+                          "best_return": best_return})
+        return path
