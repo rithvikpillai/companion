@@ -149,7 +149,8 @@ VALUE_LR = 0.001
 ENTROPY_COEF = 0.01
 EPOCHS = 5
 MINIBATCH = 512
-ROLLOUT_STEPS = 2048
+ROLLOUT_STEPS = 2048         # transitions per update, summed over environments
+N_ENVS = 16                  # environments stepped together (ROLLOUT_STEPS / N_ENVS per env)
 MAX_GRAD_NORM = 0.5
 
 # Evaluation / saving

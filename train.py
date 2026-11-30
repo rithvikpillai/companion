@@ -1,4 +1,4 @@
-"""PPO training for the wheeled-biped stand-up task.
+"""PPO training for the wheeled biped: rise from the fold, stand, drive.
 
   python train.py [--iters N] [--load CKPT] [--seed S]   train headless
   python train.py --view_train [--iters N] [--load CKPT]  train with live viewer
@@ -36,6 +36,8 @@ from globals import (
     LAMBDA,
     MAX_GRAD_NORM,
     MINIBATCH,
+    N_ENVS,
+    OBS_DIM,
     POLICY_LR,
     ROLLOUT_STEPS,
     SAVE_EVERY,
@@ -46,9 +48,9 @@ from globals import (
     VALUE_LR,
 )
 
-# CPU on purpose: rollouts run one observation at a time, so a GPU only adds
-# a host<->device copy per step, and the 64-unit MLPs are too small to benefit
-# from it in the update either.
+# CPU on purpose: rollouts run one small batch (N_ENVS observations) per
+# step, so a GPU only adds host<->device copies, and the 64-unit MLPs are too
+# small to benefit from it in the update either.
 device = torch.device("cpu")
 
 
@@ -56,14 +58,24 @@ device = torch.device("cpu")
 # Data containers
 # ---------------------------------------------------------------------------
 
-class Transition(NamedTuple):
-    obs: torch.Tensor         # normalized observation
-    raw_action: torch.Tensor  # pre-tanh action sample
+class RolloutBatch(NamedTuple):
+    """Time-major rollout from several environments: fields are [T, N, ...]."""
+    obs: torch.Tensor         # normalized observations
+    raw_action: torch.Tensor  # pre-tanh action samples
     log_prob: torch.Tensor
-    reward: float
-    done: bool                # episode terminated (failure)
-    truncated: bool           # episode hit the time limit
-    next_obs: torch.Tensor
+    reward: torch.Tensor
+    done: torch.Tensor        # 1 where the episode terminated (failure)
+    truncated: torch.Tensor   # 1 where the episode hit the time limit
+    next_obs: torch.Tensor    # normalized observation after the step
+
+
+@dataclass
+class FinishedEpisode:
+    """Summary of a training episode, reported by the collector."""
+    pose: str
+    ret: float
+    seconds: float
+    rise_time: Optional[float]
 
 
 @dataclass
@@ -126,80 +138,111 @@ def to_tensor(norm, obs):
 # Rollouts
 # ---------------------------------------------------------------------------
 
-class RolloutCollector:
-    """Collects training transitions from one persistent environment.
+class VecCollector:
+    """Collects training data from several persistent environments at once.
 
-    The episode in progress carries over between batches, so no simulation
-    is thrown away and the policy also sees late-episode states. Episodes
-    reset only when they terminate or reach the time limit.
+    Each step runs the policy once on the batch of all environments'
+    observations, then steps each environment. Episodes in progress carry
+    over between batches; an environment resets (sampling its own start pose)
+    only when its episode terminates or reaches the time limit.
     """
 
-    def __init__(self, robot, agent, rng, viewer=None):
-        self.robot, self.agent, self.rng, self.viewer = robot, agent, rng, viewer
-        self.finished = []  # (return, seconds) of episodes completed since last pop
-        self._start_episode()
+    def __init__(self, robots, agent, rng, viewer=None):
+        self.robots, self.agent, self.rng, self.viewer = list(robots), agent, rng, viewer
+        n = len(self.robots)
+        self.ep_rngs = [None] * n
+        self.prev_action = np.zeros((n, ACTION_DIM))
+        self.ep_return = np.zeros(n)
+        self.obs = np.zeros((n, OBS_DIM))  # current raw (noisy) observations
+        self.finished = []                 # FinishedEpisode since last pop
+        for i in range(n):
+            self._start_episode(i)
 
-    def _start_episode(self):
-        self.ep_rng = np.random.default_rng(int(self.rng.integers(1 << 30)))
-        self.robot.reset(self.ep_rng, joint_noise=TRAIN_JOINT_NOISE,
-                         vel_noise=TRAIN_VEL_NOISE)
-        self.prev_action = np.zeros(ACTION_DIM)
-        self.ep_return = 0.0
-        self.obs = self._observe(self.prev_action)
+    @property
+    def n_envs(self):
+        return len(self.robots)
 
-    def _observe(self, prev_action):
-        return self.robot.add_observation_noise(self.robot.observe(prev_action),
-                                                self.ep_rng)
+    def _start_episode(self, i):
+        self.ep_rngs[i] = np.random.default_rng(int(self.rng.integers(1 << 30)))
+        self.robots[i].reset(self.ep_rngs[i], joint_noise=TRAIN_JOINT_NOISE,
+                             vel_noise=TRAIN_VEL_NOISE)
+        self.prev_action[i] = 0.0
+        self.ep_return[i] = 0.0
+        self.obs[i] = self._observe(i, self.prev_action[i])
+
+    def _observe(self, i, prev_action):
+        robot = self.robots[i]
+        return robot.add_observation_noise(robot.observe(prev_action), self.ep_rngs[i])
 
     def collect(self, n_steps=ROLLOUT_STEPS):
-        """Return n_steps Transitions, or None if the viewer was closed."""
-        robot, policy, norm = self.robot, self.agent.policy, self.agent.norm
-        transitions = []
-        while len(transitions) < n_steps:
+        """Return a RolloutBatch of n_steps transitions in total (shape
+        [n_steps / n_envs, n_envs]), or None if the viewer was closed."""
+        n = self.n_envs
+        if n_steps % n:
+            raise ValueError(f"n_steps={n_steps} must be a multiple of n_envs={n}")
+        T = n_steps // n
+        policy, norm = self.agent.policy, self.agent.norm
+        obs_buf = torch.empty(T, n, OBS_DIM)
+        next_buf = torch.empty(T, n, OBS_DIM)
+        raw_buf = torch.empty(T, n, ACTION_DIM)
+        logp_buf = torch.empty(T, n)
+        rew = np.zeros((T, n), dtype=np.float32)
+        done = np.zeros((T, n), dtype=np.float32)
+        trunc = np.zeros((T, n), dtype=np.float32)
+        next_raw = np.empty_like(self.obs)
+
+        for t in range(T):
             if self.viewer is not None and not self.viewer.is_running():
                 return None
-            # Normalize with stats from before this observation, then update
-            obs_t = to_tensor(norm, self.obs)
-            norm.update(self.obs)
+            # Normalize with stats from before these observations, then update
+            obs_t = torch.from_numpy(norm.normalize(self.obs)).float()
+            norm.update_batch(self.obs)
             with torch.no_grad():  # don't build a graph during collection
-                action_t, raw_t, log_prob_t, _ = policy.sample(obs_t)
-            action = action_t.squeeze(0).cpu().numpy()
+                action_t, raw_t, logp_t, _ = policy.sample(obs_t)
+            actions = action_t.numpy()
 
-            robot.apply_action(action, self.ep_rng)
-            reward, _terms = robot.step_reward(action, self.prev_action)
-            done = robot.terminated()
-            truncated = not done and robot.step_count >= robot.episode_steps
-            if done:
-                reward -= FALL_PENALTY
-            self.ep_return += reward
+            for i, robot in enumerate(self.robots):
+                a = actions[i]
+                robot.apply_action(a, self.ep_rngs[i])
+                r, _terms = robot.step_reward(a, self.prev_action[i])
+                d = robot.terminated()
+                tr = not d and robot.step_count >= robot.episode_steps
+                if d:
+                    r -= FALL_PENALTY
+                self.ep_return[i] += r
+                rew[t, i], done[t, i], trunc[t, i] = r, d, tr
+                next_raw[i] = self._observe(i, a)
+                if d or tr:
+                    self.finished.append(FinishedEpisode(
+                        robot.reset_pose, float(self.ep_return[i]), robot.time,
+                        robot.rise_time))
+                    self._start_episode(i)
+                else:
+                    self.obs[i] = next_raw[i]
+                    self.prev_action[i] = a
 
-            next_obs = self._observe(action)
-            transitions.append(Transition(
-                obs_t.squeeze(0), raw_t.squeeze(0), log_prob_t.squeeze(0),
-                reward, done, truncated,
-                to_tensor(norm, next_obs).squeeze(0)))
+            obs_buf[t], raw_buf[t], logp_buf[t] = obs_t, raw_t, logp_t
+            next_buf[t] = torch.from_numpy(norm.normalize(next_raw)).float()
             if self.viewer is not None:
-                self.viewer.sync()
+                self.viewer.sync()  # the viewer shows environment 0
 
-            if done or truncated:
-                self.finished.append((self.ep_return, robot.time))
-                self._start_episode()
-            else:
-                self.obs, self.prev_action = next_obs, action
-        return transitions
+        return RolloutBatch(obs_buf, raw_buf, logp_buf, torch.from_numpy(rew),
+                            torch.from_numpy(done), torch.from_numpy(trunc), next_buf)
 
     def pop_finished(self):
         finished, self.finished = self.finished, []
         return finished
 
     def sim_seconds(self):
-        """Simulated seconds stepped so far by this collector's robot."""
-        return self.robot.total_steps * self.robot.dt
+        """Simulated seconds stepped so far, summed over environments."""
+        return sum(r.total_steps * r.dt for r in self.robots)
 
 
-def make_collector(agent, rng, robot=None, viewer=None):
-    """Training collector on `robot` (a new RobotModel if None)."""
-    return RolloutCollector(robot or RobotModel(), agent, rng, viewer)
+def make_collector(agent, rng, robot=None, viewer=None, n_envs=N_ENVS):
+    """Training collector over n_envs environments. `robot`, if given, is
+    used as environment 0 (the one a viewer shows)."""
+    robots = [robot or RobotModel()] + [RobotModel() for _ in range(n_envs - 1)]
+    return VecCollector(robots, agent, rng, viewer)
 
 
 def run_eval_episode(robot, agent, rng, pose):
@@ -245,18 +288,18 @@ def run_eval_episode(robot, agent, rng, pose):
 # ---------------------------------------------------------------------------
 
 def compute_gae(rewards, values, next_values, episode_ends):
-    """Generalized advantage estimation over a flat batch that may contain
-    several episodes back to back.
+    """Generalized advantage estimation along the time axis (dim 0).
 
-    next_values must already be zeroed where the episode terminated (but not
+    Inputs are [T] or [T, N] (N environments, each its own time series).
+    next_values must already be zeroed where an episode terminated (but not
     where it was truncated, so truncation still bootstraps). episode_ends is
     1 where an episode ended for either reason; accumulation stops there so
     advantage never leaks from one episode into the previous one.
     Returns (advantages, returns).
     """
     advantages = torch.zeros_like(rewards)
-    last_adv = 0.0
-    for t in reversed(range(len(rewards))):
+    last_adv = torch.zeros_like(rewards[0])
+    for t in reversed(range(rewards.shape[0])):
         nonterminal = 1.0 - episode_ends[t]
         delta = rewards[t] + GAMMA * next_values[t] - values[t]
         last_adv = delta + GAMMA * LAMBDA * nonterminal * last_adv
@@ -264,42 +307,39 @@ def compute_gae(rewards, values, next_values, episode_ends):
     return advantages, advantages + values
 
 
-def ppo_update(transitions, agent):
-    """One PPO update on a batch. Returns (policy_loss, value_loss) of the
-    last minibatch."""
+def ppo_update(batch, agent):
+    """One PPO update on a RolloutBatch. Returns (policy_loss, value_loss)
+    of the last minibatch."""
     policy, value_net = agent.policy, agent.value_net
-    batch = Transition(*zip(*transitions))
-    obs = torch.stack(batch.obs).to(device)
-    raw_actions = torch.stack(batch.raw_action).to(device)
-    log_probs_old = torch.stack(batch.log_prob).to(device)
-    next_obs = torch.stack(batch.next_obs).to(device)
-    rewards = torch.tensor(batch.reward, dtype=torch.float32, device=device)
-    dones = torch.tensor(batch.done, dtype=torch.float32, device=device)
-    truncated = torch.tensor(batch.truncated, dtype=torch.float32, device=device)
+    T, N = batch.reward.shape
+    obs = batch.obs.reshape(T * N, -1).to(device)
+    next_obs = batch.next_obs.reshape(T * N, -1).to(device)
 
     with torch.no_grad():
-        values = value_net(obs)
+        values = value_net(obs).reshape(T, N)
         # Bootstrap through truncation; zero the next value on termination
-        next_values = torch.where(dones.bool(), torch.zeros_like(rewards),
-                                  value_net(next_obs))
-        episode_ends = torch.clamp(dones + truncated, max=1.0)
-        advantages, returns = compute_gae(rewards, values, next_values, episode_ends)
+        next_values = value_net(next_obs).reshape(T, N) * (1.0 - batch.done)
+        episode_ends = torch.clamp(batch.done + batch.truncated, max=1.0)
+        advantages, returns = compute_gae(batch.reward, values, next_values,
+                                          episode_ends)
+    advantages = advantages.reshape(-1)
+    returns = returns.reshape(-1)
     advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+    raw_actions = batch.raw_action.reshape(T * N, -1).to(device)
+    log_probs_old = batch.log_prob.reshape(-1).to(device)
 
-    n = len(transitions)
+    n = T * N
     policy_loss = value_loss = torch.tensor(0.0)
     for _epoch in range(EPOCHS):
         perm = torch.randperm(n, device=device)
         for start in range(0, n, MINIBATCH):
             idx = perm[start:start + MINIBATCH]
-            obs_b = obs[idx].detach()
-            adv_b = advantages[idx].detach()
-            ret_b = returns[idx].detach()
+            obs_b, adv_b, ret_b = obs[idx], advantages[idx], returns[idx]
 
             # Policy: clipped surrogate + entropy bonus
-            log_probs, entropies = policy.evaluate(obs_b, raw_actions[idx].detach())
+            log_probs, entropies = policy.evaluate(obs_b, raw_actions[idx])
             entropy = entropies.mean()
-            ratio = torch.exp(log_probs - log_probs_old[idx].detach())
+            ratio = torch.exp(log_probs - log_probs_old[idx])
             surr1 = ratio * adv_b
             surr2 = torch.clamp(ratio, 1.0 - CLIP_EPS, 1.0 + CLIP_EPS) * adv_b
             policy_loss = -torch.min(surr1, surr2).mean() - ENTROPY_COEF * entropy
@@ -374,7 +414,8 @@ class EvalTracker:
     """Formats eval log lines and records history for debug.csv / plots."""
 
     COLUMNS = ["It", "Eval", "Best", "Reward", "Survival", "Elapsed", "Delta",
-               "SimSpeed", "TrainEpLen", "TrainEps", "RiseRate", "RiseTime"]
+               "SimSpeed", "TrainEpLen", "TrainEps", "RiseRate", "RiseTime",
+               "TrainRiseRate"]
 
     def __init__(self, logger, robots):
         """robots: every RobotModel that steps physics (for SimSpeed)."""
@@ -386,7 +427,7 @@ class EvalTracker:
         self.rows = []
 
     def record(self, it, result, best_return, train_episodes):
-        """train_episodes: (return, seconds) of training episodes finished
+        """train_episodes: FinishedEpisode list of training episodes finished
         since the previous record."""
         elapsed = time.time() - self.start
         delta = elapsed - self.last_elapsed
@@ -397,8 +438,11 @@ class EvalTracker:
         self.last_sim_steps = sim_steps
         sim_speed = sim_seconds / delta if delta > 0 else 0.0
         n_train = len(train_episodes)
-        train_len = (float(np.mean([s for _, s in train_episodes]))
+        train_len = (float(np.mean([ep.seconds for ep in train_episodes]))
                      if train_episodes else float("nan"))
+        train_folds = [ep for ep in train_episodes if ep.pose == "fold"]
+        train_rise = (sum(ep.rise_time is not None for ep in train_folds) / len(train_folds)
+                      if train_folds else float("nan"))
 
         self.logger.log(
             f"Iter {it:3d} | "
@@ -406,7 +450,7 @@ class EvalTracker:
             f"Reward {result.per_step_reward:7.2f} | "
             f"Survival {result.mean_survived:5.2f}s | "
             f"Rise {result.rise_rate:4.0%} {result.mean_rise_time:4.2f}s | "
-            f"TrainEp {train_len:5.2f}s (n={n_train}) | "
+            f"TrainEp {train_len:5.2f}s (n={n_train}, rise {train_rise:4.0%}) | "
             f"Elapsed {elapsed:6.1f}s | "
             f"Delta {delta:5.1f}s | "
             f"SimSpeed {sim_speed:5.1f}x")
@@ -415,7 +459,8 @@ class EvalTracker:
 
         self.rows.append([it, result.mean_return, best_return, result.per_step_reward,
                           result.mean_survived, elapsed, delta, sim_speed,
-                          train_len, n_train, result.rise_rate, result.mean_rise_time])
+                          train_len, n_train, result.rise_rate, result.mean_rise_time,
+                          train_rise])
         with open(self.logger.path("debug.csv"), "w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
             writer.writerow(self.COLUMNS)
@@ -484,12 +529,13 @@ def train(max_iters, checkpoint_path=None, seed=0, show_viewer=False):
 
     logger = RunLogger.create()
     logger.log(f"training PPO{' with live view' if show_viewer else ''}: "
-               f"rollout={ROLLOUT_STEPS} steps, episode={EPISODE_SECONDS:.1f}s, "
+               f"rollout={ROLLOUT_STEPS} steps over {N_ENVS} envs, "
+               f"episode={EPISODE_SECONDS:.1f}s, "
                f"max {max_iters} iterations, device={device}, run dir {logger.run_dir}")
 
     viewer_ctx = open_viewer(robot) if show_viewer else contextlib.nullcontext()
     with viewer_ctx as viewer:
-        collector = RolloutCollector(robot, agent, rng, viewer)
+        collector = make_collector(agent, rng, robot=robot, viewer=viewer)
         return _train_loop(collector, agent, logger, max_iters)
 
 
@@ -497,16 +543,16 @@ def _train_loop(collector, agent, logger, max_iters):
     # Separate model for evaluation so eval resets don't clobber the
     # collector's in-progress training episode.
     eval_robot = RobotModel()
-    tracker = EvalTracker(logger, [collector.robot, eval_robot])
+    tracker = EvalTracker(logger, collector.robots + [eval_robot])
     best_return = -float("inf")
     iters_done = 0
 
     for it in range(max_iters):
-        transitions = collector.collect()
-        if transitions is None:
+        batch = collector.collect()
+        if batch is None:
             logger.log(f"viewer closed at iteration {it}")
             break
-        ppo_update(transitions, agent)
+        ppo_update(batch, agent)
         iters_done = it + 1
 
         if it % EVAL_EVERY == 0:

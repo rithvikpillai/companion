@@ -607,6 +607,19 @@ class RunningNorm:
         self.mean += delta / self.count
         self.m2 += delta * (x - self.mean)
 
+    def update_batch(self, x):
+        """Merge a batch x[N, dim] (Chan et al.'s parallel Welford update);
+        equivalent to N calls to update()."""
+        x = np.asarray(x, dtype=np.float64)
+        n_b = x.shape[0]
+        mean_b = x.mean(axis=0)
+        m2_b = ((x - mean_b) ** 2).sum(axis=0)
+        total = self.count + n_b
+        delta = mean_b - self.mean
+        self.mean = self.mean + delta * (n_b / total)
+        self.m2 = self.m2 + m2_b + delta ** 2 * (self.count * n_b / total)
+        self.count = total
+
     @property
     def std(self):
         return np.sqrt(self.m2 / self.count) + 1e-6
