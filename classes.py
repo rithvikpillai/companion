@@ -125,6 +125,8 @@ class RobotModel:
         self.original_friction = m.geom_friction[self.floor_geom].copy()
         self.original_body_mass = m.body_mass.copy()
 
+        self.total_steps = 0  # physics steps since construction (never reset)
+
         # Per-episode state (set in reset)
         self.step_count = 0
         self.last_step_time = 0.0
@@ -202,6 +204,7 @@ class RobotModel:
 
         self.last_step_time = t
         self.step_count += 1
+        self.total_steps += 1
 
     def terminated(self):
         d = self.data

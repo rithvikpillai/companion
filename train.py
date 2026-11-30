@@ -356,9 +356,11 @@ class EvalTracker:
     COLUMNS = ["It", "Eval", "Best", "Reward", "Survival", "Elapsed", "Delta",
                "SimSpeed", "TrainEpLen", "TrainEps"]
 
-    def __init__(self, logger, dt):
+    def __init__(self, logger, robots):
+        """robots: every RobotModel that steps physics (for SimSpeed)."""
         self.logger = logger
-        self.dt = dt
+        self.robots = robots
+        self.last_sim_steps = 0
         self.start = time.time()
         self.last_elapsed = 0.0
         self.rows = []
@@ -369,7 +371,10 @@ class EvalTracker:
         elapsed = time.time() - self.start
         delta = elapsed - self.last_elapsed
         self.last_elapsed = elapsed
-        sim_seconds = EVAL_EVERY * ROLLOUT_STEPS * self.dt
+        # Simulated seconds (training + eval) per wall-clock second
+        sim_steps = sum(r.total_steps for r in self.robots)
+        sim_seconds = (sim_steps - self.last_sim_steps) * self.robots[0].dt
+        self.last_sim_steps = sim_steps
         sim_speed = sim_seconds / delta if delta > 0 else 0.0
         n_train = len(train_episodes)
         train_len = (float(np.mean([s for _, s in train_episodes]))
@@ -471,7 +476,7 @@ def _train_loop(collector, agent, logger, max_iters):
     # Separate model for evaluation so eval resets don't clobber the
     # collector's in-progress training episode.
     eval_robot = RobotModel()
-    tracker = EvalTracker(logger, eval_robot.dt)
+    tracker = EvalTracker(logger, [collector.robot, eval_robot])
     best_return = -float("inf")
     iters_done = 0
 
