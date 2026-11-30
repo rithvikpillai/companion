@@ -281,7 +281,6 @@ def ppo_update(transitions, agent):
             obs_b = obs[idx].detach()
             adv_b = advantages[idx].detach()
             ret_b = returns[idx].detach()
-            values_b = values[idx].detach()
 
             # Policy: clipped surrogate + entropy bonus
             log_probs, entropies = policy.evaluate(obs_b, raw_actions[idx].detach())
@@ -295,12 +294,9 @@ def ppo_update(transitions, agent):
             torch.nn.utils.clip_grad_norm_(policy.parameters(), MAX_GRAD_NORM)
             agent.policy_opt.step()
 
-            # Value: clipped value loss
-            value_pred = value_net(obs_b)
-            value_pred_clipped = values_b + torch.clamp(
-                value_pred - values_b, -CLIP_EPS, CLIP_EPS)
-            value_loss = torch.max(F.mse_loss(value_pred, ret_b),
-                                   F.mse_loss(value_pred_clipped, ret_b))
+            # Value: plain MSE to the GAE returns. (PPO-style value clipping
+            # with CLIP_EPS=0.2 is far too tight for unnormalized returns.)
+            value_loss = F.mse_loss(value_net(obs_b), ret_b)
             agent.value_opt.zero_grad()
             value_loss.backward()
             torch.nn.utils.clip_grad_norm_(value_net.parameters(), MAX_GRAD_NORM)
