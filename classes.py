@@ -427,10 +427,13 @@ class PolicyNetwork(nn.Module):
         log_prob = dist.log_prob(raw).sum(-1) - correction
         return action, raw, log_prob, dist.entropy().sum(-1)
 
-    def log_prob(self, obs, raw_actions):
-        """Log-prob of previously sampled raw (pre-tanh) actions."""
+    def evaluate(self, obs, raw_actions):
+        """(log_prob, entropy) of previously sampled raw (pre-tanh) actions
+        under the current parameters; both carry gradients for the update."""
+        dist = self._dist(obs)
         _, correction = _tanh_squash(raw_actions)
-        return self._dist(obs).log_prob(raw_actions).sum(-1) - correction
+        log_prob = dist.log_prob(raw_actions).sum(-1) - correction
+        return log_prob, dist.entropy().sum(-1)
 
 
 class ValueNetwork(nn.Module):

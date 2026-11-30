@@ -59,7 +59,6 @@ class Transition(NamedTuple):
     obs: torch.Tensor         # normalized observation
     raw_action: torch.Tensor  # pre-tanh action sample
     log_prob: torch.Tensor
-    entropy: torch.Tensor
     reward: float
     done: bool                # episode terminated (failure)
     truncated: bool           # episode hit the time limit
@@ -160,7 +159,7 @@ class RolloutCollector:
             obs_t = to_tensor(norm, self.obs)
             norm.update(self.obs)
             with torch.no_grad():  # don't build a graph during collection
-                action_t, raw_t, log_prob_t, entropy_t = policy.sample(obs_t)
+                action_t, raw_t, log_prob_t, _ = policy.sample(obs_t)
             action = action_t.squeeze(0).cpu().numpy()
 
             robot.apply_action(action, self.ep_rng)
@@ -174,7 +173,7 @@ class RolloutCollector:
             next_obs = self._observe(action)
             transitions.append(Transition(
                 obs_t.squeeze(0), raw_t.squeeze(0), log_prob_t.squeeze(0),
-                entropy_t.squeeze(0), reward, done, truncated,
+                reward, done, truncated,
                 to_tensor(norm, next_obs).squeeze(0)))
             if self.viewer is not None:
                 self.viewer.sync()
@@ -259,7 +258,6 @@ def ppo_update(transitions, agent):
     obs = torch.stack(batch.obs).to(device)
     raw_actions = torch.stack(batch.raw_action).to(device)
     log_probs_old = torch.stack(batch.log_prob).to(device)
-    entropies_old = torch.stack(batch.entropy).to(device)
     next_obs = torch.stack(batch.next_obs).to(device)
     rewards = torch.tensor(batch.reward, dtype=torch.float32, device=device)
     dones = torch.tensor(batch.done, dtype=torch.float32, device=device)
@@ -286,8 +284,8 @@ def ppo_update(transitions, agent):
             values_b = values[idx].detach()
 
             # Policy: clipped surrogate + entropy bonus
-            log_probs = policy.log_prob(obs_b, raw_actions[idx].detach())
-            entropy = entropies_old[idx].detach().mean()
+            log_probs, entropies = policy.evaluate(obs_b, raw_actions[idx].detach())
+            entropy = entropies.mean()
             ratio = torch.exp(log_probs - log_probs_old[idx].detach())
             surr1 = ratio * adv_b
             surr2 = torch.clamp(ratio, 1.0 - CLIP_EPS, 1.0 + CLIP_EPS) * adv_b
