@@ -210,9 +210,9 @@ class RobotModel:
         d = self.data
         return bool(
             (CONTACT_TERMINATION and self._body_contact)
-            or (HEIGHT_TERMINATION and d.qpos[2] < FALL_HEIGHT)
-            or (TILT_TERMINATION and self.tilt_deg() > MAX_TILT_DEG)
-            or (DRIFT_TERMINATION and self.drift() > MAX_DRIFT)
+            # or (HEIGHT_TERMINATION and d.qpos[2] < FALL_HEIGHT)
+            # or (TILT_TERMINATION and self.tilt_deg() > MAX_TILT_DEG)
+            # or (DRIFT_TERMINATION and self.drift() > MAX_DRIFT)
         )
 
     # ---- sensing -----------------------------------------------------------

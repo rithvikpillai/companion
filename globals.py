@@ -115,8 +115,8 @@ REWARD_WEIGHTS = {
     "joint_acc":        -2.5e-7,  # sum(qacc_legs^2)
     "action_rate":      -0.01,    # sum((a - a_prev)^2)
     "torque":           -2.5e-5,  # sum(ctrl^2)
-    "foot_height":      -6.0,     # sum((h_feet - h_target_feet)^2)
-    "foot_phase":        2.5,     # sum_i (+1 if C_i == S_i else -1)
+    "foot_height":       0.0,     # sum((h_feet - h_target_feet)^2)
+    "foot_phase":        0.0,     # sum_i (+1 if C_i == S_i else -1)
     # Disabled terms for a stationary wheeled biped
     "stand_position":    0.0,     # exp(-10 |p_xy - p_target|^2)
     "hip_roll_sym":      0.0,     # (q_lhr + q_rhr)^2
@@ -137,7 +137,7 @@ VALUE_LR = 0.001
 ENTROPY_COEF = 0.01
 EPOCHS = 5
 MINIBATCH = 512
-ROLLOUT_STEPS = 2048
+ROLLOUT_STEPS = 8192
 MAX_GRAD_NORM = 0.5
 
 # Evaluation / saving
