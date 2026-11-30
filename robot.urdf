@@ -1,4 +1,12 @@
 <?xml version="1.0"?>
+<!--
+  URDF of the companion wheeled biped, kept in sync with scene.xml (the MuJoCo
+  model the trainer loads). tests/test_model.py checks that masses, inertias,
+  joint axes/ranges and link offsets match. Edit both files together.
+
+  Joint ranges are symmetric about 0 (0 = straight leg). Torque limits
+  (effort) are placeholders until the motors are chosen.
+-->
 <robot name="companion_biped">
   <mujoco>
     <compiler discardvisual="false" fusestatic="false"/>
@@ -9,6 +17,7 @@
   <material name="leg"><color rgba="0.70 0.73 0.75 1"/></material>
   <material name="rubber"><color rgba="0.08 0.08 0.09 1"/></material>
 
+  <!-- Base: 0.28 x 0.36 x 0.20 m box, 4 kg -->
   <link name="base">
     <inertial>
       <mass value="4"/>
@@ -18,6 +27,7 @@
     <collision><geometry><box size="0.28 0.36 0.20"/></geometry></collision>
   </link>
 
+  <!-- ===================== Left leg ===================== -->
   <link name="left_hip">
     <inertial><mass value="0.3"/><inertia ixx="0.000184" ixy="0" ixz="0" iyy="0.000154" iyz="0" izz="0.000154"/></inertial>
     <visual><origin rpy="0 1.57079632679 0"/><geometry><cylinder radius="0.035" length="0.05"/></geometry><material name="joint"/></visual>
@@ -25,9 +35,11 @@
   </link>
   <joint name="left_hip_roll" type="revolute">
     <parent link="base"/><child link="left_hip"/>
-    <origin xyz="0 0.13 -0.07"/><axis xyz="1 0 0"/>
+    <origin xyz="0 0.22 0.04"/><axis xyz="1 0 0"/>
     <limit lower="-0.6" upper="0.6" effort="30" velocity="4"/>
+    <dynamics damping="1"/>
   </joint>
+
   <link name="left_thigh">
     <inertial><origin xyz="0 0 -0.15"/><mass value="0.7"/><inertia ixx="0.005536" ixy="0" ixz="0" iyy="0.00546" iyz="0" izz="0.000496"/></inertial>
     <visual><origin xyz="0 0 -0.15"/><geometry><box size="0.06 0.07 0.30"/></geometry><material name="leg"/></visual>
@@ -35,8 +47,10 @@
   </link>
   <joint name="left_hip_pitch" type="revolute">
     <parent link="left_hip"/><child link="left_thigh"/><axis xyz="0 1 0"/>
-    <limit lower="-1.2" upper="1.2" effort="30" velocity="4"/>
+    <limit lower="-2.6" upper="2.6" effort="30" velocity="4"/>
+    <dynamics damping="1"/>
   </joint>
+
   <link name="left_shin">
     <inertial><origin xyz="0 0 -0.15"/><mass value="0.5"/><inertia ixx="0.0039" ixy="0" ixz="0" iyy="0.003854" iyz="0" izz="0.000254"/></inertial>
     <visual><origin xyz="0 0 -0.15"/><geometry><box size="0.05 0.06 0.30"/></geometry><material name="leg"/></visual>
@@ -45,18 +59,25 @@
   <joint name="left_knee" type="revolute">
     <parent link="left_thigh"/><child link="left_shin"/>
     <origin xyz="0 0 -0.30"/><axis xyz="0 1 0"/>
-    <limit lower="-2.0" upper="0" effort="30" velocity="4"/>
+    <limit lower="-2.6" upper="2.6" effort="30" velocity="4"/>
+    <dynamics damping="1"/>
   </joint>
+
+  <!-- Wheel: r = 0.08 m, width 0.06 m, 0.3 kg, spin axis y.
+       Iyy = m r^2 / 2; Ixx = Izz = m (3 r^2 + w^2) / 12 -->
   <link name="left_wheel">
-    <inertial><mass value="0.30"/><inertia ixx="0.0000713" ixy="0" ixz="0" iyy="0.0000713" iyz="0" izz="0.00012"/></inertial>
+    <inertial><mass value="0.30"/><inertia ixx="0.00057" ixy="0" ixz="0" iyy="0.00096" iyz="0" izz="0.00057"/></inertial>
     <visual><origin rpy="1.57079632679 0 0"/><geometry><cylinder radius="0.08" length="0.06"/></geometry><material name="rubber"/></visual>
     <collision><origin rpy="1.57079632679 0 0"/><geometry><cylinder radius="0.08" length="0.06"/></geometry></collision>
   </link>
   <joint name="left_wheel" type="continuous">
-    <parent link="left_shin"/><child link="left_wheel"/><origin xyz="0 0 -0.30"/><axis xyz="0 1 0"/>
-    <limit effort="10" velocity="50"/>
+    <parent link="left_shin"/><child link="left_wheel"/>
+    <origin xyz="0 0.06 -0.30"/><axis xyz="0 1 0"/>
+    <limit effort="3" velocity="50"/>
+    <dynamics damping="0.02"/>
   </joint>
 
+  <!-- ===================== Right leg ===================== -->
   <link name="right_hip">
     <inertial><mass value="0.3"/><inertia ixx="0.000184" ixy="0" ixz="0" iyy="0.000154" iyz="0" izz="0.000154"/></inertial>
     <visual><origin rpy="0 1.57079632679 0"/><geometry><cylinder radius="0.035" length="0.05"/></geometry><material name="joint"/></visual>
@@ -64,9 +85,11 @@
   </link>
   <joint name="right_hip_roll" type="revolute">
     <parent link="base"/><child link="right_hip"/>
-    <origin xyz="0 -0.13 -0.07"/><axis xyz="1 0 0"/>
+    <origin xyz="0 -0.22 0.04"/><axis xyz="1 0 0"/>
     <limit lower="-0.6" upper="0.6" effort="30" velocity="4"/>
+    <dynamics damping="1"/>
   </joint>
+
   <link name="right_thigh">
     <inertial><origin xyz="0 0 -0.15"/><mass value="0.7"/><inertia ixx="0.005536" ixy="0" ixz="0" iyy="0.00546" iyz="0" izz="0.000496"/></inertial>
     <visual><origin xyz="0 0 -0.15"/><geometry><box size="0.06 0.07 0.30"/></geometry><material name="leg"/></visual>
@@ -74,8 +97,10 @@
   </link>
   <joint name="right_hip_pitch" type="revolute">
     <parent link="right_hip"/><child link="right_thigh"/><axis xyz="0 1 0"/>
-    <limit lower="-1.2" upper="1.2" effort="30" velocity="4"/>
+    <limit lower="-2.6" upper="2.6" effort="30" velocity="4"/>
+    <dynamics damping="1"/>
   </joint>
+
   <link name="right_shin">
     <inertial><origin xyz="0 0 -0.15"/><mass value="0.5"/><inertia ixx="0.0039" ixy="0" ixz="0" iyy="0.003854" iyz="0" izz="0.000254"/></inertial>
     <visual><origin xyz="0 0 -0.15"/><geometry><box size="0.05 0.06 0.30"/></geometry><material name="leg"/></visual>
@@ -84,15 +109,19 @@
   <joint name="right_knee" type="revolute">
     <parent link="right_thigh"/><child link="right_shin"/>
     <origin xyz="0 0 -0.30"/><axis xyz="0 1 0"/>
-    <limit lower="-2.0" upper="0" effort="30" velocity="4"/>
+    <limit lower="-2.6" upper="2.6" effort="30" velocity="4"/>
+    <dynamics damping="1"/>
   </joint>
+
   <link name="right_wheel">
-    <inertial><mass value="0.30"/><inertia ixx="0.0000713" ixy="0" ixz="0" iyy="0.0000713" iyz="0" izz="0.00012"/></inertial>
+    <inertial><mass value="0.30"/><inertia ixx="0.00057" ixy="0" ixz="0" iyy="0.00096" iyz="0" izz="0.00057"/></inertial>
     <visual><origin rpy="1.57079632679 0 0"/><geometry><cylinder radius="0.08" length="0.06"/></geometry><material name="rubber"/></visual>
     <collision><origin rpy="1.57079632679 0 0"/><geometry><cylinder radius="0.08" length="0.06"/></geometry></collision>
   </link>
   <joint name="right_wheel" type="continuous">
-    <parent link="right_shin"/><child link="right_wheel"/><origin xyz="0 0 -0.30"/><axis xyz="0 1 0"/>
-    <limit effort="10" velocity="50"/>
+    <parent link="right_shin"/><child link="right_wheel"/>
+    <origin xyz="0 -0.06 -0.30"/><axis xyz="0 1 0"/>
+    <limit effort="3" velocity="50"/>
+    <dynamics damping="0.02"/>
   </joint>
 </robot>
