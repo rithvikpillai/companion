@@ -1,0 +1,14 @@
+training PPO with live view: rollout=2048 steps, episode=20.0s, max 500 iterations
+Iter   0 | Eval       423     -- | Reward    0.50 | Best       423 | Survival  1.71s     --
+Mean Return                               423         --          423
+Best Episode Return                      4973         --         4973
+Mean Length                             854 stp        --          nan
+Episodes / Rollout                          5
+Distance                               0.27 m        --        nan m
+Avg Forward Speed                      2.40 m/s        --        nan m/s
+Survival                               1.71 s         --        nan s
+Falls                                       5
+Height (z)                            0.712         --        nan
+Avg Tilt                             49.9°        --        nan°
+Max Tilt                             60.8°
+Control Cost                         479.87         --        nan

@@ -1,0 +1,274 @@
+training PPO with live view: rollout=2048 steps, episode=20.0s, max 500 iterations
+Iter   0 | Eval      1888     -- | Reward    2.53 | Best      1888 | Survival  1.49s     --
+Mean Return                              1888         --         1888
+Best Episode Return                     17454         --        17454
+Mean Length                             746 stp        --          nan
+Episodes / Rollout                          5
+Distance                               0.31 m        --        nan m
+Avg Forward Speed                      2.03 m/s        --        nan m/s
+Survival                               1.49 s         --        nan s
+Falls                                       5
+Height (z)                            0.710         --        nan
+Avg Tilt                             39.7°        --        nan°
+Max Tilt                             60.6°
+Control Cost                         457.18         --        nan
+Iter   5 | Eval     -5464 -7351.93 ▼ | Reward   -8.10 | Best      1888 | Survival  1.35s -0.14 ▼
+Mean Return                             -5464 -7351.93 ▼         1888
+Best Episode Return                       494         --        17454
+Mean Length                             675 stp  -71.80 ▼          746
+Episodes / Rollout                          5
+Distance                               0.29 m   -0.02 ▼       0.31 m
+Avg Forward Speed                      2.06 m/s   +0.04 ▲       2.03 m/s
+Survival                               1.35 s    -0.14 ▼       1.49 s
+Falls                                       5
+Height (z)                            0.708    -0.00 ▼      0.710
+Avg Tilt                             52.2°  +12.49 ▲       39.7°
+Max Tilt                             60.6°
+Control Cost                         512.50   +55.32 ▲     457.18
+Iter  10 | Eval     -3618 +1845.61 ▲ | Reward   -7.86 | Best      1888 | Survival  0.92s -0.43 ▼
+Mean Return                             -3618 +1845.61 ▲         1888
+Best Episode Return                     -1374         --        17454
+Mean Length                             460 stp -214.40 ▼          675
+Episodes / Rollout                          5
+Distance                               0.17 m   -0.11 ▼       0.29 m
+Avg Forward Speed                      2.52 m/s   +0.46 ▲       2.06 m/s
+Survival                               0.92 s    -0.43 ▼       1.35 s
+Falls                                       5
+Height (z)                            0.703    -0.00 ▼      0.708
+Avg Tilt                             60.4°   +8.17 ▲       52.2°
+Max Tilt                             60.7°
+Control Cost                         413.10   -99.40 ▼     512.50
+Iter  15 | Eval       817 +4434.53 ▲ | Reward    1.65 | Best      1888 | Survival  0.99s +0.07 ▲
+Mean Return                               817 +4434.53 ▲         1888
+Best Episode Return                      4231         --        17454
+Mean Length                             494 stp  +34.00 ▲          460
+Episodes / Rollout                          5
+Distance                               0.17 m   -0.00 ▼       0.17 m
+Avg Forward Speed                      2.45 m/s   -0.07 ▼       2.52 m/s
+Survival                               0.99 s    +0.07 ▲       0.92 s
+Falls                                       5
+Height (z)                            0.704    +0.00 ▲      0.703
+Avg Tilt                             60.5°   +0.07 ▲       60.4°
+Max Tilt                             60.7°
+Control Cost                         425.91   +12.81 ▲     413.10
+Iter  20 | Eval      1448 +631.54 ▲ | Reward    3.04 | Best      1888 | Survival  0.95s -0.03 ▼
+Mean Return                              1448  +631.54 ▲         1888
+Best Episode Return                      4562         --        17454
+Mean Length                             477 stp  -17.20 ▼          494
+Episodes / Rollout                          5
+Distance                               0.23 m   +0.06 ▲       0.17 m
+Avg Forward Speed                      2.48 m/s   +0.03 ▲       2.45 m/s
+Survival                               0.95 s    -0.03 ▼       0.99 s
+Falls                                       5
+Height (z)                            0.706    +0.00 ▲      0.704
+Avg Tilt                             58.7°   -1.72 ▼       60.5°
+Max Tilt                             60.4°
+Control Cost                         375.79   -50.12 ▼     425.91
+Iter  25 | Eval      1877 +428.53 ▲ | Reward    3.81 | Best      1888 | Survival  0.99s +0.03 ▲
+Mean Return                              1877  +428.53 ▲         1888
+Best Episode Return                      3603         --        17454
+Mean Length                             493 stp  +16.20 ▲          477
+Episodes / Rollout                          5
+Distance                               0.16 m   -0.07 ▼       0.23 m
+Avg Forward Speed                      2.41 m/s   -0.06 ▼       2.48 m/s
+Survival                               0.99 s    +0.03 ▲       0.95 s
+Falls                                       5
+Height (z)                            0.707    +0.00 ▲      0.706
+Avg Tilt                             60.4°   +1.65 ▲       58.7°
+Max Tilt                             60.6°
+Control Cost                         495.44  +119.65 ▲     375.79
+Iter  30 | Eval      1228 -648.36 ▼ | Reward    2.68 | Best      1888 | Survival  0.92s -0.07 ▼
+Mean Return                              1228  -648.36 ▼         1888
+Best Episode Return                      2630         --        17454
+Mean Length                             458 stp  -35.60 ▼          493
+Episodes / Rollout                          5
+Distance                               0.18 m   +0.02 ▲       0.16 m
+Avg Forward Speed                      2.43 m/s   +0.02 ▲       2.41 m/s
+Survival                               0.92 s    -0.07 ▼       0.99 s
+Falls                                       5
+Height (z)                            0.706    -0.00 ▼      0.707
+Avg Tilt                             60.5°   +0.16 ▲       60.4°
+Max Tilt                             60.8°
+Control Cost                         347.73  -147.71 ▼     495.44
+Iter  35 | Eval      2975 +1746.64 ▲ | Reward    5.81 | Best      2975 | Survival  1.02s +0.11 ▲
+Mean Return                              2975 +1746.64 ▲         2975
+Best Episode Return                      4616         --        17454
+Mean Length                             512 stp  +54.00 ▲          458
+Episodes / Rollout                          5
+Distance                               0.17 m   -0.01 ▼       0.18 m
+Avg Forward Speed                      2.42 m/s   -0.01 ▼       2.43 m/s
+Survival                               1.02 s    +0.11 ▲       0.92 s
+Falls                                       5
+Height (z)                            0.709    +0.00 ▲      0.706
+Avg Tilt                             60.4°   -0.11 ▼       60.5°
+Max Tilt                             60.7°
+Control Cost                         294.81   -52.92 ▼     347.73
+Iter  40 | Eval      3337 +362.22 ▲ | Reward    6.21 | Best      3337 | Survival  1.07s +0.05 ▲
+Mean Return                              3337  +362.22 ▲         3337
+Best Episode Return                      5539         --        17454
+Mean Length                             537 stp  +25.40 ▲          512
+Episodes / Rollout                          5
+Distance                               0.17 m   -0.01 ▼       0.17 m
+Avg Forward Speed                      2.47 m/s   +0.05 ▲       2.42 m/s
+Survival                               1.07 s    +0.05 ▲       1.02 s
+Falls                                       5
+Height (z)                            0.710    +0.00 ▲      0.709
+Avg Tilt                             60.4°   -0.05 ▼       60.4°
+Max Tilt                             60.7°
+Control Cost                         325.83   +31.02 ▲     294.81
+Iter  45 | Eval      3524 +186.97 ▲ | Reward    6.36 | Best      3524 | Survival  1.11s +0.03 ▲
+Mean Return                              3524  +186.97 ▲         3524
+Best Episode Return                      5757         --        17454
+Mean Length                             554 stp  +16.80 ▲          537
+Episodes / Rollout                          5
+Distance                               0.11 m   -0.06 ▼       0.17 m
+Avg Forward Speed                      2.46 m/s   -0.01 ▼       2.47 m/s
+Survival                               1.11 s    +0.03 ▲       1.07 s
+Falls                                       5
+Height (z)                            0.709    -0.00 ▼      0.710
+Avg Tilt                             60.4°   +0.03 ▲       60.4°
+Max Tilt                             60.8°
+Control Cost                         365.00   +39.17 ▲     325.83
+Iter  50 | Eval      2178 -1346.60 ▼ | Reward    3.32 | Best      3524 | Survival  1.31s +0.20 ▲
+Mean Return                              2178 -1346.60 ▼         3524
+Best Episode Return                      5304         --        17454
+Mean Length                             656 stp +102.20 ▲          554
+Episodes / Rollout                          5
+Distance                               0.19 m   +0.08 ▲       0.11 m
+Avg Forward Speed                      2.44 m/s   -0.01 ▼       2.46 m/s
+Survival                               1.31 s    +0.20 ▲       1.11 s
+Falls                                       5
+Height (z)                            0.712    +0.00 ▲      0.709
+Avg Tilt                             60.5°   +0.08 ▲       60.4°
+Max Tilt                             60.8°
+Control Cost                         363.37    -1.63 ▼     365.00
+Iter  55 | Eval      4038 +1860.41 ▲ | Reward    6.11 | Best      4038 | Survival  1.32s +0.01 ▲
+Mean Return                              4038 +1860.41 ▲         4038
+Best Episode Return                      6110         --        17454
+Mean Length                             661 stp   +5.20 ▲          656
+Episodes / Rollout                          5
+Distance                               0.18 m   -0.02 ▼       0.19 m
+Avg Forward Speed                      2.45 m/s   +0.00 ▲       2.44 m/s
+Survival                               1.32 s    +0.01 ▲       1.31 s
+Falls                                       5
+Height (z)                            0.713    +0.00 ▲      0.712
+Avg Tilt                             60.4°   -0.15 ▼       60.5°
+Max Tilt                             60.7°
+Control Cost                         507.90  +144.53 ▲     363.37
+Iter  60 | Eval      2173 -1864.84 ▼ | Reward    3.44 | Best      4038 | Survival  1.26s -0.06 ▼
+Mean Return                              2173 -1864.84 ▼         4038
+Best Episode Return                      5910         --        17454
+Mean Length                             631 stp  -30.40 ▼          661
+Episodes / Rollout                          5
+Distance                               0.18 m   -0.00 ▼       0.18 m
+Avg Forward Speed                      2.44 m/s   -0.01 ▼       2.45 m/s
+Survival                               1.26 s    -0.06 ▼       1.32 s
+Falls                                       5
+Height (z)                            0.713    +0.00 ▲      0.713
+Avg Tilt                             60.4°   +0.08 ▲       60.4°
+Max Tilt                             60.7°
+Control Cost                         527.25   +19.35 ▲     507.90
+Iter  65 | Eval      2146 -27.48 ▼ | Reward    3.23 | Best      4038 | Survival  1.33s +0.07 ▲
+Mean Return                              2146   -27.48 ▼         4038
+Best Episode Return                      8634         --        17454
+Mean Length                             664 stp  +33.00 ▲          631
+Episodes / Rollout                          5
+Distance                               0.30 m   +0.12 ▲       0.18 m
+Avg Forward Speed                      2.12 m/s   -0.31 ▼       2.44 m/s
+Survival                               1.33 s    +0.07 ▲       1.26 s
+Falls                                       5
+Height (z)                            0.712    -0.00 ▼      0.713
+Avg Tilt                             51.4°   -8.99 ▼       60.4°
+Max Tilt                             60.5°
+Control Cost                         652.36  +125.11 ▲     527.25
+Iter  70 | Eval      4564 +2418.02 ▲ | Reward    5.69 | Best      4564 | Survival  1.60s +0.28 ▲
+Mean Return                              4564 +2418.02 ▲         4564
+Best Episode Return                     14160         --        17454
+Mean Length                             802 stp +138.20 ▲          664
+Episodes / Rollout                          5
+Distance                               0.33 m   +0.03 ▲       0.30 m
+Avg Forward Speed                      1.83 m/s   -0.29 ▼       2.12 m/s
+Survival                               1.60 s    +0.28 ▲       1.33 s
+Falls                                       5
+Height (z)                            0.716    +0.00 ▲      0.712
+Avg Tilt                             44.7°   -6.72 ▼       51.4°
+Max Tilt                             60.6°
+Control Cost                         729.31   +76.95 ▲     652.36
+Iter  75 | Eval      2882 -1681.67 ▼ | Reward    4.07 | Best      4564 | Survival  1.42s -0.19 ▼
+Mean Return                              2882 -1681.67 ▼         4564
+Best Episode Return                     10423         --        17454
+Mean Length                             708 stp  -93.60 ▼          802
+Episodes / Rollout                          5
+Distance                               0.49 m   +0.16 ▲       0.33 m
+Avg Forward Speed                      1.69 m/s   -0.14 ▼       1.83 m/s
+Survival                               1.42 s    -0.19 ▼       1.60 s
+Falls                                       5
+Height (z)                            0.716    -0.00 ▼      0.716
+Avg Tilt                             32.8°  -11.95 ▼       44.7°
+Max Tilt                             60.3°
+Control Cost                         721.80    -7.51 ▼     729.31
+Iter  80 | Eval      3315 +432.59 ▲ | Reward    4.01 | Best      4564 | Survival  1.65s +0.24 ▲
+Mean Return                              3315  +432.59 ▲         4564
+Best Episode Return                      5924         --        17454
+Mean Length                             826 stp +117.80 ▲          708
+Episodes / Rollout                          5
+Distance                               0.37 m   -0.12 ▼       0.49 m
+Avg Forward Speed                      1.73 m/s   +0.04 ▲       1.69 m/s
+Survival                               1.65 s    +0.24 ▲       1.42 s
+Falls                                       5
+Height (z)                            0.717    +0.00 ▲      0.716
+Avg Tilt                             38.7°   +5.90 ▲       32.8°
+Max Tilt                             60.8°
+Control Cost                         557.07  -164.73 ▼     721.80
+Iter  85 | Eval     -7258 -10572.87 ▼ | Reward  -11.42 | Best      4564 | Survival  1.27s -0.38 ▼
+Mean Return                             -7258 -10572.87 ▼         4564
+Best Episode Return                     10128         --        17454
+Mean Length                             636 stp -190.40 ▼          826
+Episodes / Rollout                          5
+Distance                               0.50 m   +0.13 ▲       0.37 m
+Avg Forward Speed                      1.86 m/s   +0.14 ▲       1.73 m/s
+Survival                               1.27 s    -0.38 ▼       1.65 s
+Falls                                       5
+Height (z)                            0.712    -0.01 ▼      0.717
+Avg Tilt                             31.9°   -6.74 ▼       38.7°
+Max Tilt                             59.5°
+Control Cost                         797.49  +240.42 ▲     557.07
+Iter  90 | Eval     -7845 -586.28 ▼ | Reward  -15.75 | Best      4564 | Survival  1.00s -0.28 ▼
+Mean Return                             -7845  -586.28 ▼         4564
+Best Episode Return                      3444         --        17454
+Mean Length                             498 stp -137.60 ▼          636
+Episodes / Rollout                          5
+Distance                               0.39 m   -0.11 ▼       0.50 m
+Avg Forward Speed                      2.03 m/s   +0.17 ▲       1.86 m/s
+Survival                               1.00 s    -0.28 ▼       1.27 s
+Falls                                       5
+Height (z)                            0.711    -0.00 ▼      0.712
+Avg Tilt                             46.9°  +14.98 ▲       31.9°
+Max Tilt                             60.7°
+Control Cost                         763.87   -33.62 ▼     797.49
+Iter  95 | Eval    -10963 -3117.97 ▼ | Reward  -21.03 | Best      4564 | Survival  1.04s +0.05 ▲
+Mean Return                            -10963 -3117.97 ▼         4564
+Best Episode Return                      3766         --        17454
+Mean Length                             521 stp  +23.00 ▲          498
+Episodes / Rollout                          5
+Distance                               0.33 m   -0.06 ▼       0.39 m
+Avg Forward Speed                      2.02 m/s   -0.01 ▼       2.03 m/s
+Survival                               1.04 s    +0.05 ▲       1.00 s
+Falls                                       5
+Height (z)                            0.712    +0.00 ▲      0.711
+Avg Tilt                             41.2°   -5.74 ▼       46.9°
+Max Tilt                             60.6°
+Control Cost                         773.14    +9.27 ▲     763.87
+Iter 100 | Eval     -3107 +7855.71 ▲ | Reward   -5.45 | Best      4564 | Survival  1.14s +0.10 ▲
+Mean Return                             -3107 +7855.71 ▲         4564
+Best Episode Return                       217         --        17454
+Mean Length                             570 stp  +48.40 ▲          521
+Episodes / Rollout                          5
+Distance                               0.40 m   +0.06 ▲       0.33 m
+Avg Forward Speed                      2.27 m/s   +0.24 ▲       2.02 m/s
+Survival                               1.14 s    +0.10 ▲       1.04 s
+Falls                                       5
+Height (z)                            0.710    -0.00 ▼      0.712
+Avg Tilt                             52.7°  +11.53 ▲       41.2°
+Max Tilt                             60.6°
+Control Cost                         673.14  -100.01 ▼     773.14
