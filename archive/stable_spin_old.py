@@ -85,7 +85,12 @@ def init_run_dir():
     """Create a timestamped run directory under weights/."""
     global RUN_DIR
     now = datetime.datetime.now()
-    ts = now.strftime("%m-%d-%H_%M-%S")
+    month = now.strftime("%b").lower()
+    day = now.strftime("%d").lstrip("0")
+    hour_12 = now.strftime("%I").lstrip("0")
+    minute = now.strftime("%M")
+    ampm = now.strftime("%p").lower()
+    ts = f"{month}{day}_{hour_12}.{minute}{ampm}"
     run_name = f"run_stable_spin_{ts}"
     run_dir = os.path.join("weights", run_name)
     os.makedirs(run_dir, exist_ok=True)
@@ -98,7 +103,12 @@ def save_run_log(it_cap):
     if RUN_DIR is None:
         return None
     now = datetime.datetime.now()
-    ts = now.strftime("%m-%d-%H_%M-%S")
+    month = now.strftime("%b").lower()
+    day = now.strftime("%d").lstrip("0")
+    hour_12 = now.strftime("%I").lstrip("0")
+    minute = now.strftime("%M")
+    ampm = now.strftime("%p").lower()
+    ts = f"{month}{day}_{hour_12}.{minute}{ampm}"
     log_name = f"stable_spin_it{it_cap}_{ts}.txt"
     log_path = os.path.join(RUN_DIR, log_name)
     with open(log_path, "w", encoding="utf-8") as f:
@@ -111,7 +121,12 @@ def save_run_weights(policy, norm, it_cap, best_return, success=False):
     if RUN_DIR is None:
         return None
     now = datetime.datetime.now()
-    ts = now.strftime("%m-%d-%H_%M-%S")
+    month = now.strftime("%b").lower()
+    day = now.strftime("%d").lstrip("0")
+    hour_12 = now.strftime("%I").lstrip("0")
+    minute = now.strftime("%M")
+    ampm = now.strftime("%p").lower()
+    ts = f"{month}{day}_{hour_12}.{minute}{ampm}"
     wname = f"stable_spin_it{it_cap}_{ts}.pt"
     wpath = os.path.join(RUN_DIR, wname)
     save_checkpoint(wpath, policy, norm,

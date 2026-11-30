@@ -25,6 +25,17 @@ from globals import (
     MAX_ABS_X,
     OBS_DIM,
     ACTION_DIM,
+    FRICTION_RANGE,
+    BASE_XY_RANGE,
+    ADDED_MASS_RANGE,
+    PUSH_INTERVAL,
+    PUSH_VEL,
+    NOISE_DOF_POS,
+    NOISE_DOF_VEL,
+    NOISE_LIN_VEL,
+    NOISE_ANG_VEL,
+    NOISE_GRAVITY,
+    CONTACT_TERMINATION,
 )
 
 class RobotModel:
@@ -49,6 +60,16 @@ class RobotModel:
             mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_BODY, "left_wheel"),
             mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_BODY, "right_wheel"),
         ]
+        # Get body geoms for contact termination (non-wheel body contacts)
+        self.body_geoms = []
+        for body_name in ["base", "left_thigh", "left_shin", "right_thigh", "right_shin"]:
+            bid = mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_BODY, body_name)
+            if bid >= 0:
+                # Get all geoms belonging to this body
+                for geom_id in range(self.model.ngeom):
+                    if self.model.geom_bodyid[geom_id] == bid:
+                        self.body_geoms.append(geom_id)
+
         self.total_mass = float(np.sum(self.model.body_mass))
         self.force_scale = self.total_mass * 9.81 / 2.0
         self.prev_avg_vel = 0.0
@@ -63,10 +84,44 @@ class RobotModel:
         self.max_foot_height = 0.15  # max foot height (from scene: wheel radius ~0.08 + shin 0.30)
         self.step_count = 0
 
+        # Domain randomization state
+        self.next_push_time = 0.0
+        self.current_friction = 1.0
+        self.base_mass_perturbation = 0.0
+
+        # Store original floor friction for restoration
+        self.floor_geom = mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_GEOM, "floor")
+        self.original_friction = self.model.geom_friction[self.floor_geom].copy()
+        # Original body masses
+        self.original_body_mass = self.model.body_mass.copy()
+
     def reset(self, rng=None, joint_noise=0.0, vel_noise=0.0):
-        """Reset the robot to deep crouch starting pose."""
+        """Reset the robot to deep crouch starting pose with domain randomization."""
         m, d = self.model, self.data
         mj.mj_resetData(m, d)
+
+        # Domain Randomization: Restore original friction and mass first
+        m.geom_friction[self.floor_geom] = self.original_friction.copy()
+        m.body_mass[:] = self.original_body_mass.copy()
+
+        # Randomize ground friction coefficient
+        if rng is not None:
+            self.current_friction = rng.uniform(FRICTION_RANGE[0], FRICTION_RANGE[1])
+            m.geom_friction[self.floor_geom, 0] = self.current_friction  # sliding friction
+            # Also set torsional and rolling friction proportionally
+            m.geom_friction[self.floor_geom, 1] = self.current_friction * 0.005  # torsional
+            m.geom_friction[self.floor_geom, 2] = self.current_friction * 0.0001  # rolling
+
+            # Randomize base horizontal position offset
+            d.qpos[0] += rng.uniform(-BASE_XY_RANGE, BASE_XY_RANGE)
+            d.qpos[1] += rng.uniform(-BASE_XY_RANGE, BASE_XY_RANGE)
+
+            # Randomize added mass perturbation (on base body)
+            self.base_mass_perturbation = rng.uniform(ADDED_MASS_RANGE[0], ADDED_MASS_RANGE[1])
+            base_body_id = mj.mj_name2id(m, mj.mjtObj.mjOBJ_BODY, "base")
+            if base_body_id >= 0:
+                m.body_mass[base_body_id] += self.base_mass_perturbation
+
         d.qpos[2] = START_HEIGHT  # fixed starting height
         # Set all leg joints to starting positions
         d.qpos[self.leg_qpos[0]] = 0.0  # left_hip_roll
@@ -90,6 +145,8 @@ class RobotModel:
         self.com_xy_before = self._com_xy()
         self.support_center_xy_before = self._support_center_xy()
         self.step_count = 0
+        # Reset push timer
+        self.next_push_time = 0.0
 
     def gravity_body(self):
         R = np.asarray(self.data.xmat[self.base_body]).reshape(3, 3)
@@ -178,7 +235,7 @@ class RobotModel:
         gravity = R.T @ np.array([0.0, 0.0, -1.0])
         lin_vel = R.T @ d.qvel[0:3]
         ang_vel = d.qvel[3:6]
-        return np.concatenate([
+        obs = np.concatenate([
             gravity,
             lin_vel,
             ang_vel,
@@ -190,7 +247,32 @@ class RobotModel:
             self.wheel_contact_forces(),
         ]).astype(np.float64)
 
-    def apply_action(self, action):
+        # Add observation noise (if rng available, use it - but we don't have rng here)
+        # The noise will be added externally during rollout
+        return obs
+
+    def add_observation_noise(self, obs, rng):
+        """Add parameterized additive noise to observation: n ~ U(-s, s)"""
+        # obs layout: gravity(3), lin_vel(3), ang_vel(3), dof_pos(6), dof_vel(6), wheel_vel(2), prev_action(8), height(1), contact_forces(2) = 34
+        noisy_obs = obs.copy()
+
+        # Gravity noise (indices 0-2)
+        noisy_obs[0:3] += rng.uniform(-NOISE_GRAVITY, NOISE_GRAVITY, size=3)
+        # Linear velocity noise (indices 3-5)
+        noisy_obs[3:6] += rng.uniform(-NOISE_LIN_VEL, NOISE_LIN_VEL, size=3)
+        # Angular velocity noise (indices 6-8)
+        noisy_obs[6:9] += rng.uniform(-NOISE_ANG_VEL, NOISE_ANG_VEL, size=3)
+        # Dof pos noise (indices 9-14)
+        noisy_obs[9:15] += rng.uniform(-NOISE_DOF_POS, NOISE_DOF_POS, size=6)
+        # Dof vel noise (indices 15-20)
+        noisy_obs[15:21] += rng.uniform(-NOISE_DOF_VEL, NOISE_DOF_VEL, size=6)
+        # Wheel vel noise (indices 21-22) - small noise
+        noisy_obs[21:23] += rng.uniform(-0.1, 0.1, size=2)
+        # Note: prev_action (23-30), height (30), contact_forces (31-32) - no noise added
+
+        return noisy_obs
+
+    def apply_action(self, action, rng=None):
         d = self.data
         targets = JOINT_CENTERS + JOINT_HALF_RANGES * action[:6]
         q = d.qpos[self.leg_qpos]
@@ -199,6 +281,17 @@ class RobotModel:
                              -LEG_TORQUE_LIMIT, LEG_TORQUE_LIMIT)
         d.ctrl[6:] = np.clip(action[6:] * WHEEL_TORQUE, -WHEEL_TORQUE, WHEEL_TORQUE)
         mj.mj_step(self.model, d)
+
+        # Domain randomization: Apply random horizontal push every PUSH_INTERVAL seconds
+        sim_time = self.step_count * self.dt
+        if rng is not None and sim_time >= self.next_push_time:
+            # Apply random horizontal velocity impulse to base
+            push_angle = rng.uniform(0, 2 * math.pi)
+            push_vx = PUSH_VEL * math.cos(push_angle)
+            push_vy = PUSH_VEL * math.sin(push_angle)
+            d.qvel[0] += push_vx
+            d.qvel[1] += push_vy
+            self.next_push_time = sim_time + PUSH_INTERVAL
 
     def step_reward(self, action, prev_action):
         d = self.data
@@ -288,11 +381,11 @@ class RobotModel:
             # add Survival tsurvival -0.05
             # add Feet Velocity r fv -0.5
 
-            # Other terms for wheeled biped help
-            # 5.0 * math.exp(-10.0 * pos_error)                 # 
-            # -0.25 * (left_hip_roll + right_hip_roll)**2 +     # hip roll symmetry
-            # -0.25 * (left_hip_pitch - right_hip_pitch)**2 +   # hip symmetry
-            # -0.25 * (left_knee - right_knee)**2 +             # knee symmetry
+            # Other terms for stationary wheeled biped help
+            5.0 * math.exp(-10.0 * pos_error)                 # standing position error
+            -0.25 * (left_hip_roll + right_hip_roll)**2 +     # hip roll symmetry
+            -0.25 * (left_hip_pitch - right_hip_pitch)**2 +   # hip symmetry
+            -0.25 * (left_knee - right_knee)**2 +             # knee symmetry
             -0.1 * (wlv - wrv)**2 +                               # wheel symmetry
             2.0 * (com_error_before**2 - com_error_after**2) # CoM to Support Polygon Error   
         )
@@ -306,10 +399,23 @@ class RobotModel:
     
     def terminated(self):
         d = self.data
+        # Check for body contact with floor (non-wheel geoms)
+        contact_terminated = False
+        if CONTACT_TERMINATION:
+            for i in range(d.ncon):
+                con = d.contact[i]
+                geom1, geom2 = con.geom1, con.geom2
+                # Check if any body geom (non-wheel) contacts the floor
+                if (geom1 in self.body_geoms and geom2 == self.floor_geom) or \
+                   (geom2 in self.body_geoms and geom1 == self.floor_geom):
+                    contact_terminated = True
+                    break
+
         return (
                 d.qpos[2] < FALL_HEIGHT
                 or self.tilt_deg() > MAX_TILT_DEG
                 or abs(d.qpos[0]) > MAX_ABS_X
+                or contact_terminated
             )
 
 # ---------------------------------------------------------------------------

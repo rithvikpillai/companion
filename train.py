@@ -101,6 +101,11 @@ def rollout(robot, policy, norm, rng, joint_noise=0.0, vel_noise=0.0,
 
     for _ in range(robot.episode_steps):
         obs = robot.observe(prev_action)
+
+        # Add observation noise during training (not during eval)
+        if not deterministic:
+            obs = robot.add_observation_noise(obs, rng)
+
         # Normalize first (using stats before this observation), then update
         obs_t = torch.from_numpy(norm.normalize(obs)).float().unsqueeze(0).to(device)
         if update_norm:
@@ -115,7 +120,7 @@ def rollout(robot, policy, norm, rng, joint_noise=0.0, vel_noise=0.0,
             action_t, raw_t, log_prob_t, entropy_t = policy.sample(obs_t)
             action = action_t.squeeze(0).cpu().numpy()
 
-        robot.apply_action(action)
+        robot.apply_action(action, rng)
         reward = robot.step_reward(action, prev_action)
 
         done = robot.terminated()
@@ -138,6 +143,9 @@ def rollout(robot, policy, norm, rng, joint_noise=0.0, vel_noise=0.0,
 
         if collect is not None:
             next_obs = robot.observe(action)
+            # Add noise to next_obs as well for consistency
+            if not deterministic:
+                next_obs = robot.add_observation_noise(next_obs, rng)
             next_obs_t = torch.from_numpy(norm.normalize(next_obs)).float().squeeze(0).to(device)
             collect.append((obs_t.squeeze(0), raw_t.squeeze(0),
                             log_prob_t.squeeze(0), entropy_t.squeeze(0),
@@ -156,6 +164,12 @@ def rollout(robot, policy, norm, rng, joint_noise=0.0, vel_noise=0.0,
         "max_lin_vel": max_lin_vel,
         "mean_ctrl_effort": mean_ctrl_effort / max(ctrl_effort_count, 1),
         "steps": steps,
+        # True if the episode ended due to a terminating physical contact /
+        # failure (robot.terminated()), False if it reached the time limit
+        # (truncation). Per the paper, termination = time limit reached OR
+        # physical contact/failure contact occurs, so success requires the
+        # episode to end by time limit, not by contact.
+        "terminated": done,
     }
     return total, steps * robot.dt, final, {}
 
@@ -173,7 +187,16 @@ def evaluate(robot, policy, norm):
 
 
 def is_success(results):
+    """Success means the episode ended by the time limit (truncation), not by
+    a terminating physical contact / failure contact.
+
+    Per the paper (Section 2.2.5), the termination variable dtd_tdt is triggered
+    by either time limit reached OR physical contact/failure contact occurs, so
+    a successful stand must survive the full episode without contact termination.
+    """
     for _, survived, final, _ in results:
+        if final.get("terminated", False):
+            return False
         if survived < EPISODE_SECONDS - 1e-6:
             return False
         if final["tilt"] > 15.0:
@@ -449,12 +472,14 @@ def view_train(max_iters, checkpoint_path=None):
                     if not viewer.is_running():
                         return 0
                     obs = robot.observe(prev_action)
+                    # Add observation noise
+                    obs = robot.add_observation_noise(obs, rng_ep)
                     obs_t = torch.from_numpy(norm.normalize(obs)).float().unsqueeze(0).to(device)
                     norm.update(obs)
                     action_t, raw_t, log_prob_t, entropy_t = policy.sample(obs_t)
                     action = action_t.squeeze(0).cpu().numpy()
 
-                    robot.apply_action(action)
+                    robot.apply_action(action, rng_ep)
                     reward = robot.step_reward(action, prev_action)
 
                     done = robot.terminated()
@@ -464,6 +489,7 @@ def view_train(max_iters, checkpoint_path=None):
                         reward -= FALL_PENALTY
 
                     next_obs = robot.observe(action)
+                    next_obs = robot.add_observation_noise(next_obs, rng_ep)
                     next_obs_t = torch.from_numpy(norm.normalize(next_obs)).float().squeeze(0).to(device)
                     transitions.append((obs_t.squeeze(0), raw_t.squeeze(0),
                                         log_prob_t.squeeze(0), entropy_t.squeeze(0),
@@ -581,7 +607,7 @@ def view_result(checkpoint_path):
                 obs = robot.observe(prev_action)
                 obs_t = torch.from_numpy(norm.normalize(obs)).float().unsqueeze(0).to(device)
                 action = policy.act(obs_t, deterministic=True).squeeze(0).cpu().numpy()
-                robot.apply_action(action)
+                robot.apply_action(action, rng=None)
                 prev_action = action
                 sim_time += robot.dt
                 viewer.sync()

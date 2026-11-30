@@ -56,3 +56,20 @@ ROLLOUT_STEPS = 2048
 MAX_GRAD_NORM = 0.5
 EVAL_SEEDS = (11, 22, 33, 44, 55)
 EVAL_EVERY = 5
+
+# Domain Randomization
+FRICTION_RANGE = (0.5, 1.25)           # ground friction coefficient range
+BASE_XY_RANGE = 1.0                    # base horizontal position offset range (±m)
+ADDED_MASS_RANGE = (-1.0, 1.0)         # payload mass perturbation (kg)
+PUSH_INTERVAL = 15.0                   # random horizontal push every N seconds
+PUSH_VEL = 1.0                         # push velocity magnitude (m/s)
+
+# Observation Noise (from parameters.md)
+NOISE_DOF_POS = 0.01                   # joint position sensing noise (rad)
+NOISE_DOF_VEL = 1.5                    # joint velocity sensing noise (rad/s)
+NOISE_LIN_VEL = 0.1                    # base linear velocity noise (m/s)
+NOISE_ANG_VEL = 0.2                    # base angular velocity noise (rad/s)
+NOISE_GRAVITY = 0.05                   # gravity vector noise (m/s^2)
+
+# Termination
+CONTACT_TERMINATION = True             # terminate on body contact (not wheels)
