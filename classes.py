@@ -176,7 +176,7 @@ class RobotModel:
         self.support_center_xy_before = self._support_center_xy()
         self.step_count = 0
         self.last_step_time = 0.0
-        self.next_push_time = 0.0
+        self.next_push_time = PUSH_INTERVAL  # first push after one interval
 
     def apply_action(self, action, rng=None):
         """PD leg control + wheel torque, one physics step, optional push."""
