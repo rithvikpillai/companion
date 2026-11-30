@@ -231,16 +231,20 @@ def run_eval_episode(robot, agent, rng):
 # PPO
 # ---------------------------------------------------------------------------
 
-def compute_gae(rewards, values, next_values, dones):
-    """Generalized advantage estimation over a flat batch.
+def compute_gae(rewards, values, next_values, episode_ends):
+    """Generalized advantage estimation over a flat batch that may contain
+    several episodes back to back.
 
-    next_values must already be zeroed where the episode terminated.
+    next_values must already be zeroed where the episode terminated (but not
+    where it was truncated, so truncation still bootstraps). episode_ends is
+    1 where an episode ended for either reason; accumulation stops there so
+    advantage never leaks from one episode into the previous one.
     Returns (advantages, returns).
     """
     advantages = torch.zeros_like(rewards)
     last_adv = 0.0
     for t in reversed(range(len(rewards))):
-        nonterminal = 1.0 - dones[t]
+        nonterminal = 1.0 - episode_ends[t]
         delta = rewards[t] + GAMMA * next_values[t] - values[t]
         last_adv = delta + GAMMA * LAMBDA * nonterminal * last_adv
         advantages[t] = last_adv
@@ -259,13 +263,15 @@ def ppo_update(transitions, agent):
     next_obs = torch.stack(batch.next_obs).to(device)
     rewards = torch.tensor(batch.reward, dtype=torch.float32, device=device)
     dones = torch.tensor(batch.done, dtype=torch.float32, device=device)
+    truncated = torch.tensor(batch.truncated, dtype=torch.float32, device=device)
 
     with torch.no_grad():
         values = value_net(obs)
         # Bootstrap through truncation; zero the next value on termination
         next_values = torch.where(dones.bool(), torch.zeros_like(rewards),
                                   value_net(next_obs))
-        advantages, returns = compute_gae(rewards, values, next_values, dones)
+        episode_ends = torch.clamp(dones + truncated, max=1.0)
+        advantages, returns = compute_gae(rewards, values, next_values, episode_ends)
     advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
 
     n = len(transitions)
