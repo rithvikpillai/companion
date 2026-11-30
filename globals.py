@@ -46,9 +46,6 @@ FALL_HEIGHT = 0.30
 MAX_TILT_DEG = 60.0
 MAX_DRIFT = 0.5
 
-# Success criterion (checked on every eval episode)
-SUCCESS_MAX_TILT_DEG = 15.0
-SUCCESS_MAX_DRIFT = 1.0      # horizontal distance from start position (m)
 
 # ---------------------------------------------------------------------------
 # Robot set-up
@@ -174,9 +171,40 @@ N_ENVS = 16                  # environments stepped together (ROLLOUT_STEPS / N_
 MAX_GRAD_NORM = 0.5
 
 # Evaluation / saving
-EVAL_SEEDS = (42,)
-EVAL_POSES = ("fold", "stand")  # every seed is evaluated from each pose
+EVAL_SEEDS = (42, 43, 44)    # every scenario runs once per seed
 EVAL_EVERY = 10              # evaluate every N iterations
+
+# Evaluation scenarios. Every episode must also survive the full episode.
+# "cmd" and "push" are targets, capped at the current curriculum levels (so
+# early evaluations test what training has reached). Pass conditions:
+#   rise_within    rise from the fold within this many seconds
+#   max_speed      mean horizontal speed (m/s) once settled
+#   max_mean_tilt  mean tilt (deg) once risen
+#   max_v_err      mean |v_cmd - v_fwd| (m/s) once settled
+#   max_w_err      mean |w_cmd - w_z| (rad/s) once settled
+#   settle_within  after each push, speed drops below settle_speed within (s)
+# "Settled" = at least TRACK_SETTLE_S after the command started (rising).
+_PUSHES = (5.0, 10.0, 15.0)
+EVAL_SCENARIOS = [
+    {"name": "rise", "pose": "fold", "cmd": (0.0, 0.0),
+     "rise_within": 3.0, "max_speed": 0.05},
+    {"name": "rise_drive", "pose": "fold", "cmd": (0.5, 0.0),
+     "rise_within": 3.0, "max_v_err": 0.1},
+    {"name": "stand", "pose": "stand", "cmd": (0.0, 0.0),
+     "max_speed": 0.05, "max_mean_tilt": 5.0},
+    {"name": "drive", "pose": "stand", "cmd": (0.5, 0.0), "max_v_err": 0.1},
+    {"name": "turn", "pose": "stand", "cmd": (0.0, 0.5), "max_w_err": 0.1},
+    {"name": "drive_turn", "pose": "stand", "cmd": (0.5, 0.5),
+     "max_v_err": 0.1, "max_w_err": 0.1},
+    {"name": "push_stand", "pose": "stand", "cmd": (0.0, 0.0), "push": 1.0,
+     "push_times": _PUSHES, "settle_speed": 0.1, "settle_within": 2.0},
+    {"name": "push_drive", "pose": "stand", "cmd": (0.5, 0.0), "push": 1.0,
+     "push_times": _PUSHES, "max_v_err": 0.2},
+]
+TRACK_SETTLE_S = 1.0         # tracking is judged from this long after the command starts
+SUCCESS_STREAK = 2           # all scenarios must pass this many evaluations in a row,
+SUCCESS_MIN_PUSH = 1.0       # ... with pushes trained up to at least this (m/s)
+                             # ... and the command ranges at their limits
 SAVE_EVERY = 100             # save weights + log snapshot every N iterations
 
 # ---------------------------------------------------------------------------

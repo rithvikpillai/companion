@@ -7,6 +7,7 @@
 import argparse
 import contextlib
 import csv
+import os
 import sys
 import time
 from dataclasses import dataclass, field
@@ -34,7 +35,7 @@ from globals import (
     EPOCHS,
     EVAL_EVERY,
     EVAL_JOINT_NOISE,
-    EVAL_POSES,
+    EVAL_SCENARIOS,
     EVAL_SEEDS,
     EVAL_VEL_NOISE,
     FALL_PENALTY,
@@ -53,8 +54,9 @@ from globals import (
     PUSH_PASS_RATE,
     ROLLOUT_STEPS,
     SAVE_EVERY,
-    SUCCESS_MAX_DRIFT,
-    SUCCESS_MAX_TILT_DEG,
+    SUCCESS_MIN_PUSH,
+    SUCCESS_STREAK,
+    TRACK_SETTLE_S,
     TRAIN_JOINT_NOISE,
     TRAIN_VEL_NOISE,
     VALUE_LR,
@@ -105,6 +107,14 @@ class EpisodeStats:
     mean_w_err: float = float("nan")   # mean |w_cmd - w_z| while risen
     step_events: int = 0               # wheel lift-offs >= STEP_MIN_AIR_TIME
     air_time: float = 0.0              # s, summed over those lift-offs
+    scenario: str = ""                 # evaluation scenario name
+    seed: int = 0
+    cmd: tuple = (0.0, 0.0)            # command used (after capping)
+    push: float = 0.0                  # push magnitude used (after capping)
+    mean_speed: float = float("nan")   # mean horizontal speed once settled
+    mean_tilt: float = float("nan")    # mean tilt once risen (deg)
+    settle_times: list = field(default_factory=list)  # s per push
+    passed: bool = False
 
 
 @dataclass
@@ -319,52 +329,6 @@ class CommandCurriculum:
         return f"+-{self.sampler.v_max:.1f} m/s, +-{self.sampler.w_max:.1f} rad/s"
 
 
-def run_eval_episode(robot, agent, rng, pose):
-    """One deterministic episode from `pose`: mean action, no observation
-    noise, frozen observation normalization. Returns EpisodeStats."""
-    policy, norm = agent.policy, agent.norm
-    robot.reset(rng, joint_noise=EVAL_JOINT_NOISE, vel_noise=EVAL_VEL_NOISE,
-                pose=pose)
-    prev_action = np.zeros(ACTION_DIM)
-    ret = 0.0
-    done = False
-    max_tilt = robot.tilt_deg()
-    max_drift = 0.0
-    terms_sum = {}
-    v_errs, w_errs = [], []
-
-    for _ in range(robot.episode_steps):
-        obs_t = to_tensor(norm, robot.observe(prev_action))
-        action = policy.act(obs_t).squeeze(0).cpu().numpy()
-        robot.apply_action(action, rng)
-        reward, terms = robot.step_reward(action, prev_action)
-        done = robot.terminated()
-        if done:
-            reward -= FALL_PENALTY
-        ret += reward
-
-        for name, value in terms.items():
-            terms_sum[name] = terms_sum.get(name, 0.0) + value
-        max_tilt = max(max_tilt, robot.tilt_deg())
-        max_drift = max(max_drift, robot.drift())
-        if robot.risen:
-            v_err, w_err = robot.tracking_errors()
-            v_errs.append(v_err)
-            w_errs.append(w_err)
-        prev_action = action
-        if done:
-            break
-
-    steps = robot.step_count
-    return EpisodeStats(ret=ret, steps=steps, survived=robot.time,
-                        terminated=done, max_tilt=max_tilt,
-                        max_drift=max_drift, reward_terms=terms_sum,
-                        pose=pose, rise_time=robot.rise_time,
-                        mean_v_err=float(np.mean(v_errs)) if v_errs else float("nan"),
-                        mean_w_err=float(np.mean(w_errs)) if w_errs else float("nan"),
-                        step_events=robot.step_events, air_time=robot.air_time)
-
-
 # ---------------------------------------------------------------------------
 # PPO
 # ---------------------------------------------------------------------------
@@ -442,35 +406,161 @@ def ppo_update(batch, agent):
 
 
 # ---------------------------------------------------------------------------
-# Evaluation
+# Evaluation: fixed scenarios (globals.EVAL_SCENARIOS)
 # ---------------------------------------------------------------------------
 
 @dataclass
 class EvalResult:
-    episodes: list
+    episodes: list            # EpisodeStats, one per (scenario, seed)
+    scenarios: dict           # name -> {"passed": n, "total": n, "all": bool}
     mean_return: float
     mean_survived: float
     per_step_reward: float
     per_step_terms: dict
-    success: bool
-    rise_rate: float          # fraction of fold episodes that rose
-    mean_rise_time: float     # s, over fold episodes that rose (nan if none)
+    success: bool             # every scenario passed on every seed
+    rise_rate: float          # fraction of fold-start episodes that rose
+    mean_rise_time: float     # s, over those that rose (nan if none)
+
+    def scenario_pass(self, *names):
+        return all(self.scenarios[n]["all"] for n in names if n in self.scenarios)
+
+    def survival_rate(self, *names):
+        eps = [ep for ep in self.episodes if ep.scenario in names]
+        return float(np.mean([not ep.terminated for ep in eps])) if eps else float("nan")
 
 
-def is_success(episodes):
-    """Every eval episode must reach the time limit (not end by failure)
-    while staying upright and near where it started."""
-    return all(
-        not ep.terminated
-        and ep.survived >= EPISODE_SECONDS - 1e-6
-        and ep.max_tilt <= SUCCESS_MAX_TILT_DEG
-        and ep.max_drift <= SUCCESS_MAX_DRIFT
-        for ep in episodes)
+def _capped(value, cap):
+    """Scenario target value, capped at the current curriculum level."""
+    return float(np.sign(value) * min(abs(value), cap))
 
 
-def evaluate(robot, agent):
-    episodes = [run_eval_episode(robot, agent, np.random.default_rng(seed), pose)
-                for seed in EVAL_SEEDS for pose in EVAL_POSES]
+def scenario_specs(sampler, pushes):
+    """(scenario, seed, command, push magnitude) for every evaluation run.
+    Commands and pushes are capped at the current curriculum levels, so a
+    scenario never tests beyond what training has reached; the stopping rule
+    additionally requires the curricula to be at their limits."""
+    specs = []
+    for sc in EVAL_SCENARIOS:
+        v, w = sc.get("cmd", (0.0, 0.0))
+        cmd = (_capped(v, sampler.v_max), _capped(w, sampler.w_max))
+        push = _capped(sc.get("push", 0.0), pushes.max_vel)
+        for seed in EVAL_SEEDS:
+            specs.append((sc, seed, cmd, push))
+    return specs
+
+
+def _settle_times(push_times, times, speeds, threshold):
+    """For each push: seconds until horizontal speed first drops below
+    `threshold` (inf if it never does)."""
+    times, speeds = np.asarray(times), np.asarray(speeds)
+    out = []
+    for tp in push_times:
+        idx = np.nonzero((times > tp) & (speeds < threshold))[0]
+        out.append(float(times[idx[0]] - tp) if len(idx) else float("inf"))
+    return out
+
+
+def scenario_passed(sc, ep):
+    """Whether one episode meets its scenario's pass conditions."""
+    if ep.terminated or ep.survived < EPISODE_SECONDS - 1e-6:
+        return False
+    if "rise_within" in sc and (ep.rise_time is None or ep.rise_time > sc["rise_within"]):
+        return False
+    checks = (("max_speed", ep.mean_speed), ("max_mean_tilt", ep.mean_tilt),
+              ("max_v_err", ep.mean_v_err), ("max_w_err", ep.mean_w_err))
+    for key, value in checks:
+        if key in sc and not value <= sc[key]:  # nan fails
+            return False
+    if "settle_within" in sc and any(t > sc["settle_within"] for t in ep.settle_times):
+        return False
+    return True
+
+
+def run_eval_batch(robots, agent, specs):
+    """Run every spec on its own robot, all in lockstep with one batched,
+    deterministic policy call per step (mean action, no observation noise,
+    frozen normalization). Returns EpisodeStats in spec order."""
+    policy, norm = agent.policy, agent.norm
+    states = []
+    for robot, (sc, seed, cmd, push) in zip(robots, specs):
+        rng = np.random.default_rng(seed)
+        robot.fixed_cmd = cmd
+        robot.fixed_pushes = [(t, push) for t in sc.get("push_times", ())]  # [] = none
+        robot.reset(rng, joint_noise=EVAL_JOINT_NOISE, vel_noise=EVAL_VEL_NOISE,
+                    pose=sc["pose"])
+        states.append({"rng": rng, "prev": np.zeros(ACTION_DIM), "ret": 0.0,
+                       "done": False, "terms": {}, "max_tilt": robot.tilt_deg(),
+                       "max_drift": 0.0, "times": [], "speeds": [], "tilts": [],
+                       "v_errs": [], "w_errs": []})
+
+    active = list(range(len(specs)))
+    while active:
+        obs = np.stack([robots[i].observe(states[i]["prev"]) for i in active])
+        actions = policy.act(torch.from_numpy(norm.normalize(obs)).float()).numpy()
+        still = []
+        for k, i in enumerate(active):
+            robot, st, a = robots[i], states[i], actions[k]
+            robot.apply_action(a, st["rng"])
+            reward, terms = robot.step_reward(a, st["prev"])
+            done = robot.terminated()
+            if done:
+                reward -= FALL_PENALTY
+            st["ret"] += reward
+            for name, value in terms.items():
+                st["terms"][name] = st["terms"].get(name, 0.0) + value
+            st["max_tilt"] = max(st["max_tilt"], robot.tilt_deg())
+            st["max_drift"] = max(st["max_drift"], robot.drift())
+            if robot.risen:
+                st["times"].append(robot.time)
+                st["speeds"].append(float(np.linalg.norm(robot.data.qvel[0:2])))
+                st["tilts"].append(robot.tilt_deg())
+                # Tracking is judged once the command has had time to take effect
+                cmd_start = robot.rise_time or 0.0
+                if robot.time - cmd_start >= TRACK_SETTLE_S:
+                    v_err, w_err = robot.tracking_errors()
+                    st["v_errs"].append(v_err)
+                    st["w_errs"].append(w_err)
+            st["prev"] = a
+            if done or robot.step_count >= robot.episode_steps:
+                st["done"] = done
+            else:
+                still.append(i)
+        active = still
+
+    episodes = []
+    for robot, st, (sc, seed, cmd, push) in zip(robots, states, specs):
+        mean = (lambda xs: float(np.mean(xs)) if xs else float("nan"))
+        late = [s for t, s in zip(st["times"], st["speeds"])
+                if t - (robot.rise_time or 0.0) >= TRACK_SETTLE_S]
+        ep = EpisodeStats(
+            ret=st["ret"], steps=robot.step_count, survived=robot.time,
+            terminated=st["done"], max_tilt=st["max_tilt"], max_drift=st["max_drift"],
+            reward_terms=st["terms"], pose=sc["pose"], rise_time=robot.rise_time,
+            mean_v_err=mean(st["v_errs"]), mean_w_err=mean(st["w_errs"]),
+            step_events=robot.step_events, air_time=robot.air_time,
+            scenario=sc["name"], seed=seed, cmd=cmd, push=push,
+            mean_speed=mean(late), mean_tilt=mean(st["tilts"]),
+            settle_times=_settle_times(robot.push_times, st["times"], st["speeds"],
+                                       sc.get("settle_speed", 0.1)))
+        ep.passed = scenario_passed(sc, ep)
+        episodes.append(ep)
+    return episodes
+
+
+def evaluate(robots, agent, sampler, pushes):
+    """Run all evaluation scenarios. `robots` must hold at least
+    len(EVAL_SCENARIOS) * len(EVAL_SEEDS) RobotModels."""
+    specs = scenario_specs(sampler, pushes)
+    episodes = run_eval_batch(robots[:len(specs)], agent, specs)
+
+    scenarios = {}
+    for ep in episodes:
+        s = scenarios.setdefault(ep.scenario, {"passed": 0, "total": 0})
+        s["passed"] += ep.passed
+        s["total"] += 1
+    for s in scenarios.values():
+        s["all"] = s["passed"] == s["total"]
+
     folds = [ep for ep in episodes if ep.pose == "fold"]
     rise_times = [ep.rise_time for ep in folds if ep.rise_time is not None]
     total_steps = sum(ep.steps for ep in episodes)
@@ -482,14 +572,19 @@ def evaluate(robot, agent):
             terms[name] = terms.get(name, 0.0) + value
     return EvalResult(
         episodes=episodes,
+        scenarios=scenarios,
         mean_return=mean_return,
         mean_survived=float(np.mean([ep.survived for ep in episodes])),
         per_step_reward=mean_return / mean_len if mean_len else 0.0,
         per_step_terms={k: v / max(total_steps, 1) for k, v in terms.items()},
-        success=is_success(episodes),
+        success=all(s["all"] for s in scenarios.values()),
         rise_rate=len(rise_times) / len(folds) if folds else float("nan"),
         mean_rise_time=float(np.mean(rise_times)) if rise_times else float("nan"),
     )
+
+
+def make_eval_robots():
+    return [RobotModel() for _ in range(len(EVAL_SCENARIOS) * len(EVAL_SEEDS))]
 
 
 class EvalTracker:
@@ -536,8 +631,11 @@ class EvalTracker:
             f"Elapsed {elapsed:6.1f}s | "
             f"Delta {delta:5.1f}s | "
             f"SimSpeed {sim_speed:5.1f}x")
+        self.logger.log("    scenarios: " + " | ".join(
+            f"{name} {s['passed']}/{s['total']}" for name, s in result.scenarios.items()))
         self.logger.log("    terms/step: " + " | ".join(
             f"{name} {value:+.3f}" for name, value in result.per_step_terms.items()))
+        self._write_scenarios(it, result)
 
         self.rows.append([it, result.mean_return, best_return, result.per_step_reward,
                           result.mean_survived, elapsed, delta, sim_speed,
@@ -547,6 +645,27 @@ class EvalTracker:
             writer = csv.writer(f)
             writer.writerow(self.COLUMNS)
             writer.writerows(self.rows)
+
+    SCENARIO_COLUMNS = ["It", "Scenario", "Seed", "Passed", "Survived", "RiseTime",
+                        "MeanSpeed", "MeanVErr", "MeanWErr", "MeanTilt", "MaxSettle",
+                        "StepEvents", "CmdV", "CmdW", "Push"]
+
+    def _write_scenarios(self, it, result):
+        """Append one row per evaluation episode to eval_scenarios.csv."""
+        path = self.logger.path("eval_scenarios.csv")
+        new = not os.path.exists(path)
+        with open(path, "a", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            if new:
+                writer.writerow(self.SCENARIO_COLUMNS)
+            for ep in result.episodes:
+                writer.writerow([
+                    it, ep.scenario, ep.seed, int(ep.passed), round(ep.survived, 3),
+                    "" if ep.rise_time is None else round(ep.rise_time, 3),
+                    round(ep.mean_speed, 4), round(ep.mean_v_err, 4),
+                    round(ep.mean_w_err, 4), round(ep.mean_tilt, 2),
+                    round(max(ep.settle_times), 3) if ep.settle_times else "",
+                    ep.step_events, ep.cmd[0], ep.cmd[1], ep.push])
 
     def save_plots(self):
         if not self.rows:
@@ -622,15 +741,16 @@ def train(max_iters, checkpoint_path=None, seed=0, show_viewer=False):
 
 
 def _train_loop(collector, agent, logger, max_iters):
-    # Separate model for evaluation so eval resets don't clobber the
-    # collector's in-progress training episode.
-    eval_robot = RobotModel()
-    tracker = EvalTracker(logger, collector.robots + [eval_robot])
-    curriculum = CommandCurriculum(collector.command_sampler)
-    push_curriculum = PushCurriculum(collector.push_schedule, collector.robots)
-    eval_robot.push_schedule = collector.push_schedule  # eval at the current push level
+    # Separate models for evaluation, so eval resets don't clobber the
+    # collector's in-progress training episodes.
+    eval_robots = make_eval_robots()
+    tracker = EvalTracker(logger, collector.robots + eval_robots)
+    sampler, pushes = collector.command_sampler, collector.push_schedule
+    curriculum = CommandCurriculum(sampler)
+    push_curriculum = PushCurriculum(pushes, collector.robots)
     best_return = -float("inf")
     iters_done = 0
+    streak = 0
 
     for it in range(max_iters):
         batch = collector.collect()
@@ -641,23 +761,28 @@ def _train_loop(collector, agent, logger, max_iters):
         iters_done = it + 1
 
         if it % EVAL_EVERY == 0:
-            result = evaluate(eval_robot, agent)
+            at_limits = (sampler.v_max >= CMD_V_MAX_LIMIT - 1e-9
+                         and sampler.w_max >= CMD_W_MAX_LIMIT - 1e-9
+                         and pushes.max_vel >= SUCCESS_MIN_PUSH - 1e-9)
+            result = evaluate(eval_robots, agent, sampler, pushes)
             if result.mean_return > best_return:
                 best_return = result.mean_return
                 logger.save_best(agent, it, best_return)
             tracker.record(it, result, best_return, collector.pop_finished())
-            # Interim curriculum signal until the eval scenarios (step 5):
-            # every eval episode survived the full episode.
-            survived = [not ep.terminated for ep in result.episodes]
-            curriculum.update(all(survived))
-            push_curriculum.update(float(np.mean(survived)))
+
+            # Curricula: commands widen when driving/turning pass; pushes
+            # strengthen with push-scenario survival.
+            curriculum.update(result.scenario_pass("drive", "turn", "drive_turn"))
+            push_curriculum.update(result.survival_rate("push_stand", "push_drive"))
             logger.log(f"    curriculum: commands {curriculum.describe()}, "
                        f"{push_curriculum.describe()}; eval stepping events "
                        f"{sum(ep.step_events for ep in result.episodes)}")
 
-            if result.success:
-                logger.log(f"SUCCESS at iteration {it}: the policy survives the full "
-                           f"{EPISODE_SECONDS:.1f}s episode in all eval runs.")
+            streak = streak + 1 if (result.success and at_limits) else 0
+            if streak >= SUCCESS_STREAK:
+                logger.log(f"SUCCESS at iteration {it}: every scenario passed "
+                           f"{SUCCESS_STREAK} evaluations in a row at full command "
+                           f"ranges and pushes >= {SUCCESS_MIN_PUSH} m/s.")
                 logger.save_best(agent, it, best_return, success=True)
                 logger.save_weights(agent, it, best_return, success=True)
                 tracker.save_plots()

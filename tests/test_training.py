@@ -208,3 +208,61 @@ def test_checkpoint_fingerprint_roundtrip_and_rejection(tmp_path, agent):
     _torch.save(data, bad)
     with pytest.raises(IncompatibleCheckpoint, match="no model fingerprint"):
         load_checkpoint(bad)
+
+
+# ---------------------------------------------------------------------------
+# Evaluation scenarios (step 5)
+# ---------------------------------------------------------------------------
+
+def test_settle_times():
+    times = [0.1 * i for i in range(1, 31)]
+    speeds = [1.0 if 1.0 < t < 1.75 else 0.05 for t in times]
+    out = train._settle_times([1.0, 2.5], times, speeds, threshold=0.1)
+    assert out[0] == pytest.approx(0.8, abs=1e-9)   # first t > 1.0 with speed < 0.1
+    assert out[1] == pytest.approx(0.1, abs=1e-9)
+    assert train._settle_times([5.0], times, speeds, 0.1) == [float("inf")]
+
+
+def _ep(**kw):
+    from globals import EPISODE_SECONDS
+    base = dict(ret=0.0, steps=1, survived=EPISODE_SECONDS, terminated=False,
+                max_tilt=1.0, max_drift=0.0)
+    base.update(kw)
+    return train.EpisodeStats(**base)
+
+
+def test_scenario_pass_rules():
+    sc = {"rise_within": 3.0, "max_v_err": 0.1, "settle_within": 2.0}
+    assert train.scenario_passed(sc, _ep(rise_time=2.0, mean_v_err=0.05, settle_times=[1.0]))
+    assert not train.scenario_passed(sc, _ep(rise_time=None, mean_v_err=0.05))
+    assert not train.scenario_passed(sc, _ep(rise_time=4.0, mean_v_err=0.05))
+    assert not train.scenario_passed(sc, _ep(rise_time=2.0, mean_v_err=float("nan")))
+    assert not train.scenario_passed(sc, _ep(rise_time=2.0, mean_v_err=0.05,
+                                             settle_times=[float("inf")]))
+    assert not train.scenario_passed({}, _ep(terminated=True))
+
+
+def test_scenario_targets_capped_at_curriculum():
+    from classes import CommandSampler, PushSchedule
+    from globals import EVAL_SCENARIOS, EVAL_SEEDS
+    specs = train.scenario_specs(CommandSampler(0.3, 0.2), PushSchedule(0.4))
+    assert len(specs) == len(EVAL_SCENARIOS) * len(EVAL_SEEDS)
+    for sc, _seed, cmd, push in specs:
+        assert abs(cmd[0]) <= 0.3 and abs(cmd[1]) <= 0.2 and push <= 0.4
+    by_name = {sc["name"]: (cmd, push) for sc, _s, cmd, push in specs}
+    assert by_name["drive"][0] == (0.3, 0.0)
+    assert by_name["push_stand"][1] == 0.4
+    full = train.scenario_specs(CommandSampler(1.0, 1.0), PushSchedule(1.5))
+    assert {sc["name"]: cmd for sc, _s, cmd, _p in full}["drive"] == (0.5, 0.0)
+
+
+def test_evaluate_runs_every_scenario(agent):
+    from classes import CommandSampler, PushSchedule
+    from globals import EVAL_SCENARIOS, EVAL_SEEDS
+    result = train.evaluate(train.make_eval_robots(), agent,
+                            CommandSampler(), PushSchedule())
+    assert set(result.scenarios) == {sc["name"] for sc in EVAL_SCENARIOS}
+    assert all(s["total"] == len(EVAL_SEEDS) for s in result.scenarios.values())
+    assert len(result.episodes) == len(EVAL_SCENARIOS) * len(EVAL_SEEDS)
+    folds = [ep for ep in result.episodes if ep.pose == "fold"]
+    assert folds and all(ep.scenario in ("rise", "rise_drive") for ep in folds)
