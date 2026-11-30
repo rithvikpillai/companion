@@ -45,7 +45,10 @@ from globals import (
     VALUE_LR,
 )
 
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+# CPU on purpose: rollouts run one observation at a time, so a GPU only adds
+# a host<->device copy per step, and the 64-unit MLPs are too small to benefit
+# from it in the update either.
+device = torch.device("cpu")
 
 
 # ---------------------------------------------------------------------------
@@ -155,7 +158,8 @@ def rollout(robot, agent, rng, joint_noise=0.0, vel_noise=0.0, collect=None,
         if deterministic:
             action = policy.act(obs_t).squeeze(0).cpu().numpy()
         else:
-            action_t, raw_t, log_prob_t, entropy_t = policy.sample(obs_t)
+            with torch.no_grad():  # don't build a graph during collection
+                action_t, raw_t, log_prob_t, entropy_t = policy.sample(obs_t)
             action = action_t.squeeze(0).cpu().numpy()
 
         robot.apply_action(action, rng)
