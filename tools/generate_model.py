@@ -11,14 +11,15 @@ body with the ankle and foot replaced by a wheel:
           -> hip roll joint (axis x)
              -> hip yaw motor below it (axis z)
                 -> hip yaw joint (axis z): spins the whole leg
-                   -> thigh (exterior plane) with the knee motor at its end
+                   -> thigh with the knee motor at its end
                       -> knee joint (axis y)
-                         -> shin (offset to the INTERIOR side of the thigh)
-                            -> wheel (on the EXTERIOR side, outboard of the thigh)
+                         -> shin (offset to the EXTERIOR side of the thigh)
+                            -> wheel (on the INTERIOR side of the shin)
 
 Thigh and shin sit side by side, so the knee can fold far past where in-line
-links would collide; the wheel is outboard of the thigh so it can tuck in
-next to it. All joint ranges are symmetric about 0 (0 = straight leg).
+links would collide. The wheel is on the inside of the shin and, folded,
+tucks in on the inside of the thigh. The sides are set by shin_side and
+wheel_side. All joint ranges are symmetric about 0 (0 = straight leg).
 
 Edit PARAMS and re-run; tests/test_model.py checks the result.
 """
@@ -36,7 +37,7 @@ PARAMS = {
     "pelvis_radius": 0.05,             # transverse cylinder holding the hip pitch motors
     "pelvis_z": 0.0,                   # its axis height above the torso centre
     "pelvis_mass": 0.6,
-    "hip_y": 0.215,                    # hip pitch joint: at the pelvis cylinder's end
+    "hip_y": 0.23,                     # hip pitch joint: at the pelvis cylinder's end
     # Hip roll motor (axis x), outboard of the hip pitch joint
     "roll_offset_y": 0.055,            # thigh plane = hip_y + roll_offset_y
     "roll_radius": 0.05, "roll_half_len": 0.05, "roll_mass": 0.25,
@@ -49,14 +50,15 @@ PARAMS = {
     "thigh_top_gap": 0.03,             # box starts this far below the yaw joint
     "thigh_mass": 0.45,
     "knee_radius": 0.045, "knee_half_len": 0.03, "knee_mass": 0.15,
-    # Shin: interior side of the thigh
-    "shin_offset_y": 0.055,            # shin plane = thigh plane - shin_offset_y
+    # Shin: beside the thigh (shin_side +1 = exterior, -1 = interior)
+    "shin_side": +1,
+    "shin_offset_y": 0.055,            # |shin plane - thigh plane|
     "shin_len": 0.30,
     "shin_half": (0.025, 0.025),
     "shin_mass": 0.5,
-    # Wheel: exterior side, outboard of the thigh
-    "wheel_offset_y": 0.14,            # wheel plane = shin plane + wheel_offset_y
-                                       # (clears the hip roll motor in the fold)
+    # Wheel: beside the shin (wheel_side -1 = interior, +1 = exterior)
+    "wheel_side": -1,
+    "wheel_offset_y": 0.12,            # |wheel plane - shin plane|
     "wheel_radius": 0.08, "wheel_half_width": 0.03, "wheel_mass": 0.3,
     # Joints (symmetric ranges about 0 = straight leg)
     "range": {"hip_pitch": 2.9, "hip_roll": 0.6, "hip_yaw": 0.8, "knee": 2.9},
@@ -133,7 +135,7 @@ def leg_bodies(p, side):
                 ],
                 "child": {
                     "name": f"{name}_shin",
-                    "pos": (0, -s * p["shin_offset_y"], -p["thigh_len"]),
+                    "pos": (0, s * p["shin_side"] * p["shin_offset_y"], -p["thigh_len"]),
                     "joint": (f"{name}_knee", "0 1 0", "knee"),
                     "geoms": [dict(name=f"{name}_shin_geom", type="box",
                                    size=(*p["shin_half"], p["shin_len"] / 2),
@@ -141,7 +143,7 @@ def leg_bodies(p, side):
                                    group="shin", rgba=COLORS["dark"])],
                     "child": {
                         "name": f"{name}_wheel",
-                        "pos": (0, s * p["wheel_offset_y"], -p["shin_len"]),
+                        "pos": (0, s * p["wheel_side"] * p["wheel_offset_y"], -p["shin_len"]),
                         "joint": (f"{name}_wheel", "0 1 0", "wheel"),
                         "geoms": [dict(name=f"{name}_wheel_geom", type="cylinder",
                                        size=(p["wheel_radius"], p["wheel_half_width"]),

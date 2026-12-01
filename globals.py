@@ -13,9 +13,10 @@ WEIGHTS_DIR = "weights"
 # Reset poses: per-leg (hip_pitch, hip_roll, hip_yaw, knee) in rad, applied
 # to both legs (LEG_JOINTS order). All joint ranges are symmetric about 0, and
 # 0 = straight leg. In the fold each thigh points up beside the torso and the
-# shin folds flat against its interior side, wheel at the bottom: body and
-# both wheels rest on the floor (hip pitch solved for that exact contact).
-FOLD_POSE = (-2.7734, 0.0, 0.0, 2.8)   # compact transport fold
+# shin (outside the thigh) folds down alongside it, with the wheel (inside the
+# shin) at the bottom next to the torso: body and both wheels rest on the
+# floor (hip pitch solved for that exact contact).
+FOLD_POSE = (-2.7459, 0.0, 0.0, 2.6)   # compact transport fold
 STAND_POSE = (-0.5, 0.0, 0.0, 1.0)     # nominal stance; target height derived from it
 RESET_POSE_PROBS = {"fold": 0.3, "stand": 0.7}  # training reset mix
 START_CLEARANCE = 0.002        # lowest robot part starts this far above the floor (m)

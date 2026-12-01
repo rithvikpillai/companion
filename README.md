@@ -1,6 +1,6 @@
 # companion: One Policy for Rising, Standing, Driving and Push Recovery on a Wheeled Biped
 
-**Abstract.** This repository trains a single command-conditioned control policy for a 7.6 kg wheeled biped, simulated in MuJoCo [3]. Each of the robot's two legs has four actuated joints (hip pitch, hip roll, hip yaw and knee) and ends in a driven wheel, in a humanoid-style layout with the shin on the inside of the thigh and the wheel on the outside, so the legs fold compactly. One neural network is meant to cover four behaviours:
+**Abstract.** This repository trains a single command-conditioned control policy for a 7.6 kg wheeled biped, simulated in MuJoCo [3]. Each of the robot's two legs has four actuated joints (hip pitch, hip roll, hip yaw and knee) and ends in a driven wheel, in a humanoid-style layout with the shin on the outside of the thigh and the wheel on the inside of the shin, so the legs fold compactly. One neural network is meant to cover four behaviours:
 - rising from a folded transport pose, in which the body and both wheels rest on the floor;
 - standing still when commanded $(v, \omega) = (0, 0)$;
 - driving and turning to follow forward-speed and yaw-rate commands;
@@ -25,16 +25,16 @@ flowchart LR
     T["torso box<br/>+ pelvis cylinder<br/>(both hip pitch motors)"] -->|"hip pitch (y)"| R["large hip roll motor<br/>(outboard)"]
     R -->|"hip roll (x)"| Y["hip yaw motor"]
     Y -->|"hip yaw (z): spins the leg"| TH["thigh<br/>(exterior plane)<br/>+ knee motor"]
-    TH -->|"knee (y)"| SH["shin<br/>(INTERIOR of the thigh)"]
-    SH -->|"wheel (y)"| W["wheel<br/>(EXTERIOR, outboard of the thigh)"]
+    TH -->|"knee (y)"| SH["shin<br/>(EXTERIOR of the thigh)"]
+    SH -->|"wheel (y)"| W["wheel<br/>(INTERIOR of the shin)"]
 ```
 
-Thigh and shin sit side by side rather than in line, so the knee can fold to 2.8 rad without the links colliding. The wheel is outboard of the thigh, so it can tuck in beside it.
+Thigh and shin sit side by side rather than in line, so the knee can fold to 2.6 rad without the links colliding. The wheel is on the inside of the shin, so when folded it tucks in between the leg and the torso.
 
 | Part | Geometry | Mass (kg) |
 |---|---|---|
 | Torso box | 0.28 × 0.36 × 0.20 m | 3.4 |
-| Pelvis cylinder (both hip pitch motors) | r = 0.05 m, spans y = ±0.215 m | 0.6 |
+| Pelvis cylinder (both hip pitch motors) | r = 0.05 m, spans y = ±0.23 m | 0.6 |
 | Hip roll motor (×2) | cylinder r = 0.05 m, axis x | 0.25 |
 | Hip yaw motor (×2) | cylinder r = 0.04 m, axis z | 0.15 |
 | Thigh (×2), plus knee motor | box 0.06 × 0.05 m; hip pitch axis to knee = 0.30 m | 0.45 + 0.15 |
@@ -46,11 +46,11 @@ Thigh and shin sit side by side rather than in line, so the knee can fold to 2.8
 
 | Item | y (m) |
 |---|---|
-| Hip pitch joint (end of the pelvis cylinder) | 0.215 |
-| Thigh plane | 0.27 |
-| Shin plane (interior) | 0.215 |
-| Wheel plane (exterior) | 0.355 |
-| Track (distance between wheel centres) | **0.71** |
+| Hip pitch joint (end of the pelvis cylinder) | 0.23 |
+| Thigh plane | 0.285 |
+| Shin plane (exterior) | 0.34 |
+| Wheel plane (interior of the shin) | 0.22 |
+| Track (distance between wheel centres) | **0.44** |
 
 | Joint (per leg, in order) | Axis | Range (rad) | Actuator limit* |
 |---|---|---|---|
@@ -69,7 +69,7 @@ Thigh and shin sit side by side rather than in line, so the knee can fold to 2.8
 
 **Collision groups:** floor 1, torso 2, upper leg 4 (hip motors, thigh, knee motor), wheel 8, shin 16.
 - All of them collide with the floor and the torso.
-- Wheels and shins collide with upper-leg parts and with each other.
+- Wheels and shins collide with upper-leg parts and with each other (a wheel against the other leg's shin, for example).
 - Upper-leg parts don't collide with each other, and neither do two shins or two wheels.
 - MuJoCo also skips every pair of directly joined bodies.
 
@@ -79,12 +79,12 @@ Poses are given per leg as (hip pitch, hip roll, hip yaw, knee) in radians, and 
 
 | Pose | Joints | Contact with the floor | Size / height |
 |---|---|---|---|
-| `FOLD_POSE` (transport) | (−2.7734, 0, 0, 2.8) | torso bottom and both wheels | legs add only 0.11 m to the torso's 0.28 m length; 0.44 m tall |
+| `FOLD_POSE` (transport) | (−2.7459, 0, 0, 2.6) | torso bottom and both wheels | legs add 0.16 m to the torso's 0.28 m length; 0.43 m tall |
 | `STAND_POSE` (nominal) | (−0.5, 0, 0, 1.0) | wheels only | base at 0.607 m (this is the target height) |
 | straight | (0, 0, 0, 0) | wheels only | base at 0.68 m |
 | `mid` (harder starts only) | random point between fold and stand | depends | — |
 
-**In the fold**, each thigh points up beside the torso, and the shin folds flat against the thigh's interior side, with the wheel at the bottom. The hip pitch angle is solved so the torso and both wheels touch the floor at exactly the same time. A numerical search over fold poses (in [`tools/generate_model.py`](tools/generate_model.py)'s parameter space) found this to be the most compact fold in which every part clears every other by at least 5 mm. A fully flat fold, with horizontal thighs, would need the knee to fold past 3 rad, and then the shin runs into the pelvis cylinder.
+**In the fold**, each thigh points up beside the torso, the shin folds down along the outside of the thigh, and the wheel sits at the bottom, inside the shin and next to the torso. The hip pitch angle is solved so the torso and both wheels touch the floor at exactly the same time. A numerical search over the lateral layout and fold angles (in [`tools/generate_model.py`](tools/generate_model.py)'s parameter space) chose the narrowest track whose fold keeps every part at least 5 mm from every other; the tightest gap is 1 cm, between each wheel and the torso. Folding the knee further than 2.6 rad would bring the inner wheel into the pelvis cylinder or the hip roll motor.
 
 At every reset, `RobotModel._place_on_floor()` positions the robot so its lowest part sits 2 mm above the floor.
 
