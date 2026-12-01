@@ -13,9 +13,6 @@ import numpy as np
 import config
 from robot import Robot
 
-_N_LEG = len(config.LEG_JOINTS)
-
-
 def _noise_slices():
     slices, offset = [], 0
     for _name, size, scale in config.OBS_LAYOUT:
@@ -55,8 +52,9 @@ class CommandSampler:
 
 
 class BipedEnv:
-    """Follow (v, w) commands. Action in [-1, 1]^ACTION_DIM: leg joint targets
-    a * q_half, then wheel torques a * tau_max."""
+    """Follow (v, w) commands. Action in [-1, 1]^2: ground velocity
+    a0 * MAX_GROUND_VEL and yaw rate a1 * MAX_YAW_VEL for the wheels; the
+    legs hold STAND_POSE."""
 
     def __init__(self, robot=None, command_sampler=None):
         self.robot = robot or Robot()
@@ -90,13 +88,13 @@ class BipedEnv:
     def step(self, action):
         r, d = self.robot, self.robot.data
         action = np.asarray(action, dtype=np.float64)
-        leg_targets = r.q_half * np.clip(action[:_N_LEG], -1.0, 1.0)
-        wheel_tau = r.wheel_tau_max * np.clip(action[_N_LEG:], -1.0, 1.0)
+        a = np.clip(action, -1.0, 1.0)
+        wheel_vel = r.wheel_targets(a[0] * config.MAX_GROUND_VEL, a[1] * config.MAX_YAW_VEL)
 
         v_xy_prev = d.qvel[0:2].copy()
         self._acc_xy_prev = self._acc_xy.copy()
         self._support_err_prev = r.support_error()
-        r.step(leg_targets, wheel_tau)
+        r.step(r.stand_q, wheel_vel)
         self._acc_xy = (d.qvel[0:2] - v_xy_prev) / r.control_dt
         self.step_count += 1
         if r.time >= self.next_cmd_time:

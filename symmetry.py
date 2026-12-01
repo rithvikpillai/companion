@@ -6,7 +6,7 @@ Mirroring swaps left and right and flips every lateral quantity:
   - angular velocity is a pseudovector, so its x and z components flip;
   - hip roll (axis x) and hip yaw (axis z) angles flip; hip pitch, knee and
     wheels (axis y) keep their sign;
-  - the yaw-rate command w flips.
+  - yaw rates flip: the command w and the action's yaw component.
 """
 import numpy as np
 import torch
@@ -27,8 +27,7 @@ def _joint_mirror(names):
 def _mirror_maps():
     leg_p, leg_s = _joint_mirror(config.LEG_JOINTS)
     wheel_p, wheel_s = _joint_mirror(config.WHEEL_JOINTS)
-    act_perm = leg_p + [len(config.LEG_JOINTS) + i for i in wheel_p]
-    act_sign = leg_s + wheel_s
+    act_perm, act_sign = [0, 1], [1.0, -1.0]   # action (v, w)
     blocks = {
         "command": ([0, 1], [1.0, -1.0]),
         "gravity": ([0, 1, 2], [1.0, -1.0, 1.0]),

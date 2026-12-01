@@ -42,14 +42,13 @@ class Robot:
         self.leg_tau_max = m.actuator_ctrlrange[self.leg_act, 1].copy()
         self.wheel_tau_max = m.actuator_ctrlrange[self.wheel_act, 1].copy()
 
-        # Leg joint half-ranges; all ranges are symmetric about 0 (straight).
+        # Leg joint limits (symmetric about 0 = straight; inf if continuous)
         lo, hi = m.jnt_range[leg, 0], m.jnt_range[leg, 1]
         if not np.allclose(lo, -hi):
             raise ValueError("leg joint ranges must be symmetric about 0")
-        self.q_limited = m.jnt_limited[leg].astype(bool)
-        self.q_half = np.where(self.q_limited, hi, config.CONTINUOUS_JOINT_HALF_RANGE)
+        self.q_max = np.where(m.jnt_limited[leg].astype(bool), hi, np.inf)
         self.stand_q = np.tile(config.STAND_POSE, 2)
-        if np.any(np.abs(self.stand_q) > self.q_half):
+        if np.any(np.abs(self.stand_q) > self.q_max):
             raise ValueError(f"STAND_POSE {config.STAND_POSE} is outside the joint ranges")
 
         self.base_body = _id(m, BODY, "base")
@@ -61,7 +60,8 @@ class Robot:
         self.force_scale = float(np.sum(m.body_mass)) * 9.81 / 2.0  # half the weight
         self.original_friction = m.geom_friction[self.floor_geom].copy()
         self.original_body_mass = m.body_mass.copy()
-        self.stand_height = self._stand_height()
+        self.wheel_radius = float(m.geom_size[self.wheel_geoms[0], 0])  # cylinder radius
+        self.stand_height, self.track = self._measure_stance()
 
         self.total_steps = 0
         self.time = 0.0
@@ -96,8 +96,7 @@ class Robot:
             d.qpos[1] += rng.uniform(-config.BASE_XY_RANGE, config.BASE_XY_RANGE)
             m.body_mass[self.base_body] += rng.uniform(*config.ADDED_MASS_RANGE)
             q += rng.uniform(-joint_noise, joint_noise, size=len(q))
-        d.qpos[self.leg_qpos] = np.where(self.q_limited,
-                                         np.clip(q, -self.q_half, self.q_half), q)
+        d.qpos[self.leg_qpos] = np.clip(q, -self.q_max, self.q_max)
         self.place_on_floor(config.START_CLEARANCE)
         if rng is not None and vel_noise:
             d.qvel[:] += vel_noise * rng.standard_normal(m.nv)
@@ -120,21 +119,30 @@ class Robot:
         self.data.qpos[2] += clearance - self.lowest_point()
         mj.mj_kinematics(self.model, self.data)
 
-    def _stand_height(self):
-        """Base height (m) with STAND_POSE resting on the floor."""
+    def _measure_stance(self):
+        """(base height, wheel track) in m with STAND_POSE resting on the floor."""
         d = self.data
         mj.mj_resetData(self.model, d)
         d.qpos[self.leg_qpos] = self.stand_q
         self.place_on_floor(0.0)
         height = float(d.qpos[2])
+        track = float(abs(d.xpos[self.wheel_bodies[0]][1] - d.xpos[self.wheel_bodies[1]][1]))
         mj.mj_resetData(self.model, d)
-        return height
+        return height, track
 
     # ---- actuation ---------------------------------------------------------
 
-    def step(self, leg_targets, wheel_tau):
-        """DECIMATION physics steps: leg PD toward leg_targets (rad, torque
-        recomputed every step and clipped to the limits), wheel torque held."""
+    def wheel_targets(self, v, w):
+        """Wheel velocities (rad/s, WHEEL_JOINTS order) that roll the base at
+        forward speed v (m/s) and yaw rate w (rad/s, counter-clockwise).
+        Both wheel axes are +y, so positive spin rolls forward (+x)."""
+        half = 0.5 * self.track * w
+        return np.array([v - half, v + half]) / self.wheel_radius  # left, right
+
+    def step(self, leg_targets, wheel_vel):
+        """DECIMATION physics steps, torques recomputed every step and clipped
+        to the limits: leg PD toward leg_targets (rad), wheel velocity servo
+        toward wheel_vel (rad/s)."""
         d = self.data
         floor_contact, self_max = False, 0
         pd_max = np.zeros(len(self.leg_dof))
@@ -143,7 +151,8 @@ class Robot:
             tau_pd = config.LEG_KP * (leg_targets - q) - config.LEG_KD * qd
             pd_max = np.maximum(pd_max, np.abs(tau_pd))
             d.ctrl[self.leg_act] = np.clip(tau_pd, -self.leg_tau_max, self.leg_tau_max)
-            d.ctrl[self.wheel_act] = wheel_tau
+            wheel_tau = config.WHEEL_KD * (wheel_vel - d.qvel[self.wheel_dof])
+            d.ctrl[self.wheel_act] = np.clip(wheel_tau, -self.wheel_tau_max, self.wheel_tau_max)
             mj.mj_step(self.model, d)
             self.time += self.dt
             self.total_steps += 1

@@ -27,11 +27,15 @@ WHEEL_BODIES = ["left_wheel", "right_wheel"]
 STAND_POSE = (-0.5, 0.0, 0.0, 1.0)
 START_CLEARANCE = 0.002        # m: lowest robot part starts this far above the floor
 
-# Leg action a in [-1, 1] -> joint target a * (joint half-range from scene.xml).
-# Continuous joints (hip yaw) have no range; a = +-1 maps to +-this.
-CONTINUOUS_JOINT_HALF_RANGE = 3.14159265  # rad
+# Upkie-style "gyropod" control: a leg PD holds STAND_POSE, and the policy
+# action a in [-1, 1]^2 is a ground velocity v = a0 * MAX_GROUND_VEL and a
+# yaw rate w = a1 * MAX_YAW_VEL, tracked by a wheel velocity servo.
+ACTION_DIM = 2
+MAX_GROUND_VEL = 2.0           # m/s (command limit 1.0, plus headroom to balance)
+MAX_YAW_VEL = 2.0              # rad/s
 LEG_KP = 40.0                  # N m / rad
 LEG_KD = 2.0                   # N m s / rad
+WHEEL_KD = 1.0                 # N m s / rad: wheel torque = WHEEL_KD * (target - actual)
 
 # The policy acts every DECIMATION physics steps (timestep in scene.xml):
 # 0.0025 s * 2 -> 200 Hz. PD torques are recomputed every physics step.
@@ -63,7 +67,6 @@ CMD_CURRICULUM_STEP = 0.1      # range change per evaluation
 # Observation: (name, size, uniform noise half-width) in vector order.
 # env.BipedEnv.observe() concatenates the blocks in exactly this order.
 # ---------------------------------------------------------------------------
-ACTION_DIM = len(LEG_JOINTS) + len(WHEEL_JOINTS)
 OBS_LAYOUT = [
     ("command",       2,                 0.0),   # given, not measured
     ("gravity",       3,                 0.05),  # gravity direction, base frame

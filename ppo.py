@@ -118,7 +118,8 @@ class RunningNorm:
 # Agent and checkpoints
 # ---------------------------------------------------------------------------
 
-ACTION_MAPPING = "leg=a*q_half,wheel=a*tau_max"
+ACTION_MAPPING = (f"legs=STAND_POSE,v=a0*{config.MAX_GROUND_VEL},w=a1*{config.MAX_YAW_VEL},"
+                  f"wheel_vel_servo_kd={config.WHEEL_KD}")
 
 
 class IncompatibleCheckpoint(ValueError):

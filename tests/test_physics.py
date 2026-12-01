@@ -5,12 +5,10 @@ import pytest
 
 import config
 
-N_LEG = len(config.LEG_JOINTS)
 
-
-def _hold(env, wheel=0.0):
-    """Action that holds STAND_POSE with the given wheel action."""
-    return np.r_[env.robot.stand_q / env.robot.q_half, wheel, wheel]
+def _yaw(robot):
+    w, x, y, z = robot.data.qpos[3:7]
+    return np.arctan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
 
 
 def test_each_joint_has_its_own_actuator(robot):
@@ -22,20 +20,45 @@ def test_each_joint_has_its_own_actuator(robot):
         assert m.actuator_trnid[act, 0] == mj.mj_name2id(m, mj.mjtObj.mjOBJ_JOINT, name)
 
 
+def test_wheel_targets_geometry(robot):
+    r = robot.wheel_radius
+    np.testing.assert_allclose(robot.wheel_targets(1.0, 0.0), [1 / r, 1 / r])
+    left, right = robot.wheel_targets(0.0, 1.0)  # counter-clockwise: right wheel faster
+    assert right == pytest.approx(-left) and right - left == pytest.approx(robot.track / r)
+
+
 @pytest.mark.parametrize("a", [-1.0, 1.0])
-def test_full_wheel_action_gives_actuator_limit(env, a):
+def test_full_speed_action_saturates_the_wheel_servo(env, a):
     env.reset()
-    env.step(_hold(env, a))
+    env.step([a, 0.0])  # target 25 rad/s from rest: the servo hits the torque limit
     r = env.robot
     lo, hi = r.model.actuator_ctrlrange[r.wheel_act].T
     np.testing.assert_allclose(r.data.ctrl[r.wheel_act], hi if a > 0 else lo)
 
 
-def test_leg_torque_respects_actuator_limit(env):
+def test_forward_action_rolls_forward_and_yaw_action_turns_ccw(env):
+    # Wheels, not the base: from rest, the body first tips back as the
+    # wheels drive out from under it (inverted pendulum).
+    def wheels_x():
+        return np.mean([env.robot.data.xpos[b][0] for b in env.robot.wheel_bodies])
     env.reset()
-    env.step(np.r_[np.ones(N_LEG), 0.0, 0.0])  # far from the current pose -> PD saturates
+    x0 = wheels_x()
+    for _ in range(int(0.2 / env.robot.control_dt)):
+        env.step([0.2, 0.0])
+    assert wheels_x() - x0 > 0.03
+    env.reset()
+    for _ in range(int(0.3 / env.robot.control_dt)):
+        env.step([0.0, 0.5])
+    assert _yaw(env.robot) > 0.02
+
+
+def test_legs_hold_stand_within_torque_limits(env):
+    env.reset()
     r = env.robot
+    r.data.qpos[r.leg_qpos] = 0.0          # straight legs: far from STAND_POSE
+    env.step([0.0, 0.0])
     assert np.all(np.abs(r.data.ctrl[r.leg_act]) <= r.leg_tau_max + 1e-12)
+    assert np.any(np.isclose(np.abs(r.data.ctrl[r.leg_act]), r.leg_tau_max))
 
 
 def test_policy_step_is_decimation_physics_steps(env):
@@ -46,10 +69,10 @@ def test_policy_step_is_decimation_physics_steps(env):
     assert env.robot.time == pytest.approx(config.DECIMATION * env.robot.dt)
 
 
-def test_holding_the_stand_has_no_floor_contact(env):
+def test_standing_still_has_no_floor_contact(env):
     env.reset()
     for _ in range(int(0.5 / env.robot.control_dt)):
-        _, _, terminated, _, _ = env.step(_hold(env))
+        _, _, terminated, _, _ = env.step(np.zeros(config.ACTION_DIM))
         assert not terminated
 
 
@@ -64,6 +87,6 @@ def test_contact_on_any_substep_terminates(env, monkeypatch):
         return (floor or calls["n"] == 1), n_self  # first of the DECIMATION substeps
 
     monkeypatch.setattr(env.robot, "_scan_contacts", scan_with_blip)
-    _, reward, terminated, truncated, info = env.step(_hold(env))
+    _, reward, terminated, truncated, info = env.step(np.zeros(config.ACTION_DIM))
     assert terminated and not truncated
     assert reward == pytest.approx(sum(info["terms"].values()) - config.FALL_PENALTY)
