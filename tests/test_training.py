@@ -1,22 +1,71 @@
-"""Training machinery: normalization, GAE, vectorized collection, PPO update.
-
-Run from the repo root:  python -m pytest tests
-"""
-import os
-import sys
-
+"""Commands, normalization, GAE, collection, PPO, checkpoints, evaluation."""
 import numpy as np
 import pytest
 import torch
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, ROOT)
-os.chdir(ROOT)  # RobotModel loads scene.xml relative to the repo
+import config
+import evaluate
+import train
+from env import CommandSampler
+from ppo import Agent, IncompatibleCheckpoint, RunningNorm, compute_gae, load_checkpoint, ppo_update
 
-import train  # noqa: E402
-from classes import RunningNorm  # noqa: E402
-from globals import ACTION_DIM, GAMMA, LAMBDA, OBS_DIM  # noqa: E402
 
+# ---- commands and heading frame -------------------------------------------
+
+def test_command_sampler_types_and_ranges():
+    s = CommandSampler(v_max=0.5, w_max=0.4)
+    rng = np.random.default_rng(0)
+    cmds = np.array([s.sample(rng) for _ in range(20000)])
+    assert np.all(np.abs(cmds[:, 0]) <= 0.5) and np.all(np.abs(cmds[:, 1]) <= 0.4)
+    zero = np.mean(np.all(cmds == 0, axis=1))
+    v_only = np.mean((cmds[:, 0] != 0) & (cmds[:, 1] == 0))
+    w_only = np.mean((cmds[:, 0] == 0) & (cmds[:, 1] != 0))
+    assert zero == pytest.approx(config.CMD_TYPE_PROBS["stand"], abs=0.02)
+    assert v_only == pytest.approx(config.CMD_TYPE_PROBS["straight"], abs=0.02)
+    assert w_only == pytest.approx(config.CMD_TYPE_PROBS["turn"], abs=0.02)
+
+
+def test_command_sampled_with_rng_zero_without(env):
+    env.command_sampler.probs = [0.0, 1.0, 0.0, 0.0]  # always "straight"
+    obs = env.reset(np.random.default_rng(3))
+    assert env.cmd[0] != 0.0 and env.cmd[1] == 0.0
+    np.testing.assert_allclose(obs[:2], env.cmd)       # command block comes first
+    env.reset(None)
+    assert not np.any(env.cmd)
+
+
+def test_command_resamples_after_interval(env):
+    env.reset(np.random.default_rng(4))
+    t_next = env.next_cmd_time
+    assert t_next == pytest.approx(config.CMD_RESAMPLE_SECONDS)
+    env.robot.time = t_next      # jump the clock to the resample time
+    env.step(np.zeros(config.ACTION_DIM))
+    assert env.next_cmd_time > t_next and len(env.cmd_log) == 2
+
+
+def test_fixed_command_overrides_sampling(env):
+    env.fixed_cmd = (0.5, -0.2)
+    env.reset(np.random.default_rng(0))
+    np.testing.assert_allclose(env.cmd, [0.5, -0.2])
+
+
+def test_heading_frame_velocity(robot):
+    import mujoco as mj
+    robot.reset(rng=None)
+    d = robot.data
+    yaw = np.pi / 2  # facing +y
+    d.qpos[3:7] = [np.cos(yaw / 2), 0, 0, np.sin(yaw / 2)]
+    d.qvel[:] = 0
+    d.qvel[0:2] = [0.3, 1.0]   # world frame: mostly along +y = forward
+    d.qvel[5] = 0.7            # body-frame yaw rate (upright: = world)
+    mj.mj_forward(robot.model, d)
+    v_fwd, v_lat, wz = robot.heading_velocity()
+    assert v_fwd == pytest.approx(1.0, abs=1e-6)
+    assert v_lat == pytest.approx(-0.3, abs=1e-6)  # +x is to the robot's right
+    assert wz == pytest.approx(0.7, abs=1e-6)
+
+
+# ---- normalization and GAE ------------------------------------------------
 
 def test_running_norm_batch_matches_sequential():
     rng = np.random.default_rng(0)
@@ -36,11 +85,11 @@ def test_gae_episode_boundaries_1d():
     v = torch.zeros(4)
     nv = torch.tensor([0., 5., 0., 0.])    # step 1 truncated (V=5), step 3 terminated
     ends = torch.tensor([0., 1., 0., 1.])
-    adv, _ = train.compute_gae(r, v, nv, ends)
-    exp1 = 1 + GAMMA * 5
-    exp3 = 1.0
-    expected = [1 + GAMMA * LAMBDA * exp1, exp1, 1 + GAMMA * LAMBDA * exp3, exp3]
-    np.testing.assert_allclose(adv.numpy(), expected, rtol=1e-6)
+    adv, _ = compute_gae(r, v, nv, ends)
+    g, lam = config.GAMMA, config.LAMBDA
+    exp1, exp3 = 1 + g * 5, 1.0
+    np.testing.assert_allclose(adv.numpy(), [1 + g * lam * exp1, exp1, 1 + g * lam * exp3, exp3],
+                               rtol=1e-6)
 
 
 def test_gae_2d_matches_per_env_1d():
@@ -48,25 +97,27 @@ def test_gae_2d_matches_per_env_1d():
     T, N = 12, 3
     r, v, nv = (torch.randn(T, N, generator=g) for _ in range(3))
     ends = (torch.rand(T, N, generator=g) < 0.2).float()
-    adv, ret = train.compute_gae(r, v, nv, ends)
+    adv, ret = compute_gae(r, v, nv, ends)
     for i in range(N):
-        a1, r1 = train.compute_gae(r[:, i], v[:, i], nv[:, i], ends[:, i])
+        a1, r1 = compute_gae(r[:, i], v[:, i], nv[:, i], ends[:, i])
         torch.testing.assert_close(adv[:, i], a1)
         torch.testing.assert_close(ret[:, i], r1)
 
 
+# ---- collection and PPO ---------------------------------------------------
+
 @pytest.fixture(scope="module")
 def agent():
     torch.manual_seed(0)
-    return train.Agent.create()
+    return Agent.create()
 
 
 def test_collector_batch_shapes(agent):
     col = train.make_collector(agent, np.random.default_rng(0), n_envs=4)
     batch = col.collect(n_steps=32)
     T, N = 8, 4
-    assert batch.obs.shape == (T, N, OBS_DIM) == batch.next_obs.shape
-    assert batch.raw_action.shape == (T, N, ACTION_DIM)
+    assert batch.obs.shape == (T, N, config.OBS_DIM) == batch.next_obs.shape
+    assert batch.raw_action.shape == (T, N, config.ACTION_DIM)
     for name in ("log_prob", "reward", "done", "truncated"):
         assert getattr(batch, name).shape == (T, N)
     assert torch.isfinite(batch.reward).all()
@@ -78,16 +129,12 @@ def test_collector_rejects_uneven_batch(agent):
         col.collect(n_steps=32)
 
 
-def test_each_env_resets_independently(agent):
-    """Short episodes: every env reports finished episodes with its own pose,
-    and the time limit shows up as truncation, not termination."""
+def test_time_limit_is_truncation_not_termination(agent):
     col = train.make_collector(agent, np.random.default_rng(1), n_envs=4)
-    for robot in col.robots:
-        robot.episode_steps = 5
+    for env in col.envs:
+        env.episode_steps = 5
     batch = col.collect(n_steps=4 * 20)
-    finished = col.pop_finished()
-    assert len(finished) >= 4 * 3
-    assert {ep.pose for ep in finished} <= {"fold", "stand"}
+    assert len(col.pop_finished()) >= 4 * 3
     assert batch.truncated.sum() > 0
     assert not torch.any((batch.truncated > 0) & (batch.done > 0))
 
@@ -96,177 +143,55 @@ def test_ppo_update_runs_and_changes_policy(agent):
     col = train.make_collector(agent, np.random.default_rng(2), n_envs=4)
     batch = col.collect(n_steps=64)
     before = [p.detach().clone() for p in agent.policy.parameters()]
-    pl, vl = train.ppo_update(batch, agent)
+    pl, vl = ppo_update(batch, agent)
     assert np.isfinite(pl) and np.isfinite(vl)
     assert any(not torch.equal(b, p) for b, p in zip(before, agent.policy.parameters()))
 
 
-# ---------------------------------------------------------------------------
-# Commands, heading frame, rise reward terms, checkpoint fingerprint
-# ---------------------------------------------------------------------------
-
-def test_command_sampler_types_and_ranges():
-    from classes import CommandSampler
-    from globals import CMD_TYPE_PROBS
-    s = CommandSampler(v_max=0.5, w_max=0.4)
-    rng = np.random.default_rng(0)
-    cmds = np.array([s.sample(rng) for _ in range(20000)])
-    assert np.all(np.abs(cmds[:, 0]) <= 0.5) and np.all(np.abs(cmds[:, 1]) <= 0.4)
-    zero = np.mean(np.all(cmds == 0, axis=1))
-    v_only = np.mean((cmds[:, 0] != 0) & (cmds[:, 1] == 0))
-    w_only = np.mean((cmds[:, 0] == 0) & (cmds[:, 1] != 0))
-    assert zero == pytest.approx(CMD_TYPE_PROBS["stand"], abs=0.02)
-    assert v_only == pytest.approx(CMD_TYPE_PROBS["straight"], abs=0.02)
-    assert w_only == pytest.approx(CMD_TYPE_PROBS["turn"], abs=0.02)
-
-
-@pytest.fixture()
-def robot():
-    from classes import RobotModel
-    return RobotModel()
-
-
-def test_command_zero_until_risen_then_sampled(robot):
-    rng = np.random.default_rng(3)
-    robot.command_sampler.probs = [0.0, 1.0, 0.0, 0.0]  # always "straight"
-    robot.reset(rng, pose="stand")
-    robot.risen = False          # pretend it started folded
-    robot.cmd[:] = 0.0
-    hold = np.r_[robot.poses["stand"] / robot.q_half, 0.0, 0.0]
-    while not robot.risen:
-        assert not np.any(robot.cmd)
-        assert not np.any(robot.observe(np.zeros(ACTION_DIM))[:2])  # command block
-        robot.apply_action(hold, rng)
-    assert robot.cmd[0] != 0.0 and robot.cmd[1] == 0.0
-
-
-def test_command_resamples_after_interval(robot):
-    from globals import CMD_RESAMPLE_SECONDS
-    rng = np.random.default_rng(4)
-    robot.reset(rng, pose="stand")
-    first, t_next = robot.cmd.copy(), robot.next_cmd_time
-    assert t_next == pytest.approx(CMD_RESAMPLE_SECONDS)
-    robot.time = t_next          # jump the clock to the resample time
-    robot.apply_action(np.r_[robot.poses["stand"] / robot.q_half, 0, 0], rng)
-    assert robot.next_cmd_time > t_next
-
-
-def test_fixed_command_overrides_sampling(robot):
-    robot.fixed_cmd = (0.5, -0.2)
-    robot.reset(np.random.default_rng(0), pose="stand")
-    np.testing.assert_allclose(robot.cmd, [0.5, -0.2])
-
-
-def test_heading_frame_velocity(robot):
-    import mujoco as mj
-    robot.reset(rng=None, pose="stand")
-    d = robot.data
-    yaw = np.pi / 2  # facing +y
-    d.qpos[3:7] = [np.cos(yaw / 2), 0, 0, np.sin(yaw / 2)]
-    d.qvel[:] = 0
-    d.qvel[0:2] = [0.3, 1.0]   # world frame: mostly along +y = forward
-    d.qvel[5] = 0.7            # body-frame yaw rate (upright: = world)
-    mj.mj_forward(robot.model, d)
-    v_fwd, v_lat, wz = robot.heading_velocity()
-    assert v_fwd == pytest.approx(1.0, abs=1e-6)
-    assert v_lat == pytest.approx(-0.3, abs=1e-6)  # +x is to the robot's right
-    assert wz == pytest.approx(0.7, abs=1e-6)
-
-
-def test_rise_terms(robot, monkeypatch):
-    import classes
-    # Rise terms are off in stage 1; switch them on for this test.
-    monkeypatch.setitem(classes.REWARD_WEIGHTS, "rise_progress", 20.0)
-    monkeypatch.setitem(classes.REWARD_WEIGHTS, "rise_bonus", 10.0)
-    monkeypatch.setitem(classes.REWARD_PHASES, "rise_progress", "rising")
-    robot.reset(rng=None, pose="stand")
-    robot.risen = False
-    hold = np.r_[robot.poses["stand"] / robot.q_half, 0.0, 0.0]
-    bonuses = 0
-    while robot.time < 1.0:
-        robot.apply_action(hold)
-        _, terms = robot.step_reward(hold, hold)
-        if "rise_progress" in terms:
-            assert terms["rise_progress"] >= 0.0
-        bonuses += terms.get("rise_bonus", 0.0) > 0
-        if robot.risen:
-            assert "rise_progress" not in terms  # only before rising
-    assert robot.risen and bonuses == 1
-
-
 def test_checkpoint_fingerprint_roundtrip_and_rejection(tmp_path, agent):
-    import torch as _torch
-    from functions import IncompatibleCheckpoint, load_checkpoint
     path = str(tmp_path / "ok.pt")
     agent.save(path, {"iteration": 0})
-    policy, norm, extras = load_checkpoint(path)
-    assert "fingerprint" in extras
-    data = _torch.load(path, weights_only=True)
+    _policy, _norm, data = load_checkpoint(path)
+    assert "fingerprint" in data
     data["fingerprint"]["scene_sha256"] = "0" * 16
     bad = str(tmp_path / "bad.pt")
-    _torch.save(data, bad)
+    torch.save(data, bad)
     with pytest.raises(IncompatibleCheckpoint, match="scene_sha256"):
         load_checkpoint(bad)
     del data["fingerprint"]
-    _torch.save(data, bad)
+    torch.save(data, bad)
     with pytest.raises(IncompatibleCheckpoint, match="no model fingerprint"):
         load_checkpoint(bad)
 
 
-# ---------------------------------------------------------------------------
-# Evaluation scenarios (step 5)
-# ---------------------------------------------------------------------------
-
-def test_settle_times():
-    times = [0.1 * i for i in range(1, 31)]
-    speeds = [1.0 if 1.0 < t < 1.75 else 0.05 for t in times]
-    out = train._settle_times([1.0, 2.5], times, speeds, threshold=0.1)
-    assert out[0] == pytest.approx(0.8, abs=1e-9)   # first t > 1.0 with speed < 0.1
-    assert out[1] == pytest.approx(0.1, abs=1e-9)
-    assert train._settle_times([5.0], times, speeds, 0.1) == [float("inf")]
-
+# ---- evaluation -------------------------------------------------------------
 
 def _ep(**kw):
-    from globals import EPISODE_SECONDS
-    base = dict(ret=0.0, steps=1, survived=EPISODE_SECONDS, terminated=False,
-                max_tilt=1.0, max_drift=0.0)
+    base = dict(scenario="drive", seed=0, cmd=(0.5, 0.0), survived=config.EPISODE_SECONDS)
     base.update(kw)
-    return train.EpisodeStats(**base)
+    return evaluate.EpisodeStats(**base)
 
 
 def test_scenario_pass_rules():
-    sc = {"rise_within": 3.0, "max_v_err": 0.1, "settle_within": 2.0}
-    assert train.scenario_passed(sc, _ep(rise_time=2.0, mean_v_err=0.05, settle_times=[1.0]))
-    assert not train.scenario_passed(sc, _ep(rise_time=None, mean_v_err=0.05))
-    assert not train.scenario_passed(sc, _ep(rise_time=4.0, mean_v_err=0.05))
-    assert not train.scenario_passed(sc, _ep(rise_time=2.0, mean_v_err=float("nan")))
-    assert not train.scenario_passed(sc, _ep(rise_time=2.0, mean_v_err=0.05,
-                                             settle_times=[float("inf")]))
-    assert not train.scenario_passed({}, _ep(terminated=True))
+    sc = {"max_v_err": 0.1, "max_mean_tilt": 5.0}
+    assert evaluate.scenario_passed(sc, _ep(mean_v_err=0.05, mean_tilt=1.0))
+    assert not evaluate.scenario_passed(sc, _ep(mean_v_err=0.2, mean_tilt=1.0))
+    assert not evaluate.scenario_passed(sc, _ep(mean_v_err=float("nan"), mean_tilt=1.0))
+    assert not evaluate.scenario_passed({}, _ep(terminated=True))
+    assert not evaluate.scenario_passed({}, _ep(survived=1.0))
 
 
-def test_scenario_targets_capped_at_curriculum():
-    from classes import CommandSampler, PushSchedule
-    from globals import EVAL_SCENARIOS, EVAL_SEEDS
-    specs = train.scenario_specs(CommandSampler(0.3, 0.2), PushSchedule(0.4))
-    assert len(specs) == len(EVAL_SCENARIOS) * len(EVAL_SEEDS)
-    for sc, _seed, cmd, push in specs:
-        assert abs(cmd[0]) <= 0.3 and abs(cmd[1]) <= 0.2 and push <= 0.4
-    by_name = {sc["name"]: (cmd, push) for sc, _s, cmd, push in specs}
-    assert by_name["drive"][0] == (0.3, 0.0)
-    if "push_stand" in by_name:
-        assert by_name["push_stand"][1] == 0.4
-    full = train.scenario_specs(CommandSampler(1.0, 1.0), PushSchedule(1.5))
-    assert {sc["name"]: cmd for sc, _s, cmd, _p in full}["drive"] == (0.5, 0.0)
+def test_scenario_commands_capped_at_curriculum():
+    specs = evaluate.scenario_specs(CommandSampler(0.3, 0.2))
+    assert len(specs) == len(config.EVAL_SCENARIOS) * len(config.EVAL_SEEDS)
+    assert all(abs(cmd[0]) <= 0.3 and abs(cmd[1]) <= 0.2 for _sc, _s, cmd in specs)
+    assert {sc["name"]: cmd for sc, _s, cmd in specs}["drive"] == (0.3, 0.0)
+    full = evaluate.scenario_specs(CommandSampler(1.0, 1.0))
+    assert {sc["name"]: cmd for sc, _s, cmd in full}["drive"] == (0.5, 0.0)
 
 
 def test_evaluate_runs_every_scenario(agent):
-    from classes import CommandSampler, PushSchedule
-    from globals import EVAL_SCENARIOS, EVAL_SEEDS
-    result = train.evaluate(train.make_eval_robots(), agent,
-                            CommandSampler(), PushSchedule())
-    assert set(result.scenarios) == {sc["name"] for sc in EVAL_SCENARIOS}
-    assert all(s["total"] == len(EVAL_SEEDS) for s in result.scenarios.values())
-    assert len(result.episodes) == len(EVAL_SCENARIOS) * len(EVAL_SEEDS)
-    folds = [ep for ep in result.episodes if ep.pose == "fold"]
-    assert all(ep.scenario in ("rise", "rise_drive") for ep in folds)
+    result = evaluate.evaluate(evaluate.make_eval_envs(), agent, CommandSampler())
+    assert set(result.scenarios) == {sc["name"] for sc in config.EVAL_SCENARIOS}
+    assert all(s["total"] == len(config.EVAL_SEEDS) for s in result.scenarios.values())
+    assert len(result.episodes) == len(config.EVAL_SCENARIOS) * len(config.EVAL_SEEDS)

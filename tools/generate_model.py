@@ -73,6 +73,11 @@ PARAMS = {
 
 LEG_JOINT_ORDER = ["hip_pitch", "hip_roll", "hip_yaw", "knee"]
 
+# Compact transport fold per leg (LEG_JOINT_ORDER, rad): each thigh points up
+# beside the torso and the shin folds down alongside it, wheel at the bottom.
+# A mechanical design check only (tests/test_model.py); training starts standing.
+FOLD_POSE = (-2.8084, 0.0, 0.0, 2.6)
+
 # Collision groups (contype bits); a pair collides if
 # (contype_a & conaffinity_b) || (contype_b & conaffinity_a).
 FLOOR, BODY, UPPER, WHEEL, SHIN = 1, 2, 4, 8, 16

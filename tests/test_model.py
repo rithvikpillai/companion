@@ -1,7 +1,4 @@
-"""Static checks on the robot model (scene.xml) and its URDF twin.
-
-Run from the repo root:  python -m pytest tests
-"""
+"""Static checks on the robot model (scene.xml) and its URDF twin."""
 import os
 import sys
 
@@ -9,17 +6,15 @@ import mujoco as mj
 import numpy as np
 import pytest
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, ROOT)
+from conftest import ROOT
+import config
 
 SCENE = os.path.join(ROOT, "scene.xml")
 URDF = os.path.join(ROOT, "robot.urdf")
 ROBOT_BODIES = ["base"] + [f"{side}_{part}" for side in ("left", "right") for part in
                            ("hip_pitch_link", "hip_roll_link", "thigh", "shin", "wheel")]
-from globals import ACTION_DIM, LEG_JOINTS  # noqa: E402
-
-HINGES = list(LEG_JOINTS)
-N_LEG = len(LEG_JOINTS)
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+import generate_model as gen  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -48,8 +43,19 @@ def _inertia_tensor(m, b):
     return R @ np.diag(m.body_inertia[b]) @ R.T
 
 
+def test_model_files_match_generator():
+    """scene.xml and robot.urdf are generated; edit tools/generate_model.py."""
+    mjcf = gen.build_mjcf(gen.PARAMS)
+    urdf = gen.build_urdf(gen.PARAMS, mj.MjModel.from_xml_string(mjcf))
+    for path, text in ((SCENE, mjcf), (URDF, urdf)):
+        with open(path, encoding="utf-8") as f:
+            on_disk = f.read().replace("\r\n", "\n")
+        assert on_disk == text, (f"{os.path.basename(path)} differs from the generator; "
+                                 "run python tools/generate_model.py")
+
+
 def test_leg_joint_ranges_symmetric_about_straight(mjcf):
-    for name in HINGES:
+    for name in config.LEG_JOINTS:
         j = _joint(mjcf, name)
         if name.endswith("hip_yaw"):
             assert not mjcf.jnt_limited[j], f"{name} should be continuous"
@@ -76,7 +82,7 @@ def test_urdf_matches_mjcf_bodies(mjcf, urdf, name):
                                rtol=0.02, atol=2e-6)
 
 
-@pytest.mark.parametrize("name", HINGES + ["left_wheel", "right_wheel"])
+@pytest.mark.parametrize("name", config.LEG_JOINTS + config.WHEEL_JOINTS)
 def test_urdf_matches_mjcf_joints(mjcf, urdf, name):
     jm, ju = _joint(mjcf, name), _joint(urdf, name)
     np.testing.assert_allclose(urdf.jnt_axis[ju], mjcf.jnt_axis[jm], atol=1e-9)
@@ -87,112 +93,30 @@ def test_urdf_matches_mjcf_joints(mjcf, urdf, name):
         mjcf.dof_damping[mjcf.jnt_dofadr[jm]])
 
 
-# ---------------------------------------------------------------------------
-# Reset poses (uses RobotModel from classes.py)
-# ---------------------------------------------------------------------------
-
-@pytest.fixture()
-def robot():
-    from classes import RobotModel
-    return RobotModel(SCENE)
-
-
-def _floor_gaps(robot):
-    """Signed floor distance of every robot geom, by name."""
-    m, d = robot.model, robot.data
-    return {mj.mj_id2name(m, mj.mjtObj.mjOBJ_GEOM, g):
-            mj.mj_geomDistance(m, d, g, robot.floor_geom, 2.0, None)
-            for g in robot.robot_geoms}
-
-
-@pytest.mark.xfail(reason="legs moved down; FOLD_POSE is re-derived in the rising stage",
-                   strict=False)
-def test_fold_pose_rests_on_body_and_wheels(robot):
-    robot.reset(rng=None, pose="fold")
-    robot._place_on_floor(0.0)
-    mj.mj_forward(robot.model, robot.data)
-    gaps = _floor_gaps(robot)
-    for name in ("torso", "left_wheel_geom", "right_wheel_geom"):
-        assert abs(gaps[name]) < 1e-3, f"{name} should rest on the floor ({gaps[name]:.4f})"
-    for name, gap in gaps.items():
-        if name not in ("torso", "left_wheel_geom", "right_wheel_geom"):
-            assert gap > 1e-3, f"{name} touches the floor in the fold ({gap:.4f})"
-    robot._scan_contacts()
-    assert robot._self_contacts == 0, "robot parts overlap in the fold pose"
-
-
 def test_stand_pose_rests_on_wheels_only(robot):
-    robot.reset(rng=None, pose="stand")
-    robot._place_on_floor(0.0)
+    robot.reset(rng=None)
+    robot.place_on_floor(0.0)
     mj.mj_forward(robot.model, robot.data)
-    gaps = _floor_gaps(robot)
-    for name, gap in gaps.items():
+    m, d = robot.model, robot.data
+    for g in robot.robot_geoms:
+        name = mj.mj_id2name(m, mj.mjtObj.mjOBJ_GEOM, g)
+        gap = mj.mj_geomDistance(m, d, g, robot.floor_geom, 2.0, None)
         if "wheel" in name:
             assert abs(gap) < 1e-3
         else:
             assert gap > 0.05, f"{name} is too close to the floor when standing"
 
 
-def test_action_maps_to_symmetric_joint_targets(robot):
-    from globals import CONTINUOUS_JOINT_HALF_RANGE
-    ids = [_joint(robot.model, n) for n in HINGES]
-    expected = np.where(robot.model.jnt_limited[ids].astype(bool),
-                        robot.model.jnt_range[ids, 1], CONTINUOUS_JOINT_HALF_RANGE)
-    for a in (-1.0, 0.0, 1.0):
-        np.testing.assert_allclose(robot.q_half * a, a * expected)
-
-
 def test_randomized_resets_start_just_above_floor(robot):
-    from globals import (RESET_POSE_PROBS, START_CLEARANCE, TRAIN_JOINT_NOISE,
-                         TRAIN_VEL_NOISE)
     rng = np.random.default_rng(0)
-    poses = set()
-    for _ in range(100):
-        robot.reset(rng, TRAIN_JOINT_NOISE, TRAIN_VEL_NOISE)
-        poses.add(robot.reset_pose)
-        assert robot._lowest_point() == pytest.approx(START_CLEARANCE, abs=1e-6)
-        assert robot.risen == (robot.reset_pose == "stand")
-    assert poses == set(RESET_POSE_PROBS)
-
-
-def test_holding_the_fold_sits_still_then_times_out(robot):
-    from globals import RISE_TIMEOUT
-    robot.reset(rng=None, pose="fold")
-    action = np.zeros(ACTION_DIM)
-    action[:N_LEG] = robot.poses["fold"] / robot.q_half
-    while not robot.terminated():
-        robot.apply_action(action)
-        if robot.time < RISE_TIMEOUT - 1e-9:
-            assert not robot.terminated(), "terminated before the rise timeout"
-    assert robot.time == pytest.approx(RISE_TIMEOUT, abs=robot.control_dt)
-    assert robot._body_floor_any and not robot._leg_floor_any and not robot.risen
-
-
-def test_holding_the_stand_has_no_early_leg_contact(robot):
-    robot.reset(rng=None, pose="stand")
-    action = np.zeros(ACTION_DIM)
-    action[:N_LEG] = robot.poses["stand"] / robot.q_half
-    for _ in range(int(0.5 / robot.control_dt)):
-        robot.apply_action(action)
-        assert not robot._leg_floor_any and not robot._body_floor_any
-
-
-def test_model_files_match_generator():
-    """scene.xml and robot.urdf are generated; edit tools/generate_model.py."""
-    sys.path.insert(0, os.path.join(ROOT, "tools"))
-    import generate_model as gen
-    mjcf = gen.build_mjcf(gen.PARAMS)
-    urdf = gen.build_urdf(gen.PARAMS, mj.MjModel.from_xml_string(mjcf))
-    for path, text in ((SCENE, mjcf), (URDF, urdf)):
-        with open(path, encoding="utf-8") as f:
-            on_disk = f.read().replace("\r\n", "\n")
-        assert on_disk == text, (f"{os.path.basename(path)} differs from the generator; "
-                                 "run python tools/generate_model.py")
+    for _ in range(50):
+        robot.reset(rng, config.TRAIN_JOINT_NOISE, config.TRAIN_VEL_NOISE)
+        assert robot.lowest_point() == pytest.approx(config.START_CLEARANCE, abs=1e-6)
 
 
 def test_fold_is_compact(robot):
     """Folded legs stay within a short margin of the torso's footprint."""
-    robot.reset(rng=None, pose="fold")
+    robot.reset(rng=None, q=np.tile(gen.FOLD_POSE, 2))
     m, d = robot.model, robot.data
     xs = [d.geom_xpos[g][0] for g in robot.robot_geoms]
     assert max(xs) - min(xs) < 0.30          # torso is 0.28 m long
