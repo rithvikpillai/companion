@@ -51,9 +51,7 @@ def _inertia_tensor(m, b):
 def test_leg_joint_ranges_symmetric_about_straight(mjcf):
     for name in HINGES:
         j = _joint(mjcf, name)
-        if name.endswith("hip_yaw"):
-            assert not mjcf.jnt_limited[j], f"{name} should be continuous"
-            continue
+        assert mjcf.jnt_limited[j], f"{name} should have a range"
         lo, hi = mjcf.jnt_range[j]
         assert lo == pytest.approx(-hi), f"{name} range {lo, hi} not symmetric"
         assert lo < 0 < hi, f"{name}: 0 (straight) must be inside the range"
@@ -133,13 +131,19 @@ def test_stand_pose_rests_on_wheels_only(robot):
             assert gap > 0.05, f"{name} is too close to the floor when standing"
 
 
-def test_action_maps_to_symmetric_joint_targets(robot):
-    from globals import CONTINUOUS_JOINT_HALF_RANGE
-    ids = [_joint(robot.model, n) for n in HINGES]
-    expected = np.where(robot.model.jnt_limited[ids].astype(bool),
-                        robot.model.jnt_range[ids, 1], CONTINUOUS_JOINT_HALF_RANGE)
-    for a in (-1.0, 0.0, 1.0):
-        np.testing.assert_allclose(robot.q_half * a, a * expected)
+def test_action_is_a_residual_around_the_stand_pose(robot):
+    from globals import LEG_ACTION_SCALE
+    stand, scale = robot.poses["stand"], np.tile(LEG_ACTION_SCALE, 2)
+    for a in (-1.0, -0.3, 0.0, 0.5, 1.0):
+        np.testing.assert_allclose(robot.leg_targets(np.full(N_LEG, a)),
+                                   np.clip(stand + a * scale, -robot.q_half, robot.q_half))
+    np.testing.assert_allclose(robot.leg_targets(np.zeros(N_LEG)), stand)
+    np.testing.assert_allclose(robot.leg_targets(np.full(N_LEG, 5.0)),
+                               robot.leg_targets(np.ones(N_LEG)))  # clipped to [-1, 1]
+    q = stand + 0.4 * scale
+    np.testing.assert_allclose(robot.leg_targets(robot.leg_action_for_pose(q)), q)
+    with pytest.raises(ValueError):
+        robot.leg_action_for_pose(robot.poses["fold"])  # out of reach at this scale
 
 
 def test_randomized_resets_start_just_above_floor(robot):
@@ -159,7 +163,9 @@ def test_holding_the_fold_sits_still_then_times_out(robot):
     from globals import RISE_TIMEOUT
     robot.reset(rng=None, pose="fold")
     action = np.zeros(ACTION_DIM)
-    action[:N_LEG] = robot.poses["fold"] / robot.q_half
+    fold = robot.poses["fold"]
+    robot.action_scale = np.maximum(robot.action_scale, np.abs(fold - robot.poses["stand"]))
+    action[:N_LEG] = robot.leg_action_for_pose(fold)
     while not robot.terminated():
         robot.apply_action(action)
         if robot.time < RISE_TIMEOUT - 1e-9:
@@ -171,7 +177,7 @@ def test_holding_the_fold_sits_still_then_times_out(robot):
 def test_holding_the_stand_has_no_early_leg_contact(robot):
     robot.reset(rng=None, pose="stand")
     action = np.zeros(ACTION_DIM)
-    action[:N_LEG] = robot.poses["stand"] / robot.q_half
+    action[:N_LEG] = robot.leg_action_for_pose(robot.poses["stand"])
     for _ in range(int(0.5 / robot.control_dt)):
         robot.apply_action(action)
         assert not robot._leg_floor_any and not robot._body_floor_any

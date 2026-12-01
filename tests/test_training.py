@@ -96,9 +96,69 @@ def test_ppo_update_runs_and_changes_policy(agent):
     col = train.make_collector(agent, np.random.default_rng(2), n_envs=4)
     batch = col.collect(n_steps=64)
     before = [p.detach().clone() for p in agent.policy.parameters()]
-    pl, vl = train.ppo_update(batch, agent)
-    assert np.isfinite(pl) and np.isfinite(vl)
+    stats = train.ppo_update(batch, agent)
+    assert np.isfinite(stats.policy_loss) and np.isfinite(stats.value_loss)
     assert any(not torch.equal(b, p) for b, p in zip(before, agent.policy.parameters()))
+
+
+def test_fresh_normalizer_is_seeded_and_clipped():
+    """The very first batch must not be divided by the initial std (~1e-6)."""
+    from globals import OBS_CLIP
+    torch.manual_seed(0)
+    fresh = train.Agent.create()
+    col = train.make_collector(fresh, np.random.default_rng(5), n_envs=4)
+    batch = col.collect(n_steps=16)
+    assert float(batch.obs.abs().max()) <= OBS_CLIP
+    assert float(batch.next_obs.abs().max()) <= OBS_CLIP
+
+
+def test_rate_reward_is_never_negative(robot):
+    """ONLY_POSITIVE_REWARDS: the rate terms never make being alive cost
+    reward, even when flailing. Step-free terms (potential differences) are
+    added after the clip, and the logged terms always add up to the total."""
+    from globals import STEP_FREE_TERMS
+    rng = np.random.default_rng(6)
+    robot.reset(rng, pose="stand")
+    prev = np.zeros(ACTION_DIM)
+    clipped = 0
+    for _ in range(50):
+        a = rng.uniform(-1, 1, ACTION_DIM)
+        robot.apply_action(a, rng)
+        total, terms = robot.step_reward(a, prev)
+        step_free = sum(v for n, v in terms.items() if n in STEP_FREE_TERMS)
+        assert total - step_free >= -1e-12
+        assert total == pytest.approx(sum(terms.values()))
+        clipped += "positive_clip" in terms
+        prev = a
+        if robot.terminated():
+            break
+
+
+def test_step_free_terms_ignore_control_rate(robot):
+    """A potential-difference term is not scaled by control_dt."""
+    robot.reset(rng=None, pose="stand")
+    robot.apply_action(np.zeros(ACTION_DIM))
+    _, terms = robot.step_reward(np.zeros(ACTION_DIM), np.zeros(ACTION_DIM))
+    from globals import REWARD_WEIGHTS
+    expected = REWARD_WEIGHTS["com_support"] * robot._reward_term(
+        "com_support", np.zeros(ACTION_DIM), np.zeros(ACTION_DIM))
+    assert terms["com_support"] == pytest.approx(expected)
+
+
+def test_fingerprint_tracks_stand_pose(monkeypatch):
+    """The residual action is relative to STAND_POSE, so changing it must
+    invalidate old checkpoints."""
+    import importlib
+    import functions
+    import globals as g
+    before = functions.model_fingerprint()["action_mapping"]
+    monkeypatch.setattr(g, "STAND_POSE", (-0.4, 0.0, 0.0, 1.0))
+    try:
+        importlib.reload(functions)
+        assert functions.model_fingerprint()["action_mapping"] != before
+    finally:
+        monkeypatch.undo()
+        importlib.reload(functions)
 
 
 # ---------------------------------------------------------------------------
@@ -132,7 +192,7 @@ def test_command_zero_until_risen_then_sampled(robot):
     robot.reset(rng, pose="stand")
     robot.risen = False          # pretend it started folded
     robot.cmd[:] = 0.0
-    hold = np.r_[robot.poses["stand"] / robot.q_half, 0.0, 0.0]
+    hold = np.r_[robot.leg_action_for_pose(robot.poses["stand"]), 0.0, 0.0]
     while not robot.risen:
         assert not np.any(robot.cmd)
         assert not np.any(robot.observe(np.zeros(ACTION_DIM))[:2])  # command block
@@ -147,7 +207,7 @@ def test_command_resamples_after_interval(robot):
     first, t_next = robot.cmd.copy(), robot.next_cmd_time
     assert t_next == pytest.approx(CMD_RESAMPLE_SECONDS)
     robot.time = t_next          # jump the clock to the resample time
-    robot.apply_action(np.r_[robot.poses["stand"] / robot.q_half, 0, 0], rng)
+    robot.apply_action(np.r_[robot.leg_action_for_pose(robot.poses["stand"]), 0, 0], rng)
     assert robot.next_cmd_time > t_next
 
 
@@ -181,7 +241,7 @@ def test_rise_terms(robot, monkeypatch):
     monkeypatch.setitem(classes.REWARD_PHASES, "rise_progress", "rising")
     robot.reset(rng=None, pose="stand")
     robot.risen = False
-    hold = np.r_[robot.poses["stand"] / robot.q_half, 0.0, 0.0]
+    hold = np.r_[robot.leg_action_for_pose(robot.poses["stand"]), 0.0, 0.0]
     bonuses = 0
     while robot.time < 1.0:
         robot.apply_action(hold)

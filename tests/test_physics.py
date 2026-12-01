@@ -73,15 +73,23 @@ def test_contact_on_any_substep_counts(robot, monkeypatch):
             robot._leg_floor = True
 
     monkeypatch.setattr(robot, "_scan_contacts", scan_with_blip)
-    robot.apply_action(np.r_[robot.poses["stand"] / robot.q_half, 0.0, 0.0])
+    robot.apply_action(np.r_[robot.leg_action_for_pose(robot.poses["stand"]), 0.0, 0.0])
     assert robot._leg_floor_any and robot.terminated()
 
 
-def test_zero_action_from_fold_never_counts_as_risen(robot):
+def _reach(robot, q):
+    """Widen the robot's action scale so joint angles q are reachable."""
+    robot.action_scale = np.maximum(robot.action_scale, np.abs(q - robot.poses["stand"]))
+
+
+def test_straight_legs_from_fold_never_count_as_risen(robot):
     """Straightening the legs flings the body up; that must not count."""
     robot.reset(rng=None, pose="fold")
+    straight = np.zeros(N_LEG)
+    _reach(robot, straight)
+    action = np.r_[robot.leg_action_for_pose(straight), 0.0, 0.0]
     while not robot.terminated():
-        robot.apply_action(np.zeros(ACTION_DIM))
+        robot.apply_action(action)
         assert not robot.risen
     assert robot.time == pytest.approx(RISE_TIMEOUT, abs=robot.control_dt)
 
@@ -90,7 +98,7 @@ def test_standing_upright_counts_as_risen_after_hold(robot):
     """Upright on both wheels at stand height: risen after RISE_LIFTOFF_HOLD."""
     robot.reset(rng=None, pose="stand")
     robot.risen = False  # pretend this episode started folded
-    action = np.r_[robot.poses["stand"] / robot.q_half, 0.0, 0.0]
+    action = np.r_[robot.leg_action_for_pose(robot.poses["stand"]), 0.0, 0.0]
     while not robot.risen and robot.time < 1.0:
         robot.apply_action(action)
     assert robot.risen
@@ -103,7 +111,8 @@ def test_standing_upright_counts_as_risen_after_hold(robot):
 # ---------------------------------------------------------------------------
 
 def _hold(robot, pose="stand"):
-    return np.r_[robot.poses[pose] / robot.q_half, 0.0, 0.0]
+    _reach(robot, robot.poses[pose])
+    return np.r_[robot.leg_action_for_pose(robot.poses[pose]), 0.0, 0.0]
 
 
 def test_no_pushes_before_rising(robot):

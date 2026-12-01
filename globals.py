@@ -49,8 +49,10 @@ EVAL_VEL_NOISE = 0.2
 
 # Episode
 EPISODE_SECONDS = 20         # episode time limit (s)
-FALL_PENALTY = 20.0          # terminal penalty for a crash (contact, tilt, height, drift)
-RISE_TIMEOUT_PENALTY = 5.0   # terminal penalty for not rising in time: less than a
+# Terminal penalties are in return units: per-step rewards are weight * control_dt
+# (see REWARD_WEIGHTS), so a full second of perfect tracking earns ~sum(weights).
+FALL_PENALTY = 2.0           # terminal penalty for a crash (contact, tilt, height, drift)
+RISE_TIMEOUT_PENALTY = 0.5   # terminal penalty for not rising in time: less than a
                              # crash, so crashing early is never the cheaper way out
 
 # Termination conditions
@@ -84,18 +86,22 @@ BODY_FLOOR_BODIES = ["base", "left_hip_pitch_link", "right_hip_pitch_link"]
 LEG_FLOOR_BODIES = ["left_hip_roll_link", "left_thigh", "left_shin",
                     "right_hip_roll_link", "right_thigh", "right_shin"]
 
-# Leg action a in [-1, 1] maps to the joint target a * (joint half-range), with
-# the half-ranges read from scene.xml: a = 0 is straight, a = +-1 a joint limit.
-# Continuous joints (hip yaw) have no range; their action scale is this:
-CONTINUOUS_JOINT_HALF_RANGE = 3.14159265  # rad, a = +-1 -> +-pi
+# Leg action a in [-1, 1] is a residual around STAND_POSE:
+#   target = clip(STAND_POSE + a * LEG_ACTION_SCALE, joint range)
+# so a = 0 holds the nominal stance, and exploration noise moves the joints by
+# fractions of a radian rather than across their whole range. Per leg joint,
+# (hip_pitch, hip_roll, hip_yaw, knee) in rad; applied to both legs.
+# The fold is out of reach at this scale: rising from it will need a wider
+# scale (RobotModel.action_scale can be changed per robot).
+LEG_ACTION_SCALE = (0.5, 0.25, 0.25, 0.5)
 LEG_KP = 40.0
 LEG_KD = 2.0
 # Torque limits are read from each actuator's ctrlrange in scene.xml.
 
 # Control: the policy acts every DECIMATION physics steps (2.5 ms each, set in
-# tools/generate_model.py), so it runs at 1 / (0.0025 * 2) = 200 Hz. Joint
+# tools/generate_model.py), so it runs at 1 / (0.0025 * 4) = 100 Hz. Joint
 # targets are held; PD torques are recomputed every physics step.
-DECIMATION = 2
+DECIMATION = 4
 
 CONTACT_FORCE_THRESHOLD = 0.05  # wheel "in contact" if normalized force >= this
 
@@ -144,8 +150,18 @@ OBS_DIM = sum(size for _, size, _ in OBS_LAYOUT)
 
 # ---------------------------------------------------------------------------
 # Reward weights. A weight of 0 disables the term (it is not computed).
-# See RobotModel.step_reward for each term's definition.
+# See RobotModel.step_reward for each term's definition. Rate terms are
+# multiplied by control_dt, so their weights are per second and returns stay
+# O(10) whatever the control rate (an unnormalized critic can't fit O(1000)).
+# STEP_FREE_TERMS (potential differences, one-off events) are not scaled and
+# are added after the clip, so their weights are in return units.
+# Noise-driven penalties (joint_acc, torque_limit, lin_vel_smooth) are off or
+# small for now: under exploration noise they made every step alive cost more
+# than falling. Bring them back once the robot stands.
 # ---------------------------------------------------------------------------
+ONLY_POSITIVE_REWARDS = True     # clip the rate terms' sum at >= 0 each step, so
+                                 # staying alive never costs reward
+STEP_FREE_TERMS = frozenset({"com_support", "rise_progress", "rise_bonus"})
 REWARD_WEIGHTS = {
     "lin_vel_tracking":  7.5,     # exp(-4 |v_cmd_xy - v_xy|^2), heading frame (v_cmd_y = 0)
     "ang_vel_tracking":  4.0,     # exp(-4 (w_cmd - w_z)^2)
@@ -153,13 +169,13 @@ REWARD_WEIGHTS = {
     "ang_vel_xy":       -0.06,    # w_x^2 + w_y^2 (base frame)
     "orientation":      -6.0,     # g_x^2 + g_y^2 of projected gravity
     "base_height":     -10.0,     # |h_target - h|
-    "joint_acc":        -2.5e-7,  # sum qdd^2 over leg + wheel joints
+    "joint_acc":         0,       # sum qdd^2 over leg + wheel joints (was -2.5e-7)
     "action_rate":      -0.01,    # |a_t - a_{t-1}|^2
     "joint_torque":     -2.5e-5,  # sum tau^2 (N m), legs + wheels
     "collision":       -30.0,     # contacts between robot parts (max over substeps)
-    "torque_limit":     -0.1,     # sum max(|tau_pd| - tau_max, 0), PD torque before clipping
-    "lin_vel_smooth":   -0.05,    # |a_xy,t - a_xy,t-1|, a = base horizontal acceleration
-    "survival":          1.0,     # 1 per step while alive
+    "torque_limit":     -0.01,    # sum max(|tau_pd| - tau_max, 0), PD torque before clipping
+    "lin_vel_smooth":    0,       # |a_xy,t - a_xy,t-1|, a = base horizontal acceleration (was -0.05)
+    "survival":          1.0,     # 1 per second alive (control_dt per step)
     "wheel_symmetry":    0,     # (w_left - w_right)^2, wheel speeds (rad/s)
     "com_support":       2.0,     # e_before^2 - e_after^2, e = horizontal COM distance
                                   # from the support line between the wheel contacts
@@ -178,7 +194,8 @@ TRACKING_SCALE = 4.0             # tracking kernel exp(-TRACKING_SCALE * err^2)
 # ---------------------------------------------------------------------------
 # PPO hyperparameters
 # ---------------------------------------------------------------------------
-GAMMA = 0.995
+# At 100 Hz: discount horizon 1 / (1 - GAMMA) = 1 s, GAE horizon ~0.2 s.
+GAMMA = 0.99
 LAMBDA = 0.95
 CLIP_EPS = 0.2
 POLICY_LR = 5e-4
@@ -186,8 +203,10 @@ VALUE_LR = 0.001
 ENTROPY_COEF = 0.01
 SYMMETRY_COEF = 0.5          # weight of the left-right mirror loss on the policy mean
 EPOCHS = 5
-MINIBATCH = 512
-ROLLOUT_STEPS = 2048         # transitions per update, summed over environments
+MINIBATCH = 1024
+ROLLOUT_STEPS = 4096         # transitions per update, summed over environments
+                             # (256 steps = 2.56 s per environment at 100 Hz)
+OBS_CLIP = 5.0               # normalized observations are clipped to +/- this
 N_ENVS = 16                  # environments stepped together (ROLLOUT_STEPS / N_ENVS per env)
 MAX_GRAD_NORM = 0.5
 

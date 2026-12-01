@@ -54,6 +54,7 @@ from globals import (
     MAX_GRAD_NORM,
     MINIBATCH,
     N_ENVS,
+    OBS_CLIP,
     OBS_DIM,
     POLICY_LR,
     PUSH_CURRICULUM_STEP,
@@ -230,9 +231,15 @@ class VecCollector:
         for t in range(T):
             if self.viewer is not None and not self.viewer.is_running():
                 return None
-            # Normalize with stats from before these observations, then update
+            # Normalize with stats from before these observations, then
+            # update. A fresh normalizer (no data yet, std ~1e-6) is seeded
+            # with this batch first, so its first output isn't ~1e6.
+            fresh = norm.count < 1.0
+            if fresh:
+                norm.update_batch(self.obs)
             obs_t = torch.from_numpy(norm.normalize(self.obs)).float()
-            norm.update_batch(self.obs)
+            if not fresh:
+                norm.update_batch(self.obs)
             with torch.no_grad():  # don't build a graph during collection
                 action_t, raw_t, logp_t, _ = policy.sample(obs_t)
             actions = action_t.numpy()
@@ -397,9 +404,14 @@ def compute_gae(rewards, values, next_values, episode_ends):
     return advantages, advantages + values
 
 
+class UpdateStats(NamedTuple):
+    policy_loss: float        # last minibatch
+    value_loss: float         # last minibatch
+    explained_var: float      # 1 - Var(returns - V) / Var(returns), before the update
+
+
 def ppo_update(batch, agent):
-    """One PPO update on a RolloutBatch. Returns (policy_loss, value_loss)
-    of the last minibatch."""
+    """One PPO update on a RolloutBatch. Returns UpdateStats."""
     policy, value_net = agent.policy, agent.value_net
     T, N = batch.reward.shape
     obs = batch.obs.reshape(T * N, -1).to(device)
@@ -412,6 +424,9 @@ def ppo_update(batch, agent):
         episode_ends = torch.clamp(batch.done + batch.truncated, max=1.0)
         advantages, returns = compute_gae(batch.reward, values, next_values,
                                           episode_ends)
+        ret_var = torch.var(returns)
+        explained_var = float(1.0 - torch.var(returns - values) / ret_var) \
+            if ret_var > 0 else float("nan")
     advantages = advantages.reshape(-1)
     returns = returns.reshape(-1)
     advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
@@ -423,7 +438,8 @@ def ppo_update(batch, agent):
     norm = agent.norm
     mean = torch.as_tensor(norm.mean, dtype=obs.dtype, device=device)
     std = torch.as_tensor(norm.std, dtype=obs.dtype, device=device)
-    obs_mirror = (mirror_obs(obs * std + mean) - mean) / std
+    obs_mirror = torch.clamp((mirror_obs(obs * std + mean) - mean) / std,
+                             -OBS_CLIP, OBS_CLIP)
 
     n = T * N
     policy_loss = value_loss = torch.tensor(0.0)
@@ -457,7 +473,7 @@ def ppo_update(batch, agent):
             torch.nn.utils.clip_grad_norm_(value_net.parameters(), MAX_GRAD_NORM)
             agent.value_opt.step()
 
-    return policy_loss.item(), value_loss.item()
+    return UpdateStats(policy_loss.item(), value_loss.item(), explained_var)
 
 
 # ---------------------------------------------------------------------------
@@ -680,8 +696,8 @@ class EvalTracker:
         rising = any(ep.pose in ("fold", "mid") for ep in result.episodes) or train_folds
         log(f"\n=== Iter {it:4d}  |  {elapsed:7.1f}s elapsed (+{delta:4.1f}s, "
             f"sim {sim_speed:4.1f}x) " + "=" * 20)
-        log(f"  eval     return {result.mean_return:8.0f} (best {best_return:.0f})   "
-            f"reward/step {result.per_step_reward:+6.2f}   "
+        log(f"  eval     return {result.mean_return:8.2f} (best {best_return:.2f})   "
+            f"reward/step {result.per_step_reward:+.4f}   "
             f"survived {result.mean_survived:5.2f}s / {EPISODE_SECONDS:.0f}s")
         if rising:
             log(f"           rise {result.rise_rate:4.0%} in {result.mean_rise_time:4.2f}s   "
@@ -700,11 +716,16 @@ class EvalTracker:
                     f"({v:+.2f}, {w:+.2f})" for _t, v, w in ep.cmds)
                 for ep in recent) + "   (v m/s, w rad/s)")
 
-        # Every reward term (weighted, per step), split by the sign of its
-        # weight, in REWARD_WEIGHTS order; terms not active this eval show 0.
-        terms = result.per_step_terms
-        for label, sign in (("reward +", 1), ("       -", -1)):
+        # Every reward term (weighted, per second of simulated time, so the
+        # values compare with the weights), split by the sign of its weight,
+        # in REWARD_WEIGHTS order; terms not active this eval show 0.
+        # positive_clip is what the >= 0 clip added back.
+        dt = self.robots[0].control_dt
+        terms = {n: v / dt for n, v in result.per_step_terms.items()}
+        for label, sign in (("reward/s +", 1), ("         -", -1)):
             names = [n for n, w in REWARD_WEIGHTS.items() if w != 0 and (w > 0) == (sign > 0)]
+            if sign > 0 and "positive_clip" in terms:
+                names.append("positive_clip")
             log(f"  {label} " + "  ".join(f"{n} {terms.get(n, 0.0):+.3f}" for n in names))
         self._write_scenarios(it, result)
 
@@ -829,7 +850,7 @@ def _train_loop(collector, agent, logger, max_iters):
         if batch is None:
             logger.log(f"viewer closed at iteration {it}")
             break
-        ppo_update(batch, agent)
+        stats = ppo_update(batch, agent)
         iters_done = it + 1
 
         if it % EVAL_EVERY == 0:
@@ -845,6 +866,8 @@ def _train_loop(collector, agent, logger, max_iters):
                 logger.save_best(agent, it, best_return)
             finished = collector.pop_finished()
             tracker.record(it, result, best_return, finished)
+            logger.log(f"  critic   explained variance {stats.explained_var:+.2f}   "
+                       f"policy std {agent.policy.log_std.exp().mean():.3f}")
 
             # Curricula: commands widen when driving/turning pass; pushes
             # strengthen with push-scenario survival.

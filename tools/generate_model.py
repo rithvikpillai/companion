@@ -19,8 +19,7 @@ body with the ankle and foot replaced by a wheel:
 Thigh and shin sit side by side, so the knee can fold far past where in-line
 links would collide. The wheel is on the inside of the shin and, folded,
 tucks in on the inside of the thigh. The sides are set by shin_side and
-wheel_side. All joint ranges are symmetric about 0 (0 = straight leg); hip
-yaw is continuous.
+wheel_side. All joint ranges are symmetric about 0 (0 = straight leg).
 
 Edit PARAMS and re-run; tests/test_model.py checks the result.
 """
@@ -61,8 +60,9 @@ PARAMS = {
     "wheel_offset_y": 0.06,            # |wheel plane - shin plane|: just clears the shin
     "wheel_radius": 0.08, "wheel_half_width": 0.03, "wheel_mass": 0.3,
     # Joints (symmetric ranges about 0 = straight leg)
-    # None = continuous (no limit)
-    "range": {"hip_pitch": 2.9, "hip_roll": 0.6, "hip_yaw": None, "knee": 2.9},
+    # None = continuous (no limit). Hip yaw is limited: a free yaw lets the
+    # wheel axles swing, which makes balancing much harder to learn.
+    "range": {"hip_pitch": 2.9, "hip_roll": 0.6, "hip_yaw": 0.8, "knee": 2.9},
     "damping": 1.0, "wheel_damping": 0.02, "armature": 0.005,
     "timestep": 0.0025,                # physics step (s); policy = DECIMATION steps
     # Actuator limits: placeholders until the motors are chosen

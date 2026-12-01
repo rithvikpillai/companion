@@ -8,7 +8,8 @@ import numpy as np
 import torch
 
 from classes import PolicyNetwork, RunningNorm
-from globals import DECIMATION, OBS_LAYOUT, SCENE_PATH, WEIGHTS_DIR
+from globals import (DECIMATION, LEG_ACTION_SCALE, OBS_LAYOUT, SCENE_PATH, STAND_POSE,
+                     WEIGHTS_DIR)
 
 BEST_CHECKPOINT_NAME = "training_current_best.pt"
 
@@ -36,7 +37,8 @@ def _console_safe(text):
 # Checkpoints
 # ---------------------------------------------------------------------------
 
-ACTION_MAPPING = "leg=a*q_half,wheel=a*tau_max"
+ACTION_MAPPING = ("leg=stand" + repr(tuple(STAND_POSE)) + "+a*scale" + repr(tuple(LEG_ACTION_SCALE))
+                  + ",wheel=a*tau_max")
 
 
 class IncompatibleCheckpoint(ValueError):

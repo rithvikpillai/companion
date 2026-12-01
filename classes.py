@@ -16,7 +16,6 @@ from globals import (
     CMD_V_MAX_START,
     CMD_W_MAX_START,
     CONTACT_FORCE_THRESHOLD,
-    CONTINUOUS_JOINT_HALF_RANGE,
     CONTACT_TERMINATION,
     DECIMATION,
     DRIFT_TERMINATION,
@@ -27,14 +26,17 @@ from globals import (
     FRICTION_RANGE,
     HARD_START_POSE_PROBS,
     HEIGHT_TERMINATION,
+    LEG_ACTION_SCALE,
     LEG_FLOOR_BODIES,
     LEG_JOINTS,
     LEG_KD,
     LEG_KP,
     MAX_DRIFT,
     MAX_TILT_DEG,
+    OBS_CLIP,
     OBS_DIM,
     OBS_LAYOUT,
+    ONLY_POSITIVE_REWARDS,
     PUSH_INTERVAL_RANGE,
     PUSH_MAX_START,
     PUSH_YAW_KICK,
@@ -52,6 +54,7 @@ from globals import (
     ROLLING_FRICTION_RATIO,
     SCENE_PATH,
     STAND_POSE,
+    STEP_FREE_TERMS,
     STAND_TILT_MAX_DEG,
     STAND_VEL_MAX,
     START_CLEARANCE,
@@ -246,19 +249,20 @@ class RobotModel:
         self.leg_floor_geoms = geoms_of(LEG_FLOOR_BODIES)
         self.robot_geoms = [g for g in range(m.ngeom) if g != self.floor_geom]
 
-        # Leg joints: action a in [-1, 1] -> target a * half-range (0 = straight)
+        # Leg joints: half-ranges from scene.xml (inf for a continuous joint)
         leg_jnt = [_name_id(m, mj.mjtObj.mjOBJ_JOINT, n) for n in LEG_JOINTS]
         lo, hi = m.jnt_range[leg_jnt, 0], m.jnt_range[leg_jnt, 1]
         if not np.allclose(lo, -hi):
             raise ValueError(f"leg joint ranges in {SCENE_PATH} must be symmetric about 0")
-        # Continuous (unlimited) joints have no range: use a fixed action scale
         limited = m.jnt_limited[leg_jnt].astype(bool)
-        self.q_half = np.where(limited, hi, CONTINUOUS_JOINT_HALF_RANGE)
+        self.q_half = np.where(limited, hi, np.inf)
         self.q_limited = limited
         self.poses = {"fold": np.tile(FOLD_POSE, 2), "stand": np.tile(STAND_POSE, 2)}
         for name, q in self.poses.items():
             if np.any(np.abs(q) > self.q_half):
                 raise ValueError(f"{name} pose {q} is outside the joint ranges")
+        # Leg action a in [-1, 1] -> target stand + a * action_scale (globals)
+        self.action_scale = np.tile(np.asarray(LEG_ACTION_SCALE, dtype=np.float64), 2)
 
         # Actuators, found by the joint they drive (not by ctrl order).
         # Torque limits come from each actuator's ctrlrange in scene.xml.
@@ -449,12 +453,27 @@ class RobotModel:
         mj.mj_resetData(self.model, d)
         return height
 
+    def leg_targets(self, leg_action):
+        """Joint targets for a leg action in [-1, 1]: a residual around the
+        stand pose, clipped to the joint ranges."""
+        a = np.clip(leg_action, -1.0, 1.0)
+        return np.clip(self.poses["stand"] + self.action_scale * a, -self.q_half, self.q_half)
+
+    def leg_action_for_pose(self, q):
+        """The leg action whose targets are joint angles q (inverse of
+        leg_targets). Raises ValueError if q is out of the action's reach."""
+        a = (np.asarray(q, dtype=np.float64) - self.poses["stand"]) / self.action_scale
+        if np.any(np.abs(a) > 1.0 + 1e-9):
+            raise ValueError(f"pose {q} is outside the action range "
+                             f"(stand +/- {self.action_scale})")
+        return np.clip(a, -1.0, 1.0)
+
     def apply_action(self, action, rng=None):
         """One policy step: hold the leg targets for DECIMATION physics steps
         (PD torque recomputed each step), wheel torque, optional push."""
         d = self.data
         n_leg = len(self.leg_qpos)
-        targets = self.q_half * np.clip(action[:n_leg], -1.0, 1.0)
+        targets = self.leg_targets(action[:n_leg])
         wheel_tau = self.wheel_tau_max * np.clip(action[n_leg:], -1.0, 1.0)
         t0 = self.time
         was_risen = self.risen
@@ -766,19 +785,33 @@ class RobotModel:
     def step_reward(self, action, prev_action):
         """Weighted reward for the step just taken.
 
-        Returns (total, terms) where terms maps term name -> weighted value.
-        Terms with weight 0, or outside their phase (REWARD_PHASES), are
-        skipped.
+        Rate terms contribute weight * term * control_dt, and their sum is
+        clipped at >= 0 when ONLY_POSITIVE_REWARDS is set. STEP_FREE_TERMS
+        (potential differences and one-off events) contribute weight * term,
+        unscaled and after the clip, so they mean the same at any control rate.
+
+        Returns (total, terms) where terms maps term name -> weighted value;
+        a clip shows up as the extra term "positive_clip", so the terms always
+        add up to the total. Terms with weight 0, or outside their phase
+        (REWARD_PHASES), are skipped.
         """
         total = 0.0
+        events = 0.0   # STEP_FREE_TERMS: added after the clip
         terms = {}
         for name, weight in REWARD_WEIGHTS.items():
             if weight == 0.0 or not self._term_active(name):
                 continue
             value = weight * self._reward_term(name, action, prev_action)
+            if name in STEP_FREE_TERMS:
+                events += value
+            else:
+                value *= self.control_dt
+                total += value
             terms[name] = value
-            total += value
-        return float(total), terms
+        if ONLY_POSITIVE_REWARDS and total < 0.0:
+            terms["positive_clip"] = -total   # so the terms add up to the reward
+            total = 0.0
+        return float(total + events), terms
 
 
 # ---------------------------------------------------------------------------
@@ -795,7 +828,10 @@ def _tanh_squash(raw):
 class PolicyNetwork(nn.Module):
     """Tanh-squashed Gaussian policy over [-1, 1]^ACTION_DIM."""
 
-    INIT_LOG_STD = -1.2  # std ~= 0.30
+    # std ~= 0.61 (x LEG_ACTION_SCALE: ~0.3 rad on hip pitch / knee). In a
+    # 60-iteration check this reached 20 s stand episodes; -1.2 (0.30) was
+    # still at ~1.9 s.
+    INIT_LOG_STD = -0.5
 
     def __init__(self):
         super().__init__()
@@ -882,4 +918,4 @@ class RunningNorm:
         return np.sqrt(self.m2 / self.count) + 1e-6
 
     def normalize(self, x):
-        return (x - self.mean) / self.std
+        return np.clip((x - self.mean) / self.std, -OBS_CLIP, OBS_CLIP)

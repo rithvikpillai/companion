@@ -94,15 +94,18 @@ The policy outputs an action $a \in [-1, 1]^{10}$, and each policy step is held 
 
 **Legs** (components 1–8) set PD joint targets, recomputed at every physics step:
 
-$$q^{\text{target}}_j = a_j \, q^{\text{half}}_j,\qquad
+$$q^{\text{target}}_j = \operatorname{clip}\big(q^{\text{stand}}_j + a_j\, s_j,\ \pm q^{\text{half}}_j\big),\qquad
 \tau_j = \operatorname{clip}\big(K_p (q^{\text{target}}_j - q_j) - K_d \dot q_j,\ \pm\tau^{\max}_j\big)$$
 
+- The action is a **residual around `STAND_POSE`**: $a = 0$ holds the nominal stance. The scale $s$ (`LEG_ACTION_SCALE`) is 0.5 rad for hip pitch and knee and 0.25 rad for hip roll and hip yaw.
+- The earlier mapping $a\,q^{\text{half}}$ made $a = 0$ mean straight legs. It also turned the initial exploration noise into ~0.9 rad of random joint target every step, which saturated 36% of PD torques.
+- The fold is out of reach at this scale, so the rise stage will need a wider `RobotModel.action_scale`.
 - $q^{\text{half}}$ is each joint's half-range, read from `scene.xml`.
 - The gains are $K_p = 40$ N·m/rad and $K_d = 2$ N·m·s/rad.
 
 **Wheels** (components 9–10) are torque commands: $\tau = a\,\tau^{\max}$.
 
-**Control rate:** the policy acts every `DECIMATION` = 4 physics steps, so it runs at **125 Hz**.
+**Control rate:** the physics step is 2.5 ms. The policy acts every `DECIMATION` = 4 physics steps, so it runs at **100 Hz**.
 
 ---
 
@@ -165,7 +168,9 @@ An episode lasts at most 20 s (2,500 policy steps). Its start pose is drawn from
 - the torso or a hip roll motor touches the floor after the robot has risen;
 - the robot hasn't risen within 5 s of a fold or `mid` start.
 
-Contacts are checked on every physics substep. Termination adds a penalty (`RobotModel.terminal_penalty`): −20 for a crash (`FALL_PENALTY`), but only −5 for not rising in time (`RISE_TIMEOUT_PENALTY`), so crashing early is never the cheaper way out. Reaching the 20 s limit is a **truncation**, not a failure: the critic's estimate of the final state's value is still used to finish the return.
+Contacts are checked on every physics substep. Termination adds a penalty (`RobotModel.terminal_penalty`): −2 for a crash (`FALL_PENALTY`), but only −0.5 for not rising in time (`RISE_TIMEOUT_PENALTY`), so crashing early is never the cheaper way out.
+
+The penalties are in return units. Each step's reward is $\Delta t \sum_i w_i \phi_i$, with $\Delta t$ = 0.01 s, and it is clipped at ≥ 0 (`ONLY_POSITIVE_REWARDS`). Staying alive therefore never costs reward, and the terminal penalty is the only negative signal. Reaching the 20 s limit is a **truncation**, not a failure: the critic's estimate of the final state's value is still used to finish the return.
 
 ### 3.2 Commands
 
@@ -225,7 +230,7 @@ Vert^2$ (`SYMMETRY_COEF`) to the policy loss, where mirroring swaps the legs and
 **Data collection:**
 - `VecCollector` steps **16 environments at once**, with one batched policy call per step.
 - Episodes in progress carry over between batches.
-- Each update uses **2,048 transitions**: 128 steps from each of the 16 environments.
+- Each update uses **4,096 transitions**: 256 steps from each of the 16 environments.
 
 **Advantages and losses:**
 - Advantages come from GAE along each environment's time series. The recursion stops at every episode end, and the next state's value is zeroed only on terminations.
@@ -235,11 +240,13 @@ Vert^2$ (`SYMMETRY_COEF`) to the policy loss, where mirroring swaps the legs and
 
 | Hyperparameter | Value |
 |---|---|
-| γ / λ | 0.995 / 0.95 |
+| γ / λ | 0.99 / 0.95 (1 s discount horizon at 100 Hz) |
 | Clip ε / entropy coefficient | 0.2 / 0.01 |
 | Learning rates (Adam), policy / value | 5×10⁻⁴ / 1×10⁻³ |
-| Epochs / minibatch | 5 / 512 |
+| Transitions per update | 4,096 (256 steps × 16 environments) |
+| Epochs / minibatch | 5 / 1,024 |
 | Max gradient norm | 0.5 |
+| Normalized observation clip | ±5 (`OBS_CLIP`); the normalizer is seeded from the first batch |
 
 ### 3.6 Curricula, evaluation and stopping rule
 
@@ -277,7 +284,7 @@ flowchart TD
     INIT --> MC["make_collector: 16 RobotModels sharing<br/>one CommandSampler and one PushSchedule"]
     MC --> LOOP{"iteration < --iters ?"}
     LOOP -- no --> END["save weights, log and plots; return 1"]
-    LOOP -- yes --> COL["VecCollector.collect()<br/>128 steps × 16 envs → RolloutBatch"]
+    LOOP -- yes --> COL["VecCollector.collect()<br/>256 steps × 16 envs → RolloutBatch"]
     COL --> UPD["ppo_update(): values → compute_gae → 5 epochs × minibatches<br/>clipped surrogate + entropy; critic MSE"]
     UPD --> EV{"it % EVAL_EVERY == 0 ?"}
     EV -- no --> SV{"it % SAVE_EVERY == 0 ?"}

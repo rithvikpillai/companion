@@ -41,7 +41,7 @@
           <joint name="left_hip_roll" type="hinge" axis="1 0 0" range="-0.6 0.6"/>
           <geom name="left_hip_yaw_motor" type="cylinder" size="0.04 0.03" pos="0 0 -0.09" mass="0.15" contype="4" conaffinity="27" rgba="0.12 0.14 0.16 1"/>
           <body name="left_thigh" pos="0 0 -0.09">
-            <joint name="left_hip_yaw" type="hinge" axis="0 0 1"/>
+            <joint name="left_hip_yaw" type="hinge" axis="0 0 1" range="-0.8 0.8"/>
             <geom name="left_thigh_geom" type="box" size="0.03 0.025 0.09" pos="0 0 -0.12" mass="0.45" contype="4" conaffinity="27" rgba="0.42 0.57 0.80 1"/>
             <geom name="left_knee_motor" type="cylinder" size="0.045 0.03" pos="0 0 -0.21" euler="1.57079632679 0 0" mass="0.15" contype="4" conaffinity="27" rgba="0.12 0.14 0.16 1"/>
             <body name="left_shin" pos="0 0.055 -0.21">
@@ -62,7 +62,7 @@
           <joint name="right_hip_roll" type="hinge" axis="1 0 0" range="-0.6 0.6"/>
           <geom name="right_hip_yaw_motor" type="cylinder" size="0.04 0.03" pos="0 0 -0.09" mass="0.15" contype="4" conaffinity="27" rgba="0.12 0.14 0.16 1"/>
           <body name="right_thigh" pos="0 0 -0.09">
-            <joint name="right_hip_yaw" type="hinge" axis="0 0 1"/>
+            <joint name="right_hip_yaw" type="hinge" axis="0 0 1" range="-0.8 0.8"/>
             <geom name="right_thigh_geom" type="box" size="0.03 0.025 0.09" pos="0 0 -0.12" mass="0.45" contype="4" conaffinity="27" rgba="0.42 0.57 0.80 1"/>
             <geom name="right_knee_motor" type="cylinder" size="0.045 0.03" pos="0 0 -0.21" euler="1.57079632679 0 0" mass="0.15" contype="4" conaffinity="27" rgba="0.12 0.14 0.16 1"/>
             <body name="right_shin" pos="0 -0.055 -0.21">
