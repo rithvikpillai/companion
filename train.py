@@ -910,8 +910,12 @@ def view_result(checkpoint_path, pose="stand", cmd=None):
                 step_start = time.perf_counter()
                 obs_t = to_tensor(norm, robot.observe(prev_action))
                 action = policy.act(obs_t).squeeze(0).cpu().numpy()
+                n_cmds = len(robot.cmd_log)
                 robot.apply_action(action, rng=None)
-                if cmd is None and robot.time >= robot.next_cmd_time:
+                # Without an rng, apply_action sets (0, 0) on rising and at
+                # each resample; replace that with a random command.
+                if cmd is None and len(robot.cmd_log) > n_cmds:
+                    robot.cmd_log.pop()
                     robot._new_command(rng)
                     print(f"  t={robot.time:4.1f}s  new cmd v={robot.cmd[0]:+.2f}, "
                           f"w={robot.cmd[1]:+.2f}", flush=True)

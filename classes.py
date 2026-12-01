@@ -16,6 +16,7 @@ from globals import (
     CMD_V_MAX_START,
     CMD_W_MAX_START,
     CONTACT_FORCE_THRESHOLD,
+    CONTINUOUS_JOINT_HALF_RANGE,
     CONTACT_TERMINATION,
     DECIMATION,
     DRIFT_TERMINATION,
@@ -26,7 +27,6 @@ from globals import (
     FRICTION_RANGE,
     HARD_START_POSE_PROBS,
     HEIGHT_TERMINATION,
-    JOINT_LIMIT_MARGIN,
     LEG_FLOOR_BODIES,
     LEG_JOINTS,
     LEG_KD,
@@ -38,6 +38,7 @@ from globals import (
     PUSH_INTERVAL_RANGE,
     PUSH_MAX_START,
     PUSH_YAW_KICK,
+    PUSHES_ENABLED,
     RESET_POSE_PROBS,
     REWARD_PHASES,
     REWARD_WEIGHTS,
@@ -57,7 +58,7 @@ from globals import (
     STEP_MIN_AIR_TIME,
     TILT_TERMINATION,
     TORSIONAL_FRICTION_RATIO,
-    TRACKING_SIGMA,
+    TRACKING_SCALE,
     WHEEL_BODIES,
     WHEEL_GEOMS,
     WHEEL_JOINTS,
@@ -250,7 +251,10 @@ class RobotModel:
         lo, hi = m.jnt_range[leg_jnt, 0], m.jnt_range[leg_jnt, 1]
         if not np.allclose(lo, -hi):
             raise ValueError(f"leg joint ranges in {SCENE_PATH} must be symmetric about 0")
-        self.q_half = hi.copy()
+        # Continuous (unlimited) joints have no range: use a fixed action scale
+        limited = m.jnt_limited[leg_jnt].astype(bool)
+        self.q_half = np.where(limited, hi, CONTINUOUS_JOINT_HALF_RANGE)
+        self.q_limited = limited
         self.poses = {"fold": np.tile(FOLD_POSE, 2), "stand": np.tile(STAND_POSE, 2)}
         for name, q in self.poses.items():
             if np.any(np.abs(q) > self.q_half):
@@ -278,6 +282,7 @@ class RobotModel:
         self.cmd = np.zeros(2)
         self.fixed_cmd = None
         self.next_cmd_time = 0.0
+        self.cmd_log = []             # (time, v, w) of each command this episode
 
         # Pushes: random (strength from push_schedule) once risen, or, if
         # fixed_pushes is set, a scripted list of (time s, magnitude m/s).
@@ -326,6 +331,11 @@ class RobotModel:
 
         self._h_prev = 0.0            # base height at the start of the step
         self._just_risen = False      # risen during the last policy step
+        self._pd_tau_max = np.zeros(len(LEG_JOINTS))  # max |unclipped PD torque| last step
+        self._v_xy_prev = np.zeros(2)  # base horizontal velocity at the start of the step
+        self._acc_xy = np.zeros(2)     # base horizontal acceleration over the last step
+        self._acc_xy_prev = np.zeros(2)
+        self._support_err_prev = 0.0   # COM-to-support-line distance at step start
 
     # ---- episode lifecycle -------------------------------------------------
 
@@ -370,7 +380,8 @@ class RobotModel:
             q = self.poses[pose].copy()
         if rng is not None:
             q += rng.uniform(-joint_noise, joint_noise, size=len(q))
-        d.qpos[self.leg_qpos] = np.clip(q, -self.q_half, self.q_half)
+        d.qpos[self.leg_qpos] = np.where(self.q_limited,
+                                         np.clip(q, -self.q_half, self.q_half), q)
         if rng is not None and self.hard_starts:
             max_tilt = STAND_TILT_MAX_DEG if pose == "stand" else FOLD_TILT_MAX_DEG
             d.qpos[3:7] = _random_tilt_quat(rng, max_tilt)
@@ -404,6 +415,12 @@ class RobotModel:
         self._just_risen = False
         self._h_prev = float(d.qpos[2])
         self.cmd = np.zeros(2)
+        self.cmd_log = []
+        self._pd_tau_max[:] = 0.0
+        self._v_xy_prev = d.qvel[0:2].copy()
+        self._acc_xy[:] = 0.0
+        self._acc_xy_prev[:] = 0.0
+        self._support_err_prev = self._support_error()
         if self.risen:
             self._new_command(rng)
             self.next_push_time = self._next_push(rng)
@@ -442,14 +459,19 @@ class RobotModel:
         t0 = self.time
         was_risen = self.risen
         self._h_prev = float(d.qpos[2])
+        self._v_xy_prev = d.qvel[0:2].copy()
+        self._acc_xy_prev = self._acc_xy.copy()
+        self._support_err_prev = self._support_error()
         body_any = leg_any = False
         self_max = 0
+        pd_max = np.zeros(n_leg)
 
         for _ in range(DECIMATION):
             q = d.qpos[self.leg_qpos]
             qd = d.qvel[self.leg_dof]
-            d.ctrl[self.leg_act] = np.clip(LEG_KP * (targets - q) - LEG_KD * qd,
-                                           -self.leg_tau_max, self.leg_tau_max)
+            tau_pd = LEG_KP * (targets - q) - LEG_KD * qd
+            pd_max = np.maximum(pd_max, np.abs(tau_pd))
+            d.ctrl[self.leg_act] = np.clip(tau_pd, -self.leg_tau_max, self.leg_tau_max)
             d.ctrl[self.wheel_act] = wheel_tau
             mj.mj_step(self.model, d)
             self._scan_contacts()
@@ -466,6 +488,8 @@ class RobotModel:
         self._body_floor_any = body_any
         self._leg_floor_any = leg_any
         self._self_contacts_max = self_max
+        self._pd_tau_max = pd_max
+        self._acc_xy = (d.qvel[0:2] - self._v_xy_prev) / self.control_dt
 
         # Commands and pushes start when the robot rises
         self._just_risen = self.risen and not was_risen
@@ -479,8 +503,9 @@ class RobotModel:
         self.step_count += 1
 
     def _next_push(self, rng):
-        """Time of the next random push (None without an rng)."""
-        if rng is None:
+        """Time of the next random push (None without an rng, or with
+        pushes disabled)."""
+        if rng is None or not PUSHES_ENABLED:
             return None
         return self.time + rng.uniform(*PUSH_INTERVAL_RANGE)
 
@@ -643,6 +668,7 @@ class RobotModel:
         else:
             self.cmd = np.zeros(2)
         self.next_cmd_time = self.time + CMD_RESAMPLE_SECONDS
+        self.cmd_log.append((self.time, float(self.cmd[0]), float(self.cmd[1])))
 
     def heading_velocity(self):
         """(forward, lateral) base velocity in the heading frame (the world
@@ -677,45 +703,64 @@ class RobotModel:
             return self.risen and not np.any(self.cmd)
         raise KeyError(f"unknown reward phase {phase!r} for {name!r}")
 
+    def _support_error(self):
+        """Horizontal distance (m) of the robot's COM from the line through
+        the two wheel centers (the support line between the wheel contacts)."""
+        d = self.data
+        com = d.subtree_com[self.base_body][0:2]
+        p0 = d.xpos[self.wheel_bodies[0]][0:2]
+        p1 = d.xpos[self.wheel_bodies[1]][0:2]
+        line = p1 - p0
+        length = float(np.linalg.norm(line))
+        if length < 1e-9:
+            return float(np.linalg.norm(com - p0))
+        rel = com - p0
+        return abs(float(line[0] * rel[1] - line[1] * rel[0])) / length
+
     def _reward_term(self, name, action, prev_action):
         """Unweighted value of one reward term (see globals.REWARD_WEIGHTS)."""
         d = self.data
-        if name in ("lin_vel_tracking", "yaw_rate_tracking", "lateral_vel"):
+        if name in ("lin_vel_tracking", "ang_vel_tracking"):
             v_fwd, v_lat, wz = self.heading_velocity()
-            if name == "lin_vel_tracking":
-                return math.exp(-((self.cmd[0] - v_fwd) / TRACKING_SIGMA) ** 2)
-            if name == "yaw_rate_tracking":
-                return math.exp(-((self.cmd[1] - wz) / TRACKING_SIGMA) ** 2)
-            return v_lat ** 2
-        # if name == "rise_progress":
-        #     return max(0.0, float(d.qpos[2]) - self._h_prev) / self.target_height
-        # if name == "rise_bonus":
-        #     return 1.0 if self._just_risen else 0.0 
-        if name in ("alive", "survival"):
+            if name == "lin_vel_tracking":  # heading frame, v_cmd_y = 0
+                err2 = (self.cmd[0] - v_fwd) ** 2 + v_lat ** 2
+            else:
+                err2 = (self.cmd[1] - wz) ** 2
+            return math.exp(-TRACKING_SCALE * err2)
+        if name == "survival":
             return 1.0
+        if name == "rise_progress":
+            return max(0.0, float(d.qpos[2]) - self._h_prev) / self.target_height
+        if name == "rise_bonus":
+            return 1.0 if self._just_risen else 0.0
         if name == "z_vel":
             return d.qvel[2] ** 2
-        if name == "roll_pitch_rate":
+        if name == "ang_vel_xy":  # free joint: body-frame angular velocity
             return d.qvel[3] ** 2 + d.qvel[4] ** 2
-        if name == "tilt":
+        if name == "orientation":
             g = self.gravity_body()
             return g[0] ** 2 + g[1] ** 2
-        if name == "height":
-            return (float(d.qpos[2]) - self.target_height) ** 2
-        if name == "stand_still":
-            q = d.qpos[self.leg_qpos]
-            return (np.sum(d.qvel[self.wheel_dof] ** 2) + np.sum(d.qvel[self.leg_dof] ** 2)
-                    + np.sum((q - self.poses["stand"]) ** 2))
+        if name == "base_height":
+            return abs(self.target_height - float(d.qpos[2]))
+        if name == "joint_acc":
+            return (np.sum(d.qacc[self.leg_dof] ** 2)
+                    + np.sum(d.qacc[self.wheel_dof] ** 2))
         if name == "action_rate":
             return np.sum((action - prev_action) ** 2)
-        if name == "torque":
-            return (np.sum((d.ctrl[self.leg_act] / self.leg_tau_max) ** 2)
-                    + np.sum((d.ctrl[self.wheel_act] / self.wheel_tau_max) ** 2))
-        if name == "joint_limit":
-            q = np.abs(d.qpos[self.leg_qpos])
-            return np.sum(np.maximum(0.0, q - JOINT_LIMIT_MARGIN * self.q_half))
-        if name == "self_collision":
+        if name == "joint_torque":
+            return (np.sum(d.ctrl[self.leg_act] ** 2)
+                    + np.sum(d.ctrl[self.wheel_act] ** 2))
+        if name == "collision":
             return float(self._self_contacts_max)
+        if name == "torque_limit":
+            return np.sum(np.maximum(self._pd_tau_max - self.leg_tau_max, 0.0))
+        if name == "lin_vel_smooth":
+            return float(np.linalg.norm(self._acc_xy - self._acc_xy_prev))
+        if name == "wheel_symmetry":
+            w = d.qvel[self.wheel_dof]
+            return (w[0] - w[1]) ** 2
+        if name == "com_support":
+            return self._support_err_prev ** 2 - self._support_error() ** 2
         raise KeyError(f"unknown reward term {name!r}")
 
     def step_reward(self, action, prev_action):

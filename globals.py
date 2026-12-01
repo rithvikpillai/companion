@@ -159,7 +159,7 @@ REWARD_WEIGHTS = {
     "collision":       -30.0,     # contacts between robot parts (max over substeps)
     "torque_limit":     -0.1,     # sum max(|tau_pd| - tau_max, 0), PD torque before clipping
     "lin_vel_smooth":   -0.05,    # |a_xy,t - a_xy,t-1|, a = base horizontal acceleration
-    "survival":          1,    # t (s since reset)
+    "survival":          1.0,     # 1 per step while alive
     "wheel_symmetry":    0,     # (w_left - w_right)^2, wheel speeds (rad/s)
     "com_support":       2.0,     # e_before^2 - e_after^2, e = horizontal COM distance
                                   # from the support line between the wheel contacts
