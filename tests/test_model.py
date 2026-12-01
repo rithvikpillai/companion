@@ -106,10 +106,10 @@ def test_fold_pose_rests_on_body_and_wheels(robot):
     robot._place_on_floor(0.0)
     mj.mj_forward(robot.model, robot.data)
     gaps = _floor_gaps(robot)
-    for name in ("base_box", "left_wheel_geom", "right_wheel_geom"):
+    for name in ("torso", "left_wheel_geom", "right_wheel_geom"):
         assert abs(gaps[name]) < 1e-3, f"{name} should rest on the floor ({gaps[name]:.4f})"
     for name, gap in gaps.items():
-        if name not in ("base_box", "left_wheel_geom", "right_wheel_geom"):
+        if name not in ("torso", "left_wheel_geom", "right_wheel_geom"):
             assert gap > 1e-3, f"{name} touches the floor in the fold ({gap:.4f})"
     robot._scan_contacts()
     assert robot._self_contacts == 0, "robot parts overlap in the fold pose"

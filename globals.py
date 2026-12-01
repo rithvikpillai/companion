@@ -14,9 +14,9 @@ WEIGHTS_DIR = "weights"
 # to both legs (LEG_JOINTS order). All joint ranges are symmetric about 0, and
 # 0 = straight leg. In the fold each thigh points up beside the torso and the
 # shin (outside the thigh) folds down alongside it, with the wheel (inside the
-# shin) at the bottom next to the torso: body and both wheels rest on the
-# floor (hip pitch solved for that exact contact).
-FOLD_POSE = (-2.7459, 0.0, 0.0, 2.6)   # compact transport fold
+# shin) at the bottom: torso and both wheels rest on the floor (hip pitch
+# solved for that exact contact).
+FOLD_POSE = (-2.8084, 0.0, 0.0, 2.6)   # compact transport fold
 STAND_POSE = (-0.5, 0.0, 0.0, 1.0)     # nominal stance; target height derived from it
 RESET_POSE_PROBS = {"fold": 0.3, "stand": 0.7}  # training reset mix
 START_CLEARANCE = 0.002        # lowest robot part starts this far above the floor (m)
@@ -66,9 +66,11 @@ WHEEL_GEOMS = ["left_wheel_geom", "right_wheel_geom"]
 WHEEL_BODIES = ["left_wheel", "right_wheel"]
 # Floor contact by these bodies ends the episode (BODY_FLOOR_BODIES only once
 # the robot has risen from the fold; LEG_FLOOR_BODIES always).
-BODY_FLOOR_BODIES = ["base"]
-LEG_FLOOR_BODIES = ["left_hip_pitch_link", "left_hip_roll_link", "left_thigh", "left_shin",
-                    "right_hip_pitch_link", "right_hip_roll_link", "right_thigh", "right_shin"]
+# The hip roll motors (on the hip pitch links) sit beside the torso, just above
+# the floor in the fold, so they count as body.
+BODY_FLOOR_BODIES = ["base", "left_hip_pitch_link", "right_hip_pitch_link"]
+LEG_FLOOR_BODIES = ["left_hip_roll_link", "left_thigh", "left_shin",
+                    "right_hip_roll_link", "right_thigh", "right_shin"]
 
 # Leg action a in [-1, 1] maps to the joint target a * (joint half-range), with
 # the half-ranges read from scene.xml: a = 0 is straight, a = +-1 a joint limit.

@@ -5,7 +5,7 @@
 Leg layout (per side, from the torso outward), modeled on a humanoid lower
 body with the ankle and foot replaced by a wheel:
 
-  torso box + transverse "pelvis" cylinder (holds both hip pitch motors)
+  torso cylinder (axis y) + coaxial "pelvis" cylinder (holds both hip pitch motors)
     -> hip pitch joint (axis y) at the pelvis cylinder's end
        -> large hip roll motor (axis x), outboard of the pelvis
           -> hip roll joint (axis x)
@@ -31,13 +31,14 @@ import numpy as np
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 PARAMS = {
-    # Torso
-    "base_half": (0.14, 0.18, 0.10),   # box half-sizes x, y, z (m)
+    # Torso: a cylinder lying across the robot (axis y)
+    "torso_radius": 0.06,              # a bit larger than the hip roll motors
+    "torso_half_len": 0.09,            # 0.18 m long
     "base_mass": 3.4,
     "pelvis_radius": 0.05,             # transverse cylinder holding the hip pitch motors
-    "pelvis_z": 0.0,                   # its axis height above the torso centre
+    "pelvis_z": 0.03,                  # its axis height above the torso axis
     "pelvis_mass": 0.6,
-    "hip_y": 0.23,                     # hip pitch joint: at the pelvis cylinder's end
+    "hip_y": 0.12,                     # hip pitch joint: at the pelvis cylinder's end
     # Hip roll motor (axis x), outboard of the hip pitch joint
     "roll_offset_y": 0.055,            # thigh plane = hip_y + roll_offset_y
     "roll_radius": 0.05, "roll_half_len": 0.05, "roll_mass": 0.25,
@@ -58,7 +59,7 @@ PARAMS = {
     "shin_mass": 0.5,
     # Wheel: beside the shin (wheel_side -1 = interior, +1 = exterior)
     "wheel_side": -1,
-    "wheel_offset_y": 0.12,            # |wheel plane - shin plane|
+    "wheel_offset_y": 0.06,            # |wheel plane - shin plane|: just clears the shin
     "wheel_radius": 0.08, "wheel_half_width": 0.03, "wheel_mass": 0.3,
     # Joints (symmetric ranges about 0 = straight leg)
     "range": {"hip_pitch": 2.9, "hip_roll": 0.6, "hip_yaw": 0.8, "knee": 2.9},
@@ -184,7 +185,6 @@ def _mjcf_body(b, p, ind):
 
 
 def build_mjcf(p):
-    bx, by, bz = p["base_half"]
     legs = [leg_bodies(p, s)[0] for s in (+1, -1)]
     # Default pose: legs straight, wheels 5 mm above the floor
     straight = (p["yaw_drop"] + p["thigh_len"] + p["shin_len"] + p["wheel_radius"]
@@ -227,7 +227,7 @@ def build_mjcf(p):
     <geom name="floor" type="plane" size="4 4 0.1" contype="{fct}" conaffinity="{fca}" rgba="0.25 0.28 0.30 1"/>
     <body name="base" pos="0 0 {straight:.4f}">
       <freejoint/>
-      <geom name="base_box" type="box" size="{_f(bx, by, bz)}" mass="{p["base_mass"]}" contype="{bct}" conaffinity="{bca}" rgba="{COLORS["body"]}"/>
+      <geom name="torso" type="cylinder" size="{_f(p["torso_radius"], p["torso_half_len"])}" euler="{ROT_X}" mass="{p["base_mass"]}" contype="{bct}" conaffinity="{bca}" rgba="{COLORS["body"]}"/>
       <geom name="pelvis" type="cylinder" size="{_f(p["pelvis_radius"], p["hip_y"])}" pos="0 0 {p["pelvis_z"]}" euler="{ROT_X}" mass="{p["pelvis_mass"]}" contype="{bct}" conaffinity="{bca}" rgba="{COLORS["motor"]}"/>
       <site name="imu" pos="0 0 0" size="0.01" rgba="1 0 0 1"/>
 {chr(10).join(body_lines)}
@@ -267,8 +267,7 @@ def build_urdf(p, model):
         out.append("  </link>")
         return out
 
-    bx, by, bz = p["base_half"]
-    base_geoms = [dict(type="box", size=(bx, by, bz)),
+    base_geoms = [dict(type="cylinder", size=(p["torso_radius"], p["torso_half_len"]), euler=ROT_X),
                   dict(type="cylinder", size=(p["pelvis_radius"], p["hip_y"]),
                        pos=(0, 0, p["pelvis_z"]), euler=ROT_X)]
     lines = ['<?xml version="1.0"?>',
