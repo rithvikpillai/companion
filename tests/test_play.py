@@ -1,0 +1,86 @@
+"""Keyboard teleop for play.py (no viewer window is opened).
+
+Run from the repo root:  python -m pytest tests
+"""
+import os
+import sys
+import time
+
+import numpy as np
+import pytest
+import torch
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+os.chdir(ROOT)  # RobotModel loads scene.xml relative to the repo
+
+import play  # noqa: E402
+from globals import ACTION_DIM, CMD_V_MAX_LIMIT, CMD_W_MAX_LIMIT  # noqa: E402
+
+
+def test_arrow_keys_step_and_clamp_the_command():
+    t = play.Teleop(v_max=0.3, w_max=0.2)
+    t.on_key(play.KEY_UP)
+    t.on_key(play.KEY_UP)
+    assert t.command == (pytest.approx(0.2), 0.0)
+    for _ in range(10):
+        t.on_key(play.KEY_UP)
+    assert t.command[0] == pytest.approx(0.3)           # clamped to v_max
+    t.on_key(play.KEY_LEFT)                              # left = turn left = +w
+    assert t.command[1] == pytest.approx(0.1)
+    for _ in range(10):
+        t.on_key(play.KEY_RIGHT)
+    assert t.command[1] == pytest.approx(-0.2)          # clamped to -w_max
+    for _ in range(3):
+        t.on_key(play.KEY_DOWN)
+    assert t.command[0] == 0.0                           # exactly 0, no float drift
+    t.on_key(ord("A"))                                   # other keys are ignored
+    assert t.command == (0.0, pytest.approx(-0.2))
+
+
+def test_enter_stops_and_delete_requests_one_reset():
+    t = play.Teleop()
+    t.on_key(play.KEY_UP)
+    t.on_key(play.KEY_LEFT)
+    t.on_key(play.KEY_ENTER)
+    assert t.command == (0.0, 0.0) and not t.take_reset_request()
+    t.on_key(play.KEY_UP)
+    t.on_key(play.KEY_DELETE)
+    assert t.command == (0.0, 0.0)
+    assert t.take_reset_request() and not t.take_reset_request()
+
+
+def test_trained_ranges_from_checkpoint_metadata():
+    assert play.trained_ranges({}) == (CMD_V_MAX_LIMIT, CMD_W_MAX_LIMIT)
+    meta = {"curriculum": {"stage": 1, "v_max": 0.6, "w_max": 0.0}}
+    assert play.trained_ranges(meta) == (0.6, 0.0)
+
+
+def test_find_latest_checkpoint(tmp_path):
+    assert play.find_latest_checkpoint(str(tmp_path)) is None
+    paths = []
+    for i, name in enumerate(("run_a", "run_b")):
+        d = tmp_path / name
+        d.mkdir()
+        p = d / play.BEST_CHECKPOINT_NAME
+        p.write_bytes(b"x")
+        os.utime(p, (time.time() + i, time.time() + i))
+        paths.append(str(p))
+    assert play.find_latest_checkpoint(str(tmp_path)) == paths[1]
+
+
+def test_policy_step_follows_the_keyboard_command():
+    from classes import PolicyNetwork, RobotModel, RunningNorm
+    torch.manual_seed(0)
+    policy, norm, robot = PolicyNetwork(), RunningNorm(), RobotModel()
+    norm.update_batch(np.zeros((2, norm.mean.size)))
+    robot.reset(rng=None, pose="stand")
+    prev = np.zeros(ACTION_DIM)
+    for _ in range(int(1.0 / robot.control_dt)):   # past no resample, but 1 s of steps
+        prev = play.policy_step(robot, policy, norm, prev, (0.4, -0.2))
+        assert prev.shape == (ACTION_DIM,) and np.all(np.abs(prev) <= 1.0)
+    np.testing.assert_allclose(robot.cmd, [0.4, -0.2])
+    # A resample (every CMD_RESAMPLE_SECONDS) keeps the keyboard command
+    robot.time = robot.next_cmd_time
+    play.policy_step(robot, policy, norm, prev, (0.4, -0.2))
+    np.testing.assert_allclose(robot.cmd, [0.4, -0.2])

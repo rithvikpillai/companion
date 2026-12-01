@@ -328,3 +328,102 @@ def test_evaluate_runs_every_scenario(agent):
     assert len(result.episodes) == len(EVAL_SCENARIOS) * len(EVAL_SEEDS)
     folds = [ep for ep in result.episodes if ep.pose == "fold"]
     assert all(ep.scenario in ("rise", "rise_drive") for ep in folds)
+
+
+# ---------------------------------------------------------------------------
+# Staged command curriculum: stand -> drive -> drive_turn
+# ---------------------------------------------------------------------------
+
+def _stage_names():
+    from globals import CMD_STAGES
+    return [s["name"] for s in CMD_STAGES]
+
+
+def test_command_curriculum_walks_the_stages():
+    from classes import CommandSampler
+    from globals import (CMD_STAGE_STREAK, CMD_V_MAX_LIMIT, CMD_V_MAX_START,
+                         CMD_W_MAX_LIMIT, CMD_W_MAX_START)
+    s = CommandSampler()
+    cur = train.CommandCurriculum(s)
+    assert _stage_names() == ["stand", "drive", "drive_turn"]
+    # Stand: commands are all zero, no range to grow
+    assert cur.name == "stand" and s.v_max == 0.0 and s.w_max == 0.0
+    rng = np.random.default_rng(0)
+    assert not np.any([s.sample(rng) for _ in range(50)])
+    for _ in range(CMD_STAGE_STREAK - 1):
+        assert cur.update(True) == "" and cur.name == "stand"
+    assert cur.update(True).startswith("advanced") and cur.name == "drive"
+    # Drive: v starts at its start range, w stays 0 (no turning commands)
+    assert s.v_max == pytest.approx(CMD_V_MAX_START) and s.w_max == 0.0
+    cmds = np.array([s.sample(rng) for _ in range(200)])
+    assert np.all(cmds[:, 1] == 0.0) and np.any(cmds[:, 0] != 0.0)
+    widened = 0
+    while not cur.at_stage_limit():
+        assert cur.update(True) == "widened"
+        widened += 1
+    assert s.v_max == pytest.approx(CMD_V_MAX_LIMIT)
+    assert widened == round((CMD_V_MAX_LIMIT - CMD_V_MAX_START) / 0.1)
+    for _ in range(CMD_STAGE_STREAK - 1):
+        cur.update(True)
+    assert cur.update(True).startswith("advanced") and cur.name == "drive_turn"
+    # Drive + turn: v stays at its limit, w starts
+    assert s.v_max == pytest.approx(CMD_V_MAX_LIMIT)
+    assert s.w_max == pytest.approx(CMD_W_MAX_START)
+    while not cur.complete:
+        cur.update(True)
+    assert s.w_max == pytest.approx(CMD_W_MAX_LIMIT) and cur.is_last
+    assert cur.update(True) == "" and cur.name == "drive_turn"  # nowhere further
+
+
+def test_command_curriculum_needs_consecutive_passes_at_the_limit():
+    from classes import CommandSampler
+    cur = train.CommandCurriculum(CommandSampler())
+    cur.update(True)
+    cur.update(False)            # breaks the streak
+    cur.update(True)
+    assert cur.name == "stand"
+    cur.update(True)
+    assert cur.name == "drive"
+
+
+def test_command_curriculum_narrows_after_two_failures_not_below_start():
+    from classes import CommandSampler
+    from globals import CMD_V_MAX_START
+    s = CommandSampler()
+    cur = train.CommandCurriculum(s, stage=1)   # drive
+    cur.update(True)
+    cur.update(True)
+    assert s.v_max == pytest.approx(CMD_V_MAX_START + 0.2)
+    assert cur.update(False) == ""
+    assert cur.update(False) == "narrowed"
+    assert s.v_max == pytest.approx(CMD_V_MAX_START + 0.1)
+    for _ in range(6):
+        cur.update(False)
+    assert s.v_max == pytest.approx(CMD_V_MAX_START)
+    assert cur.name == "drive"   # never demoted to an earlier stage
+    stand = train.CommandCurriculum(CommandSampler())
+    assert stand.update(False) == "" and stand.update(False) == ""
+
+
+def test_command_curriculum_state_roundtrip():
+    from classes import CommandSampler
+    a = train.CommandCurriculum(CommandSampler(), stage=1)
+    a.update(True)
+    b = train.CommandCurriculum(CommandSampler())
+    b.restore(a.state())
+    assert b.state() == a.state() and b.name == "drive"
+    assert b.sampler.types == a.sampler.types and b.sampler.probs == a.sampler.probs
+
+
+def test_evaluation_runs_only_the_stage_scenarios(agent):
+    from classes import CommandSampler, PushSchedule
+    from globals import EVAL_SEEDS
+    specs = train.scenario_specs(CommandSampler(), PushSchedule(), names=("stand",))
+    assert {sc["name"] for sc, *_ in specs} == {"stand"} and len(specs) == len(EVAL_SEEDS)
+    cur = train.CommandCurriculum(CommandSampler(), stage=1)
+    result = train.evaluate(train.make_eval_robots(), agent, cur.sampler,
+                            PushSchedule(), names=cur.scenarios)
+    assert set(result.scenarios) == {"stand", "drive"}
+    with pytest.raises(ValueError):
+        train.evaluate(train.make_eval_robots(), agent, cur.sampler, PushSchedule(),
+                       names=("nope",))

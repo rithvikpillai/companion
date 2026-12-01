@@ -273,10 +273,22 @@ Vert^2$ (`SYMMETRY_COEF`) to the policy loss, where mirroring swaps the legs and
 - Each scenario's command and push strength are **capped at the current curriculum level**, so evaluation never tests beyond what training has reached.
 
 **Curricula:**
-- **Commands:** the ranges widen by 0.1 when drive, turn and drive_turn all pass, and narrow after two failed evaluations in a row.
+- **Commands** run in three stages (`CMD_STAGES`, `train.CommandCurriculum`). Each stage sets the training command mix and the scenarios it is evaluated on; only those scenarios run.
+
+  | Stage | Training commands | Range it grows | Evaluated on |
+  |---|---|---|---|
+  | 1 stand | (0, 0) only | — | stand |
+  | 2 drive | 25% stand, 75% straight | v: ±0.3 → ±1.0 m/s | stand, drive |
+  | 3 drive_turn | 25% stand, 25% straight, 15% turn, 35% combined (v at ±1.0) | ω: ±0.3 → ±1.0 rad/s | stand, drive, turn, drive_turn |
+
+  - The stage's range widens by 0.1 after each evaluation in which all of the stage's scenarios pass. It narrows by 0.1 after two failures in a row, but never below its start, and a stage is never demoted.
+  - Once the range is at its limit (stand has none), 2 passing evaluations in a row (`CMD_STAGE_STREAK`) start the next stage.
+  - The fastest possible path is 2 + 9 + 9 = 20 evaluations, about 200 iterations.
+  - The curriculum state is saved in every checkpoint, and `--load` resumes it.
+  - `training_current_best.pt` is ranked by curriculum progress first, then by the fraction of scenarios passed, then by return.
 - **Pushes:** $P_{\max}$ goes up by 0.1 m/s when push-scenario survival is at least 80%, and down by 0.1 when it is below 50%.
 
-**Stopping rule:** every scenario passes in 2 evaluations in a row, with the command ranges at ±1.0 and $P_{\max} \ge 1.0$ m/s.
+**Stopping rule:** the command curriculum is in its last stage at ±1.0 m/s and ±1.0 rad/s, and every scenario passes in 2 evaluations in a row. When pushes are on, $P_{\max} \ge 1.0$ m/s is also required.
 
 ---
 

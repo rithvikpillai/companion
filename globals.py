@@ -117,6 +117,30 @@ CMD_V_MAX_LIMIT = 1.0            # curriculum end ranges (parameters.md)
 CMD_W_MAX_LIMIT = 1.0
 CMD_CURRICULUM_STEP = 0.1        # range change per evaluation
 
+# Command curriculum, in stages (train.CommandCurriculum). Each stage sets the
+# training command mix ("types", over the CMD_TYPE_PROBS kinds) and the
+# evaluation scenarios that must pass. "grow" is the range the stage widens:
+#   - it starts at CMD_*_MAX_START; ranges grown by earlier stages stay at
+#     their limits, and ranges not grown yet are 0;
+#   - it widens by CMD_CURRICULUM_STEP after each evaluation in which all the
+#     stage's scenarios pass, and narrows after two failures in a row (never
+#     below the start);
+#   - once it is at its limit (the stand stage has no range), the next stage
+#     starts after CMD_STAGE_STREAK passing evaluations in a row.
+# Each stage keeps some stand commands so earlier skills aren't forgotten.
+CMD_STAGES = [
+    {"name": "stand", "grow": None,
+     "types": {"stand": 1.0},
+     "scenarios": ("stand",)},
+    {"name": "drive", "grow": "v",
+     "types": {"stand": 0.25, "straight": 0.75},
+     "scenarios": ("stand", "drive")},
+    {"name": "drive_turn", "grow": "w",
+     "types": CMD_TYPE_PROBS,
+     "scenarios": ("stand", "drive", "turn", "drive_turn")},
+]
+CMD_STAGE_STREAK = 2             # passes in a row at a stage's limit to move on
+
 # ---------------------------------------------------------------------------
 # Observation noise (from parameters.md)
 # ---------------------------------------------------------------------------

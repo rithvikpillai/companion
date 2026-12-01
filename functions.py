@@ -143,17 +143,18 @@ class RunLogger:
             f.write("\n".join(self.lines))
         return path
 
-    def save_weights(self, agent, it, best_return, success=False):
-        """Snapshot weights to t<it>_<timestamp>.pt, plus a log snapshot."""
+    def save_weights(self, agent, it, best_return, success=False, extra=None):
+        """Snapshot weights to t<it>_<timestamp>.pt, plus a log snapshot.
+        `extra` (e.g. curriculum state) is merged into the metadata."""
         path = self.path(f"t{it}_{_timestamp()}.pt")
         agent.save(path, {"iteration": it, "success": success,
-                          "best_return": best_return})
+                          "best_return": best_return, **(extra or {})})
         self.save_log(it)
         return path
 
-    def save_best(self, agent, it, best_return, success=False):
+    def save_best(self, agent, it, best_return, success=False, extra=None):
         """Overwrite training_current_best.pt."""
         path = self.path(BEST_CHECKPOINT_NAME)
         agent.save(path, {"iteration": it, "success": success,
-                          "best_return": best_return})
+                          "best_return": best_return, **(extra or {})})
         return path

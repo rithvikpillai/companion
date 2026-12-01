@@ -25,6 +25,8 @@ from functions import RunLogger, load_checkpoint, save_checkpoint
 from globals import (
     ACTION_DIM,
     CMD_CURRICULUM_STEP,
+    CMD_STAGES,
+    CMD_STAGE_STREAK,
     CMD_V_MAX_LIMIT,
     CMD_V_MAX_START,
     CMD_W_MAX_LIMIT,
@@ -135,6 +137,7 @@ class Agent:
     policy_opt: torch.optim.Optimizer
     value_opt: torch.optim.Optimizer
     norm: RunningNorm
+    metadata: dict = field(default_factory=dict)  # from the loaded checkpoint, if any
 
     @classmethod
     def create(cls, checkpoint_path=None):
@@ -159,7 +162,8 @@ class Agent:
         for opt, lr in ((policy_opt, POLICY_LR), (value_opt, VALUE_LR)):
             for group in opt.param_groups:
                 group["lr"] = lr
-        return cls(policy, value_net, policy_opt, value_opt, norm)
+        return cls(policy, value_net, policy_opt, value_opt, norm,
+                   dict(extras.get("metadata", {})))
 
     def save(self, path, metadata):
         save_checkpoint(path, self.policy, self.norm, metadata,
@@ -354,30 +358,119 @@ class PushCurriculum:
         return f"pushes up to {self.schedule.max_vel:.1f} m/s{hard}"
 
 
-class CommandCurriculum:
-    """Widens the command ranges by CMD_CURRICULUM_STEP after each passed
-    evaluation (up to the limits); narrows them after two failures in a row
-    (down to the start ranges)."""
+_RANGE_ATTR = {"v": ("v_max", CMD_V_MAX_START, CMD_V_MAX_LIMIT),
+               "w": ("w_max", CMD_W_MAX_START, CMD_W_MAX_LIMIT)}
 
-    def __init__(self, sampler):
+
+class CommandCurriculum:
+    """Staged command curriculum over globals.CMD_STAGES (stand -> drive ->
+    drive_turn). It owns the shared CommandSampler's type mix and ranges.
+
+    Within a stage, the stage's range widens by CMD_CURRICULUM_STEP after each
+    evaluation in which all the stage's scenarios pass, and narrows after two
+    failures in a row (not below its start). Once the range is at its limit,
+    CMD_STAGE_STREAK passes in a row move on to the next stage.
+    """
+
+    def __init__(self, sampler, stage=0):
         self.sampler = sampler
+        self.set_stage(stage)
+
+    # ---- state -------------------------------------------------------------
+
+    @property
+    def spec(self):
+        return CMD_STAGES[self.stage]
+
+    @property
+    def name(self):
+        return self.spec["name"]
+
+    @property
+    def scenarios(self):
+        """Evaluation scenarios this stage is judged on."""
+        return tuple(self.spec["scenarios"])
+
+    @property
+    def is_last(self):
+        return self.stage == len(CMD_STAGES) - 1
+
+    def at_stage_limit(self):
+        grow = self.spec["grow"]
+        if grow is None:
+            return True
+        attr, _start, limit = _RANGE_ATTR[grow]
+        return getattr(self.sampler, attr) >= limit - 1e-9
+
+    @property
+    def complete(self):
+        """Final stage, with its range at the limit."""
+        return self.is_last and self.at_stage_limit()
+
+    def set_stage(self, stage):
+        """Enter a stage: its type mix, earlier stages' ranges at their
+        limits, its own range at the start, later ones at 0."""
+        if not 0 <= stage < len(CMD_STAGES):
+            raise ValueError(f"no command stage {stage}")
+        self.stage = stage
         self.fail_streak = 0
+        self.pass_streak = 0
+        s = self.sampler
+        s.types = list(self.spec["types"])
+        s.probs = [float(p) for p in self.spec["types"].values()]
+        grown_before = {CMD_STAGES[j]["grow"] for j in range(stage)}
+        for key, (attr, start, limit) in _RANGE_ATTR.items():
+            value = limit if key in grown_before else start if key == self.spec["grow"] else 0.0
+            setattr(s, attr, value)
+
+    def state(self):
+        """Checkpoint metadata, to resume with restore()."""
+        return {"stage": self.stage, "v_max": self.sampler.v_max,
+                "w_max": self.sampler.w_max}
+
+    def restore(self, state):
+        self.set_stage(int(state["stage"]))
+        self.sampler.v_max = float(state["v_max"])
+        self.sampler.w_max = float(state["w_max"])
+
+    # ---- update --------------------------------------------------------------
+
+    def _step(self, direction):
+        attr, start, limit = _RANGE_ATTR[self.spec["grow"]]
+        value = getattr(self.sampler, attr) + direction * CMD_CURRICULUM_STEP
+        setattr(self.sampler, attr, round(min(limit, max(start, value)), 6))
 
     def update(self, passed):
-        s = self.sampler
-        if passed:
-            self.fail_streak = 0
-            s.v_max = min(CMD_V_MAX_LIMIT, s.v_max + CMD_CURRICULUM_STEP)
-            s.w_max = min(CMD_W_MAX_LIMIT, s.w_max + CMD_CURRICULUM_STEP)
-        else:
+        """Apply one evaluation's outcome (all of this stage's scenarios
+        passed or not). Returns a short description of any change, or ""."""
+        if not passed:
+            self.pass_streak = 0
             self.fail_streak += 1
-            if self.fail_streak >= 2:
+            if self.fail_streak >= 2 and self.spec["grow"] is not None:
                 self.fail_streak = 0
-                s.v_max = max(CMD_V_MAX_START, s.v_max - CMD_CURRICULUM_STEP)
-                s.w_max = max(CMD_W_MAX_START, s.w_max - CMD_CURRICULUM_STEP)
+                before = self.level()
+                self._step(-1)
+                return "narrowed" if self.level() != before else ""
+            return ""
+        self.fail_streak = 0
+        if not self.at_stage_limit():
+            self.pass_streak = 0   # the streak counts only passes at the limit
+            self._step(+1)
+            return "widened"
+        self.pass_streak += 1
+        if self.pass_streak >= CMD_STAGE_STREAK and not self.is_last:
+            self.set_stage(self.stage + 1)
+            return f"advanced to stage {self.name}"
+        return ""
+
+    def level(self):
+        """Curriculum progress, comparable across evaluations: (stage, sum
+        of ranges)."""
+        return (self.stage, round(self.sampler.v_max + self.sampler.w_max, 6))
 
     def describe(self):
-        return f"+-{self.sampler.v_max:.1f} m/s, +-{self.sampler.w_max:.1f} rad/s"
+        return (f"stage {self.stage + 1}/{len(CMD_STAGES)} {self.name}: "
+                f"+-{self.sampler.v_max:.1f} m/s, +-{self.sampler.w_max:.1f} rad/s")
 
 
 # ---------------------------------------------------------------------------
@@ -505,13 +598,16 @@ def _capped(value, cap):
     return float(np.sign(value) * min(abs(value), cap))
 
 
-def scenario_specs(sampler, pushes):
-    """(scenario, seed, command, push magnitude) for every evaluation run.
-    Commands and pushes are capped at the current curriculum levels, so a
-    scenario never tests beyond what training has reached; the stopping rule
-    additionally requires the curricula to be at their limits."""
+def scenario_specs(sampler, pushes, names=None):
+    """(scenario, seed, command, push magnitude) for every evaluation run
+    (only the scenarios in `names`, if given; e.g. the current curriculum
+    stage's). Commands and pushes are capped at the current curriculum
+    levels, so a scenario never tests beyond what training has reached; the
+    stopping rule additionally requires the curricula to be at their limits."""
     specs = []
     for sc in EVAL_SCENARIOS:
+        if names is not None and sc["name"] not in names:
+            continue
         v, w = sc.get("cmd", (0.0, 0.0))
         cmd = (_capped(v, sampler.v_max), _capped(w, sampler.w_max))
         push = _capped(sc.get("push", 0.0), pushes.max_vel)
@@ -618,10 +714,13 @@ def run_eval_batch(robots, agent, specs):
     return episodes
 
 
-def evaluate(robots, agent, sampler, pushes):
-    """Run all evaluation scenarios. `robots` must hold at least
-    len(EVAL_SCENARIOS) * len(EVAL_SEEDS) RobotModels."""
-    specs = scenario_specs(sampler, pushes)
+def evaluate(robots, agent, sampler, pushes, names=None):
+    """Run the evaluation scenarios (all, or only those in `names`).
+    `robots` must hold at least len(EVAL_SCENARIOS) * len(EVAL_SEEDS)
+    RobotModels."""
+    specs = scenario_specs(sampler, pushes, names)
+    if not specs:
+        raise ValueError(f"no evaluation scenarios match {names}")
     episodes = run_eval_batch(robots[:len(specs)], agent, specs)
 
     scenarios = {}
@@ -839,11 +938,22 @@ def _train_loop(collector, agent, logger, max_iters):
     tracker = EvalTracker(logger, collector.robots + eval_robots)
     sampler, pushes = collector.command_sampler, collector.push_schedule
     curriculum = CommandCurriculum(sampler)
+    saved = agent.metadata.get("curriculum")
+    if saved:  # resuming: continue the command curriculum where it was
+        curriculum.restore(saved)
+        logger.log(f"resumed command curriculum: {curriculum.describe()}")
     push_curriculum = PushCurriculum(pushes, collector.robots)
     rise_curriculum = RiseCurriculum(collector.robots)
+    # The best checkpoint is ranked by curriculum progress first, then by the
+    # fraction of scenarios passed, then by return (returns from different
+    # stages test different scenarios and aren't comparable on their own).
+    best_key = None
     best_return = -float("inf")
     iters_done = 0
     streak = 0
+
+    def extra():
+        return {"curriculum": curriculum.state()}
 
     for it in range(max_iters):
         batch = collector.collect()
@@ -854,24 +964,30 @@ def _train_loop(collector, agent, logger, max_iters):
         iters_done = it + 1
 
         if it % EVAL_EVERY == 0:
-            at_limits = (sampler.v_max >= CMD_V_MAX_LIMIT - 1e-9
-                         and sampler.w_max >= CMD_W_MAX_LIMIT - 1e-9
+            at_limits = (curriculum.complete
                          and (not PUSHES_ENABLED
                               or pushes.max_vel >= SUCCESS_MIN_PUSH - 1e-9)
                          and ("mid" not in RESET_POSE_PROBS
                               or rise_curriculum.depth >= 1.0 - 1e-9))
-            result = evaluate(eval_robots, agent, sampler, pushes)
-            if result.mean_return > best_return:
-                best_return = result.mean_return
-                logger.save_best(agent, it, best_return)
+            # Only the current stage's scenarios (all of them in the last stage)
+            result = evaluate(eval_robots, agent, sampler, pushes,
+                              names=curriculum.scenarios)
+            passed_frac = (sum(s["all"] for s in result.scenarios.values())
+                           / len(result.scenarios))
+            key = (curriculum.level(), passed_frac, result.mean_return)
+            if best_key is None or key > best_key:
+                best_key, best_return = key, result.mean_return
+                logger.save_best(agent, it, best_return, extra=extra())
             finished = collector.pop_finished()
             tracker.record(it, result, best_return, finished)
             logger.log(f"  critic   explained variance {stats.explained_var:+.2f}   "
                        f"policy std {agent.policy.log_std.exp().mean():.3f}")
 
-            # Curricula: commands widen when driving/turning pass; pushes
-            # strengthen with push-scenario survival.
-            curriculum.update(result.scenario_pass("drive", "turn", "drive_turn"))
+            # Curricula: the command stage advances or its range widens when
+            # the stage's scenarios pass; pushes strengthen with push survival.
+            change = curriculum.update(result.scenario_pass(*curriculum.scenarios))
+            if change:
+                logger.log(f"  curriculum {change}: {curriculum.describe()}")
             push_curriculum.update(result.survival_rate("push_stand", "push_drive"))
             rise_curriculum.update(finished)
             parts = [f"cmd {curriculum.describe()}"]
@@ -889,18 +1005,18 @@ def _train_loop(collector, agent, logger, max_iters):
                 logger.log(f"SUCCESS at iteration {it}: every scenario passed "
                            f"{SUCCESS_STREAK} evaluations in a row at full command "
                            f"ranges and pushes >= {SUCCESS_MIN_PUSH} m/s.")
-                logger.save_best(agent, it, best_return, success=True)
-                logger.save_weights(agent, it, best_return, success=True)
+                logger.save_best(agent, it, best_return, success=True, extra=extra())
+                logger.save_weights(agent, it, best_return, success=True, extra=extra())
                 tracker.save_plots()
                 return 0
 
         if it > 0 and it % SAVE_EVERY == 0:
-            logger.save_weights(agent, it, best_return)
+            logger.save_weights(agent, it, best_return, extra=extra())
 
     tracker.save_plots()
     logger.log(f"stopped after {iters_done} iterations without meeting the success "
                f"criterion; weights and logs are saved in {logger.run_dir}.")
-    logger.save_weights(agent, iters_done, best_return)  # also writes the log
+    logger.save_weights(agent, iters_done, best_return, extra=extra())  # also writes the log
     return 1
 
 
