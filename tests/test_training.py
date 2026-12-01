@@ -135,7 +135,7 @@ def test_command_zero_until_risen_then_sampled(robot):
     hold = np.r_[robot.poses["stand"] / robot.q_half, 0.0, 0.0]
     while not robot.risen:
         assert not np.any(robot.cmd)
-        assert not np.any(robot.observe(np.zeros(8))[:2])  # command block
+        assert not np.any(robot.observe(np.zeros(ACTION_DIM))[:2])  # command block
         robot.apply_action(hold, rng)
     assert robot.cmd[0] != 0.0 and robot.cmd[1] == 0.0
 

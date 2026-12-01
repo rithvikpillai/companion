@@ -14,11 +14,12 @@ sys.path.insert(0, ROOT)
 
 SCENE = os.path.join(ROOT, "scene.xml")
 URDF = os.path.join(ROOT, "robot.urdf")
-ROBOT_BODIES = ["base",
-                "left_hip", "left_thigh", "left_shin", "left_wheel",
-                "right_hip", "right_thigh", "right_shin", "right_wheel"]
-HINGES = ["left_hip_roll", "left_hip_pitch", "left_knee",
-          "right_hip_roll", "right_hip_pitch", "right_knee"]
+ROBOT_BODIES = ["base"] + [f"{side}_{part}" for side in ("left", "right") for part in
+                           ("hip_pitch_link", "hip_roll_link", "thigh", "shin", "wheel")]
+from globals import ACTION_DIM, LEG_JOINTS  # noqa: E402
+
+HINGES = list(LEG_JOINTS)
+N_LEG = len(LEG_JOINTS)
 
 
 @pytest.fixture(scope="module")
@@ -148,8 +149,8 @@ def test_randomized_resets_start_just_above_floor(robot):
 def test_holding_the_fold_sits_still_then_times_out(robot):
     from globals import RISE_TIMEOUT
     robot.reset(rng=None, pose="fold")
-    action = np.zeros(8)
-    action[:6] = robot.poses["fold"] / robot.q_half
+    action = np.zeros(ACTION_DIM)
+    action[:N_LEG] = robot.poses["fold"] / robot.q_half
     while not robot.terminated():
         robot.apply_action(action)
         if robot.time < RISE_TIMEOUT - 1e-9:
@@ -160,8 +161,31 @@ def test_holding_the_fold_sits_still_then_times_out(robot):
 
 def test_holding_the_stand_has_no_early_leg_contact(robot):
     robot.reset(rng=None, pose="stand")
-    action = np.zeros(8)
-    action[:6] = robot.poses["stand"] / robot.q_half
+    action = np.zeros(ACTION_DIM)
+    action[:N_LEG] = robot.poses["stand"] / robot.q_half
     for _ in range(int(0.5 / robot.control_dt)):
         robot.apply_action(action)
         assert not robot._leg_floor_any and not robot._body_floor_any
+
+
+def test_model_files_match_generator():
+    """scene.xml and robot.urdf are generated; edit tools/generate_model.py."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import generate_model as gen
+    mjcf = gen.build_mjcf(gen.PARAMS)
+    urdf = gen.build_urdf(gen.PARAMS, mj.MjModel.from_xml_string(mjcf))
+    for path, text in ((SCENE, mjcf), (URDF, urdf)):
+        with open(path, encoding="utf-8") as f:
+            on_disk = f.read().replace("\r\n", "\n")
+        assert on_disk == text, (f"{os.path.basename(path)} differs from the generator; "
+                                 "run python tools/generate_model.py")
+
+
+def test_fold_is_compact(robot):
+    """Folded legs stay within a short margin of the torso's footprint."""
+    robot.reset(rng=None, pose="fold")
+    m, d = robot.model, robot.data
+    xs = [d.geom_xpos[g][0] for g in robot.robot_geoms]
+    assert max(xs) - min(xs) < 0.30          # torso is 0.28 m long
+    top = max(d.geom_xpos[g][2] + m.geom_rbound[g] for g in robot.robot_geoms)
+    assert top < 0.5                         # vs ~0.75 m standing with straight legs

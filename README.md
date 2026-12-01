@@ -1,12 +1,12 @@
 # companion: One Policy for Rising, Standing, Driving and Push Recovery on a Wheeled Biped
 
-**Abstract.** This repository trains a single command-conditioned control policy for a 7.6 kg wheeled biped, simulated in MuJoCo [3]. The robot has two legs with three actuated joints each (hip roll, hip pitch and knee), and each leg ends in a driven wheel. One neural network is meant to cover four behaviours:
+**Abstract.** This repository trains a single command-conditioned control policy for a 7.6 kg wheeled biped, simulated in MuJoCo [3]. Each of the robot's two legs has four actuated joints (hip pitch, hip roll, hip yaw and knee) and ends in a driven wheel, in a humanoid-style layout with the shin on the inside of the thigh and the wheel on the outside, so the legs fold compactly. One neural network is meant to cover four behaviours:
 - rising from a folded transport pose, in which the body and both wheels rest on the floor;
 - standing still when commanded $(v, \omega) = (0, 0)$;
 - driving and turning to follow forward-speed and yaw-rate commands;
 - recovering from pushes, stepping if needed.
 
-The policy outputs leg joint targets, tracked by joint-level PD controllers at 500 Hz, plus wheel torques, and acts at 125 Hz. It is trained with Proximal Policy Optimization (PPO) [1] and Generalized Advantage Estimation (GAE) [2]. Training uses domain randomization, curricula on the command range and push strength, and an evaluation over eight fixed scenarios. **Status:** the full method is implemented and tested (56 unit tests), but the policy doesn't yet learn to rise or balance; see §5.
+The policy outputs leg joint targets, tracked by joint-level PD controllers at 500 Hz, plus wheel torques, and acts at 125 Hz. It is trained with Proximal Policy Optimization (PPO) [1] and Generalized Advantage Estimation (GAE) [2]. Training uses domain randomization, curricula on the command range and push strength, and an evaluation over eight fixed scenarios. **Status:** the full method is implemented and tested (62 unit tests), but the policy doesn't yet learn to rise or balance; see §5.
 
 Dependencies are in [requirements.txt](requirements.txt): `pip install -r requirements.txt` in a Python ≥ 3.10 virtual environment. The step-by-step build plan is in [implementation_plan.md](implementation_plan.md).
 
@@ -16,55 +16,83 @@ Dependencies are in [requirements.txt](requirements.txt): `pip install -r requir
 
 ### 1.1 Mechanical model
 
-The robot is defined in [`scene.xml`](scene.xml) (MuJoCo MJCF), which is the source of truth. [`robot.urdf`](robot.urdf) mirrors it, and [`tests/test_model.py`](tests/test_model.py) checks that the two files agree on masses, inertias, joint axes, ranges and offsets.
+The robot is **generated** by [`tools/generate_model.py`](tools/generate_model.py) from a single `PARAMS` table. The script writes both [`scene.xml`](scene.xml) (MuJoCo MJCF, which the trainer loads) and [`robot.urdf`](robot.urdf). [`tests/test_model.py`](tests/test_model.py) checks that both files match the generator and agree with each other. To change the robot, edit `PARAMS` and re-run the script; don't edit the two files by hand.
 
-| Body | Geometry | Mass (kg) |
+The legs follow a humanoid lower-body layout, with the ankle and foot replaced by a wheel:
+
+```mermaid
+flowchart LR
+    T["torso box<br/>+ pelvis cylinder<br/>(both hip pitch motors)"] -->|"hip pitch (y)"| R["large hip roll motor<br/>(outboard)"]
+    R -->|"hip roll (x)"| Y["hip yaw motor"]
+    Y -->|"hip yaw (z): spins the leg"| TH["thigh<br/>(exterior plane)<br/>+ knee motor"]
+    TH -->|"knee (y)"| SH["shin<br/>(INTERIOR of the thigh)"]
+    SH -->|"wheel (y)"| W["wheel<br/>(EXTERIOR, outboard of the thigh)"]
+```
+
+Thigh and shin sit side by side rather than in line, so the knee can fold to 2.8 rad without the links colliding. The wheel is outboard of the thigh, so it can tuck in beside it.
+
+| Part | Geometry | Mass (kg) |
 |---|---|---|
-| Base (torso) | Box 0.28 × 0.36 × 0.20 m | 4.0 |
-| Hip housing (×2) | Cylinder, r = 0.035 m | 0.3 |
-| Thigh (×2) | Box, 0.30 m long | 0.7 |
-| Shin (×2) | Box, 0.30 m long | 0.5 |
-| Wheel (×2) | Cylinder, r = 0.08 m, width 0.06 m | 0.3 |
+| Torso box | 0.28 × 0.36 × 0.20 m | 3.4 |
+| Pelvis cylinder (both hip pitch motors) | r = 0.05 m, spans y = ±0.215 m | 0.6 |
+| Hip roll motor (×2) | cylinder r = 0.05 m, axis x | 0.25 |
+| Hip yaw motor (×2) | cylinder r = 0.04 m, axis z | 0.15 |
+| Thigh (×2), plus knee motor | box 0.06 × 0.05 m; hip pitch axis to knee = 0.30 m | 0.45 + 0.15 |
+| Shin (×2) | box 0.05 × 0.05 × 0.30 m | 0.5 |
+| Wheel (×2) | cylinder r = 0.08 m, width 0.06 m | 0.3 |
 | **Total** | | **7.6** |
 
-**Layout:**
-- The hips mount 5 mm outside the body's side faces, at (0, ±0.22, +0.04) m from the body's centre, so the legs fold beside the body.
-- Each wheel is mounted outboard of its shin, giving a track (distance between wheel centres) of 0.56 m.
-- The base is a free-floating body with 6 degrees of freedom.
+**Lateral layout** (distance from the centreline):
 
-| Joint (per leg) | Axis | Range (rad) | Actuator limit* |
+| Item | y (m) |
+|---|---|
+| Hip pitch joint (end of the pelvis cylinder) | 0.215 |
+| Thigh plane | 0.27 |
+| Shin plane (interior) | 0.215 |
+| Wheel plane (exterior) | 0.355 |
+| Track (distance between wheel centres) | **0.71** |
+
+| Joint (per leg, in order) | Axis | Range (rad) | Actuator limit* |
 |---|---|---|---|
+| Hip pitch | y | ±2.9 | ±30 N·m |
 | Hip roll | x | ±0.6 | ±30 N·m |
-| Hip pitch | y | ±2.6 | ±30 N·m |
-| Knee | y | ±2.6 | ±30 N·m |
+| Hip yaw | z | ±0.8 | ±15 N·m |
+| Knee | y | ±2.9 | ±30 N·m |
 | Wheel | y | continuous | ±3 N·m |
 
-\*The actuator limits are placeholders until the real motors are chosen. The code reads them from each actuator's `ctrlrange` in `scene.xml`.
+\*The actuator limits are placeholders until the motors are chosen. The code reads them from `ctrlrange` in `scene.xml`.
 
 **Joint and simulation settings:**
 - Every leg joint's range is **symmetric about 0, and 0 means a straight leg**.
 - Joint damping is 1 N·m·s/rad (0.02 on the wheels), with a placeholder armature of 0.005.
-- The simulation uses the `implicitfast` integrator with a time step of Δt = 2 ms.
-- **Collision groups:** floor = 1, body = 2, legs = 4. The body and legs collide with each other, and both collide with the floor; the two legs don't collide with each other.
+- The simulation uses the `implicitfast` integrator with Δt = 2 ms.
+
+**Collision groups:** floor 1, torso 2, upper leg 4 (hip motors, thigh, knee motor), wheel 8, shin 16.
+- All of them collide with the floor and the torso.
+- Wheels and shins collide with upper-leg parts and with each other.
+- Upper-leg parts don't collide with each other, and neither do two shins or two wheels.
+- MuJoCo also skips every pair of directly joined bodies.
 
 ### 1.2 Poses
 
-Poses are given as (hip roll, hip pitch, knee) in radians, applied to both legs.
+Poses are given per leg as (hip pitch, hip roll, hip yaw, knee) in radians, and apply to both legs.
 
-| Pose | Joints | Contact with the floor | Base height |
+| Pose | Joints | Contact with the floor | Size / height |
 |---|---|---|---|
-| `FOLD_POSE` (transport) | (0, −2.5, +2.5) | body bottom and both wheels | 0.10 m |
-| `STAND_POSE` (nominal) | (0, −0.5, +1.0) | wheels only | 0.567 m (this is the target height) |
-| straight | (0, 0, 0) | wheels only | 0.64 m |
+| `FOLD_POSE` (transport) | (−2.7734, 0, 0, 2.8) | torso bottom and both wheels | legs add only 0.11 m to the torso's 0.28 m length; 0.44 m tall |
+| `STAND_POSE` (nominal) | (−0.5, 0, 0, 1.0) | wheels only | base at 0.607 m (this is the target height) |
+| straight | (0, 0, 0, 0) | wheels only | base at 0.68 m |
 | `mid` (harder starts only) | random point between fold and stand | depends | — |
 
-At every reset, `RobotModel._place_on_floor()` positions the robot so its lowest part sits 2 mm above the floor, whatever pose and joint noise were sampled.
+**In the fold**, each thigh points up beside the torso, and the shin folds flat against the thigh's interior side, with the wheel at the bottom. The hip pitch angle is solved so the torso and both wheels touch the floor at exactly the same time. A numerical search over fold poses (in [`tools/generate_model.py`](tools/generate_model.py)'s parameter space) found this to be the most compact fold in which every part clears every other by at least 5 mm. A fully flat fold, with horizontal thighs, would need the knee to fold past 3 rad, and then the shin runs into the pelvis cylinder.
+
+At every reset, `RobotModel._place_on_floor()` positions the robot so its lowest part sits 2 mm above the floor.
 
 ### 1.3 Actuation
 
-The policy outputs an action $a \in [-1, 1]^8$, and each policy step is held for 4 physics steps.
+The policy outputs an action $a \in [-1, 1]^{10}$, and each policy step is held for 4 physics steps.
 
-**Legs** (components 1–6) set PD joint targets. The PD torque is recomputed at every physics step:
+**Legs** (components 1–8) set PD joint targets, recomputed at every physics step:
 
 $$q^{\text{target}}_j = a_j \, q^{\text{half}}_j,\qquad
 \tau_j = \operatorname{clip}\big(K_p (q^{\text{target}}_j - q_j) - K_d \dot q_j,\ \pm\tau^{\max}_j\big)$$
@@ -72,7 +100,7 @@ $$q^{\text{target}}_j = a_j \, q^{\text{half}}_j,\qquad
 - $q^{\text{half}}$ is each joint's half-range, read from `scene.xml`.
 - The gains are $K_p = 40$ N·m/rad and $K_d = 2$ N·m·s/rad.
 
-**Wheels** (components 7–8) are torque commands: $\tau = a\,\tau^{\max}$.
+**Wheels** (components 9–10) are torque commands: $\tau = a\,\tau^{\max}$.
 
 **Control rate:** the policy acts every `DECIMATION` = 4 physics steps, so it runs at **125 Hz**.
 
@@ -84,11 +112,11 @@ Both networks are small multilayer perceptrons (MLPs) with tanh activations. The
 
 ```mermaid
 flowchart LR
-    O["observation o_t (36)"] --> N["RunningNorm<br/>(o - mean) / std"]
-    N --> P1["Linear 36→64 + tanh"] --> P2["Linear 64→64 + tanh"] --> MU["Linear 64→8<br/>mean μ"]
+    O["observation o_t (42)"] --> N["RunningNorm<br/>(o - mean) / std"]
+    N --> P1["Linear 42→64 + tanh"] --> P2["Linear 64→64 + tanh"] --> MU["Linear 64→10<br/>mean μ"]
     MU --> G["Gaussian N(μ, σ²)<br/>σ = exp(log_std), learned, init −1.2"]
-    G --> T["tanh squash"] --> A["action a_t ∈ [-1,1]^8"]
-    N --> V1["Linear 36→64 + tanh"] --> V2["Linear 64→64 + tanh"] --> V3["Linear 64→1"] --> VAL["value V(o_t)"]
+    G --> T["tanh squash"] --> A["action a_t ∈ [-1,1]^10"]
+    N --> V1["Linear 42→64 + tanh"] --> V2["Linear 64→64 + tanh"] --> V3["Linear 64→1"] --> VAL["value V(o_t)"]
 ```
 
 **Policy (`PolicyNetwork`):**
@@ -103,7 +131,7 @@ flowchart LR
 - It keeps a running mean and variance, updated with Welford's algorithm, or for a whole batch with the parallel form by Chan et al.
 - The statistics are frozen during evaluation and saved with each checkpoint.
 
-**Observation vector**, 36 numbers in this order (`OBS_LAYOUT` in [`globals.py`](globals.py)). During training, uniform noise $\mathcal U(-s, s)$ is added to each block:
+**Observation vector**, 42 numbers in this order (`OBS_LAYOUT` in [`globals.py`](globals.py)). During training, uniform noise $\mathcal U(-s, s)$ is added to each block:
 
 | Block | Dim | Noise s |
 |---|---|---|
@@ -111,10 +139,10 @@ flowchart LR
 | Gravity direction in the body frame | 3 | 0.05 |
 | Base linear velocity (body frame) | 3 | 0.1 m/s |
 | Base angular velocity (body frame) | 3 | 0.2 rad/s |
-| Leg joint positions | 6 | 0.01 rad |
-| Leg joint velocities | 6 | 1.5 rad/s |
+| Leg joint positions | 8 | 0.01 rad |
+| Leg joint velocities | 8 | 1.5 rad/s |
 | Wheel velocities | 2 | 0.1 rad/s |
-| Previous action | 8 | — |
+| Previous action | 10 | — |
 | Base height | 1 | — |
 | Wheel normal contact force (÷ half the body weight) | 2 | — |
 
@@ -303,7 +331,7 @@ flowchart TD
 | `_track_wheel_air` | Count stepping events (a wheel off the ground for at least 0.05 s) |
 | `terminated` | Leg on the floor, body on the floor after rising, rise timeout, or the optional height, tilt and drift checks |
 | `_scan_contacts` | One pass over contacts: wheel forces, body and leg floor contact, self-contacts |
-| `observe`, `add_observation_noise` | Build the 36-number observation; add the per-block noise |
+| `observe`, `add_observation_noise` | Build the 42-number observation; add the per-block noise |
 | `heading_velocity`, `tracking_errors` | Forward and sideways speed in the heading frame, the world-frame yaw rate, and the command errors |
 | `_new_command` | Set the next command: fixed, sampled, or zero |
 | `step_reward`, `_reward_term`, `_term_active` | The weighted reward, with the terms gated by phase |
@@ -334,13 +362,15 @@ flowchart TD
 | `save_checkpoint`, `load_checkpoint` | Save and load the policy, normalization, critic and optimizers; loading raises `IncompatibleCheckpoint` if the fingerprint doesn't match |
 | `RunLogger` | The run folder `weights/run_<date>_<time>/`: the log, snapshots and the best checkpoint |
 
+**[`tools/generate_model.py`](tools/generate_model.py)** generates `scene.xml` and `robot.urdf` from `PARAMS` (§1.1).
+
 **[`bench.py`](bench.py)** measures throughput: policy steps per second and SimSpeed (simulated seconds per wall-clock second).
 
-**Tests:** run `python -m pytest tests`, 56 tests in total.
+**Tests:** run `python -m pytest tests`, 62 tests in total.
 
 | File | What it checks |
 |---|---|
-| [`test_model.py`](tests/test_model.py) | The geometry, that the URDF matches the MJCF, and the poses |
+| [`test_model.py`](tests/test_model.py) | The geometry, that the URDF matches the MJCF, that both files match the generator, the poses, and that the fold is compact |
 | [`test_physics.py`](tests/test_physics.py) | Actuators, decimation, rise detection, pushes and stepping |
 | [`test_training.py`](tests/test_training.py) | Normalization, GAE, the collector, PPO, commands, the reward, checkpoint fingerprints and the scenarios |
 
@@ -348,7 +378,7 @@ flowchart TD
 
 ## 5. Results
 
-> **Status:** the method is implemented, but **not yet learning the task**.
+> **Status:** the method is implemented, but **not yet learning the task**. The run below used the previous leg design (in-line thigh and shin, 3 joints per leg); the leg redesign in §1 came after it and hasn't been trained yet.
 
 **Throughput** (`bench.py`, on a CPU-only Windows machine):
 

@@ -14,7 +14,9 @@ sys.path.insert(0, ROOT)
 
 from classes import RobotModel  # noqa: E402
 from globals import (  # noqa: E402
-    DECIMATION, LEG_JOINTS, RISE_LIFTOFF_HOLD, RISE_TIMEOUT, WHEEL_JOINTS)
+    ACTION_DIM, DECIMATION, LEG_JOINTS, RISE_LIFTOFF_HOLD, RISE_TIMEOUT, WHEEL_JOINTS)
+
+N_LEG = len(LEG_JOINTS)
 
 
 @pytest.fixture()
@@ -34,8 +36,8 @@ def test_each_joint_has_its_own_actuator(robot):
 @pytest.mark.parametrize("a", [-1.0, 1.0])
 def test_full_wheel_action_gives_actuator_limit(robot, a):
     robot.reset(rng=None, pose="stand")
-    action = np.zeros(8)
-    action[6:] = a
+    action = np.zeros(ACTION_DIM)
+    action[N_LEG:] = a
     robot.apply_action(action)
     lo, hi = robot.model.actuator_ctrlrange[robot.wheel_act].T
     np.testing.assert_allclose(robot.data.ctrl[robot.wheel_act], hi if a > 0 else lo)
@@ -43,8 +45,8 @@ def test_full_wheel_action_gives_actuator_limit(robot, a):
 
 def test_leg_torque_respects_actuator_limit(robot):
     robot.reset(rng=None, pose="stand")
-    action = np.zeros(8)
-    action[:6] = 1.0  # far from the current pose -> PD saturates
+    action = np.zeros(ACTION_DIM)
+    action[:N_LEG] = 1.0  # far from the current pose -> PD saturates
     robot.apply_action(action)
     assert np.all(np.abs(robot.data.ctrl[robot.leg_act]) <= robot.leg_tau_max + 1e-12)
 
@@ -52,7 +54,7 @@ def test_leg_torque_respects_actuator_limit(robot):
 def test_policy_step_is_decimation_physics_steps(robot):
     robot.reset(rng=None, pose="stand")
     before = robot.total_steps
-    robot.apply_action(np.zeros(8))
+    robot.apply_action(np.zeros(ACTION_DIM))
     assert robot.total_steps - before == DECIMATION
     assert robot.time == pytest.approx(DECIMATION * robot.dt)
     assert robot.control_dt == pytest.approx(DECIMATION * robot.dt)
@@ -79,7 +81,7 @@ def test_zero_action_from_fold_never_counts_as_risen(robot):
     """Straightening the legs flings the body up; that must not count."""
     robot.reset(rng=None, pose="fold")
     while not robot.terminated():
-        robot.apply_action(np.zeros(8))
+        robot.apply_action(np.zeros(ACTION_DIM))
         assert not robot.risen
     assert robot.time == pytest.approx(RISE_TIMEOUT, abs=robot.control_dt)
 
