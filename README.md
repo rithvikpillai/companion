@@ -80,7 +80,7 @@ Poses are given per leg as (hip pitch, hip roll, hip yaw, knee) in radians, and 
 | Pose | Joints | Contact with the floor | Size / height |
 |---|---|---|---|
 | `FOLD_POSE` (transport) | (−2.7459, 0, 0, 2.6) | torso bottom and both wheels | legs add 0.16 m to the torso's 0.28 m length; 0.43 m tall |
-| `STAND_POSE` (nominal) | (−0.5, 0, 0, 1.0) | wheels only | base at 0.607 m (this is the target height) |
+| `STAND_POSE` (nominal) | (−0.572, 0, 0, 1.0) | wheels only | base at 0.650 m (the target height); hip pitch is solved so the COM sits over the axle with the torso upright |
 | straight | (0, 0, 0, 0) | wheels only | base at 0.68 m |
 | `mid` (harder starts only) | random point between fold and stand | depends | — |
 
@@ -263,9 +263,9 @@ Vert^2$ (`SYMMETRY_COEF`) to the policy loss, where mirroring swaps the legs and
 | rise | fold | (0, 0) | — | rises within 3 s; then mean speed < 0.05 m/s |
 | rise_drive | fold | (0.5, 0) | — | rises within 3 s; then mean speed error < 0.1 m/s |
 | stand | stand | (0, 0) | — | mean speed < 0.05 m/s; mean tilt < 5° |
-| drive | stand | (0.5, 0) | — | mean speed error < 0.1 m/s |
-| turn | stand | (0, 0.5) | — | mean yaw-rate error < 0.1 rad/s |
-| drive_turn | stand | (0.5, 0.5) | — | both of the above |
+| drive | stand | (v_max, 0) | — | mean speed error < 0.1 m/s |
+| turn | stand | (0, ω_max) | — | mean yaw-rate error < 0.1 rad/s |
+| drive_turn | stand | (v_max, ω_max) | — | both of the above |
 | push_stand | stand | (0, 0) | 1.0 m/s at 5, 10, 15 s | slows below 0.1 m/s within 2 s of each push |
 | push_drive | stand | (0.5, 0) | 1.0 m/s at 5, 10, 15 s | mean speed error < 0.2 m/s |
 
@@ -285,7 +285,7 @@ Vert^2$ (`SYMMETRY_COEF`) to the policy loss, where mirroring swaps the legs and
   - Once the range is at its limit (stand has none), 2 passing evaluations in a row (`CMD_STAGE_STREAK`) start the next stage.
   - The fastest possible path is 2 + 9 + 9 = 20 evaluations, about 200 iterations.
   - The curriculum state is saved in every checkpoint, and `--load` resumes it.
-  - `training_current_best.pt` is ranked by curriculum progress first, then by the fraction of scenarios passed, then by return.
+  - `training_current_best.pt` is ranked first by whether the evaluation passed its stage, then by the curriculum level it passed, then by the fraction of scenarios passed, then by return. A failing evaluation never replaces a passing one.
 - **Pushes:** $P_{\max}$ goes up by 0.1 m/s when push-scenario survival is at least 80%, and down by 0.1 when it is below 50%.
 
 **Stopping rule:** the command curriculum is in its last stage at ±1.0 m/s and ±1.0 rad/s, and every scenario passes in 2 evaluations in a row. When pushes are on, $P_{\max} \ge 1.0$ m/s is also required.
@@ -444,7 +444,22 @@ python train.py --view_train                    # train while watching environme
 python train.py --view_result --load weights\run_...\training_current_best.pt --pose fold --cmd 0.5 0
 python bench.py                                 # throughput
 python -m pytest tests                          # unit tests
+python play.py                                  # drive the newest compatible best checkpoint
+python play.py --load weights\run_...\t1000_....pt --full_range
 ```
+
+**Playing a policy** ([`play.py`](play.py)) opens the viewer with the camera following the robot:
+
+| Key | Effect |
+|---|---|
+| ↑ / ↓ | forward speed command ±0.1 m/s |
+| ← / → | yaw-rate command ±0.1 rad/s (← turns left) |
+| Enter | stop |
+| Delete | reset the robot |
+
+- Commands are clamped to the ranges the checkpoint was trained to (its saved curriculum). A stand-stage checkpoint therefore can't be driven unless you pass `--full_range`.
+- Every key press, and whether it hit the limit, is printed and shown in the on-screen overlay. `--debug_keys` prints the raw key codes.
+- Ctrl + right-drag pushes the robot. After a fall it resets itself.
 
 Each run writes to `weights/run_<date>_<time>/`:
 

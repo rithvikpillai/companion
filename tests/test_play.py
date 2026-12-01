@@ -66,7 +66,7 @@ def test_find_latest_checkpoint(tmp_path):
         p.write_bytes(b"x")
         os.utime(p, (time.time() + i, time.time() + i))
         paths.append(str(p))
-    assert play.find_latest_checkpoint(str(tmp_path)) == paths[1]
+    assert play.find_latest_checkpoint(str(tmp_path), compatible_only=False) == paths[1]
 
 
 def test_policy_step_follows_the_keyboard_command():
@@ -84,3 +84,30 @@ def test_policy_step_follows_the_keyboard_command():
     robot.time = robot.next_cmd_time
     play.policy_step(robot, policy, norm, prev, (0.4, -0.2))
     np.testing.assert_allclose(robot.cmd, [0.4, -0.2])
+
+
+def test_find_latest_checkpoint_skips_incompatible_ones(tmp_path):
+    import train
+
+    torch.manual_seed(0)
+    agent = train.Agent.create()
+    good, bad = tmp_path / "run_old", tmp_path / "run_new"
+    good.mkdir()
+    bad.mkdir()
+    good_path = good / play.BEST_CHECKPOINT_NAME
+    agent.save(str(good_path), {"iteration": 1})
+    data = torch.load(str(good_path), weights_only=True)
+    data["fingerprint"]["action_mapping"] = "something older"
+    bad_path = bad / play.BEST_CHECKPOINT_NAME
+    torch.save(data, str(bad_path))
+    os.utime(bad_path, (time.time() + 10, time.time() + 10))   # newest, but incompatible
+    assert play.find_latest_checkpoint(str(tmp_path)) == str(good_path)
+
+
+def test_key_at_the_trained_limit_is_reported():
+    t = play.Teleop(v_max=0.0, w_max=0.0)
+    t.on_key(play.KEY_UP)
+    assert t.command == (0.0, 0.0) and "trained limit" in t.last_event
+    t = play.Teleop(v_max=0.5, w_max=0.5)
+    t.on_key(play.KEY_UP)
+    assert t.last_event == "Up -> (+0.10, +0.00)"

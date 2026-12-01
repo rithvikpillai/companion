@@ -315,7 +315,7 @@ def test_scenario_targets_capped_at_curriculum():
     if "push_stand" in by_name:
         assert by_name["push_stand"][1] == 0.4
     full = train.scenario_specs(CommandSampler(1.0, 1.0), PushSchedule(1.5))
-    assert {sc["name"]: cmd for sc, _s, cmd, _p in full}["drive"] == (0.5, 0.0)
+    assert {sc["name"]: cmd for sc, _s, cmd, _p in full}["drive"] == (1.0, 0.0)
 
 
 def test_evaluate_runs_every_scenario(agent):
@@ -427,3 +427,23 @@ def test_evaluation_runs_only_the_stage_scenarios(agent):
     with pytest.raises(ValueError):
         train.evaluate(train.make_eval_robots(), agent, cur.sampler, PushSchedule(),
                        names=("nope",))
+
+
+def test_commands_use_a_fixed_scale_not_running_stats():
+    """In the stand stage commands are always 0; a running std would collapse
+    and clip the first drive commands to +/-5. They are divided by the limits."""
+    from classes import RunningNorm
+    from globals import CMD_V_MAX_LIMIT, CMD_W_MAX_LIMIT, OBS_CLIP
+    norm = RunningNorm()
+    rng = np.random.default_rng(0)
+    x = rng.normal(size=(500, OBS_DIM))
+    x[:, 0:2] = 0.0                       # stand stage: zero commands only
+    norm.update_batch(x)
+    probe = x[0].copy()
+    probe[0:2] = [0.3, -0.5]
+    out = norm.normalize(probe)
+    np.testing.assert_allclose(out[0:2], [0.3 / CMD_V_MAX_LIMIT, -0.5 / CMD_W_MAX_LIMIT])
+    assert np.all(np.abs(out) <= OBS_CLIP)
+    np.testing.assert_allclose(norm.center[0:2], 0.0)
+    # Other blocks still use the running statistics
+    np.testing.assert_allclose(norm.center[2:], norm.mean[2:])

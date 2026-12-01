@@ -35,6 +35,7 @@ from globals import (
     MAX_TILT_DEG,
     OBS_CLIP,
     OBS_DIM,
+    OBS_FIXED_SCALE,
     OBS_LAYOUT,
     ONLY_POSITIVE_REWARDS,
     PUSH_INTERVAL_RANGE,
@@ -886,13 +887,31 @@ class ValueNetwork(nn.Module):
         return self.out(x).squeeze(-1)
 
 
+def _fixed_obs_scale():
+    """Per observation entry: the fixed scale from OBS_FIXED_SCALE, or nan
+    where running statistics are used."""
+    scale, offset = np.full(OBS_DIM, np.nan), 0
+    for name, size, _ in OBS_LAYOUT:
+        if name in OBS_FIXED_SCALE:
+            scale[offset:offset + size] = OBS_FIXED_SCALE[name]
+        offset += size
+    return scale
+
+
 class RunningNorm:
-    """Running mean/std for observation normalization (Welford)."""
+    """Running mean/std for observation normalization (Welford).
+
+    For the full observation (dim == OBS_DIM), the OBS_FIXED_SCALE blocks
+    (the commands) are normalized as x / scale instead: the statistics are
+    still tracked, but `center` and `std` report 0 and the fixed scale there.
+    """
 
     def __init__(self, dim=OBS_DIM):
         self.count = 1e-4
         self.mean = np.zeros(dim)
         self.m2 = np.zeros(dim)
+        self._fixed = _fixed_obs_scale() if dim == OBS_DIM else np.full(dim, np.nan)
+        self._is_fixed = ~np.isnan(self._fixed)
 
     def update(self, x):
         self.count += 1.0
@@ -914,8 +933,14 @@ class RunningNorm:
         self.count = total
 
     @property
+    def center(self):
+        """The mean subtracted by normalize()."""
+        return np.where(self._is_fixed, 0.0, self.mean)
+
+    @property
     def std(self):
-        return np.sqrt(self.m2 / self.count) + 1e-6
+        """The scale divided by normalize()."""
+        return np.where(self._is_fixed, self._fixed, np.sqrt(self.m2 / self.count) + 1e-6)
 
     def normalize(self, x):
-        return np.clip((x - self.mean) / self.std, -OBS_CLIP, OBS_CLIP)
+        return np.clip((x - self.center) / self.std, -OBS_CLIP, OBS_CLIP)

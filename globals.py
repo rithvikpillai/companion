@@ -17,7 +17,11 @@ WEIGHTS_DIR = "weights"
 # shin) at the bottom: torso and both wheels rest on the floor (hip pitch
 # solved for that exact contact).
 FOLD_POSE = (-2.8084, 0.0, 0.0, 2.6)   # compact transport fold
-STAND_POSE = (-0.5, 0.0, 0.0, 1.0)     # nominal stance; target height derived from it
+# Nominal stance; the target height is derived from it. Hip pitch is solved so
+# the COM sits over the wheel axle with the torso upright (with -0.5 it was
+# 2.9 cm ahead, so balancing needed a ~7-11 deg lean and the stand scenario's
+# 5 deg tilt limit could never pass).
+STAND_POSE = (-0.572, 0.0, 0.0, 1.0)
 RESET_POSE_PROBS = {"stand": 1.0}   # training reset mix (stage 1: nominal pose only)
 # Later stages: add "mid" (and hard starts / pushes below) once commands work.
 # "mid" starts are partway from stand to fold, as deep as the rise curriculum
@@ -231,6 +235,10 @@ MINIBATCH = 1024
 ROLLOUT_STEPS = 4096         # transitions per update, summed over environments
                              # (256 steps = 2.56 s per environment at 100 Hz)
 OBS_CLIP = 5.0               # normalized observations are clipped to +/- this
+# Blocks normalized by a fixed scale (mean 0) instead of running statistics.
+# Commands need this: in the stand stage they are always 0, so a running std
+# collapses to ~0 and the first drive/turn commands would all clip to +/-5.
+OBS_FIXED_SCALE = {"command": (CMD_V_MAX_LIMIT, CMD_W_MAX_LIMIT)}
 N_ENVS = 16                  # environments stepped together (ROLLOUT_STEPS / N_ENVS per env)
 MAX_GRAD_NORM = 0.5
 
@@ -240,7 +248,9 @@ EVAL_EVERY = 10              # evaluate every N iterations
 
 # Evaluation scenarios. Every episode must also survive the full episode.
 # "cmd" and "push" are targets, capped at the current curriculum levels (so
-# early evaluations test what training has reached). Pass conditions:
+# early evaluations test what training has reached). The stage-1 drive/turn
+# targets are the range limits, so after the cap each evaluation tests the
+# edge of the range currently being trained. Pass conditions:
 #   rise_within    rise from the fold within this many seconds
 #   max_speed      mean horizontal speed (m/s) once settled
 #   max_mean_tilt  mean tilt (deg) once risen
@@ -264,9 +274,9 @@ EVAL_SCENARIOS_LATER = [
 EVAL_SCENARIOS = [
     {"name": "stand", "pose": "stand", "cmd": (0.0, 0.0),
      "max_speed": 0.05, "max_mean_tilt": 5.0},
-    {"name": "drive", "pose": "stand", "cmd": (0.5, 0.0), "max_v_err": 0.1},
-    {"name": "turn", "pose": "stand", "cmd": (0.0, 0.5), "max_w_err": 0.1},
-    {"name": "drive_turn", "pose": "stand", "cmd": (0.5, 0.5),
+    {"name": "drive", "pose": "stand", "cmd": (1.0, 0.0), "max_v_err": 0.1},
+    {"name": "turn", "pose": "stand", "cmd": (0.0, 1.0), "max_w_err": 0.1},
+    {"name": "drive_turn", "pose": "stand", "cmd": (1.0, 1.0),
      "max_v_err": 0.1, "max_w_err": 0.1},
 ]
 TRACK_SETTLE_S = 1.0         # tracking is judged from this long after the command starts

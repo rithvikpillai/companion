@@ -8,7 +8,8 @@ import numpy as np
 import torch
 
 from classes import PolicyNetwork, RunningNorm
-from globals import (DECIMATION, LEG_ACTION_SCALE, OBS_LAYOUT, SCENE_PATH, STAND_POSE,
+from globals import (DECIMATION, LEG_ACTION_SCALE, OBS_FIXED_SCALE, OBS_LAYOUT, SCENE_PATH,
+                     STAND_POSE,
                      WEIGHTS_DIR)
 
 BEST_CHECKPOINT_NAME = "training_current_best.pt"
@@ -56,6 +57,7 @@ def model_fingerprint(scene_path=SCENE_PATH):
         "obs_layout": [[name, size] for name, size, _ in OBS_LAYOUT],
         "action_mapping": ACTION_MAPPING,
         "decimation": DECIMATION,
+        "obs_fixed_scale": {k: list(v) for k, v in OBS_FIXED_SCALE.items()},
         "scene_sha256": hashlib.sha256(scene).hexdigest()[:16],
     }
 

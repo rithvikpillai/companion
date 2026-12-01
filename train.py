@@ -529,7 +529,7 @@ def ppo_update(batch, agent):
     # Mirrored observations for the symmetry loss: un-normalize, mirror,
     # re-normalize (the normalizer's mean is not itself symmetric).
     norm = agent.norm
-    mean = torch.as_tensor(norm.mean, dtype=obs.dtype, device=device)
+    mean = torch.as_tensor(norm.center, dtype=obs.dtype, device=device)
     std = torch.as_tensor(norm.std, dtype=obs.dtype, device=device)
     obs_mirror = torch.clamp((mirror_obs(obs * std + mean) - mean) / std,
                              -OBS_CLIP, OBS_CLIP)
@@ -944,9 +944,10 @@ def _train_loop(collector, agent, logger, max_iters):
         logger.log(f"resumed command curriculum: {curriculum.describe()}")
     push_curriculum = PushCurriculum(pushes, collector.robots)
     rise_curriculum = RiseCurriculum(collector.robots)
-    # The best checkpoint is ranked by curriculum progress first, then by the
-    # fraction of scenarios passed, then by return (returns from different
-    # stages test different scenarios and aren't comparable on their own).
+    # The best checkpoint is ranked by whether the evaluation passed its stage,
+    # then by the curriculum level it passed, then by the fraction of
+    # scenarios passed, then by return (returns from different stages test
+    # different scenarios and aren't comparable on their own).
     best_key = None
     best_return = -float("inf")
     iters_done = 0
@@ -972,9 +973,14 @@ def _train_loop(collector, agent, logger, max_iters):
             # Only the current stage's scenarios (all of them in the last stage)
             result = evaluate(eval_robots, agent, sampler, pushes,
                               names=curriculum.scenarios)
+            stage_passed = result.scenario_pass(*curriculum.scenarios)
             passed_frac = (sum(s["all"] for s in result.scenarios.values())
                            / len(result.scenarios))
-            key = (curriculum.level(), passed_frac, result.mean_return)
+            # Rank by the level actually passed: a failing evaluation (even
+            # one at a wider range, right after a widen or a stage change)
+            # never displaces a passing one.
+            key = (stage_passed, curriculum.level() if stage_passed else (-1, 0.0),
+                   passed_frac, result.mean_return)
             if best_key is None or key > best_key:
                 best_key, best_return = key, result.mean_return
                 logger.save_best(agent, it, best_return, extra=extra())
