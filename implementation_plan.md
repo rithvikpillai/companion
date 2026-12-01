@@ -251,7 +251,7 @@ All tracking is in the **heading frame**: the world frame rotated by the base's 
 | Joint-limit proximity | $\sum_j \max(0,\ \lvert q_j\rvert - 0.9\, q_{\text{half},j})$ | always | −1.0 |
 | Self-collision | number of contacts between robot parts (already implemented) | always | −1.0 |
 
-Falling, and timing out before rising, both keep the existing `FALL_PENALTY`.
+A crash costs `FALL_PENALTY` (20); timing out before rising costs only `RISE_TIMEOUT_PENALTY` (5). `survival` (+0.2, always) and `alive` (+0.5, once risen) are paid per step.
 
 **Removed:**
 - `foot_phase` and `foot_height`, with their helpers and the `GAIT_PERIOD` and `MAX_FOOT_HEIGHT` settings;

@@ -20,7 +20,7 @@ import torch
 import torch.nn.functional as F
 
 from classes import (CommandSampler, PolicyNetwork, PushSchedule, RobotModel,
-                     RunningNorm, ValueNetwork)
+                     RunningNorm, ValueNetwork, mirror_action, mirror_obs)
 from functions import RunLogger, load_checkpoint, save_checkpoint
 from globals import (
     ACTION_DIM,
@@ -31,6 +31,11 @@ from globals import (
     CMD_W_MAX_START,
     CLIP_EPS,
     ENTROPY_COEF,
+    HARD_STARTS_ENABLED,
+    PUSHES_ENABLED,
+    RESET_POSE_PROBS,
+    REWARD_WEIGHTS,
+    SYMMETRY_COEF,
     EPISODE_SECONDS,
     EPOCHS,
     EVAL_EVERY,
@@ -38,7 +43,11 @@ from globals import (
     EVAL_SCENARIOS,
     EVAL_SEEDS,
     EVAL_VEL_NOISE,
-    FALL_PENALTY,
+    RISE_DEPTH_FAIL_RATE,
+    RISE_DEPTH_FLOOR,
+    RISE_DEPTH_MIN_EPISODES,
+    RISE_DEPTH_PASS_RATE,
+    RISE_DEPTH_STEP,
     GAMMA,
     HARD_START_PUSH,
     LAMBDA,
@@ -90,6 +99,7 @@ class FinishedEpisode:
     ret: float
     seconds: float
     rise_time: Optional[float]
+    cmds: list = field(default_factory=list)  # (time, v, w) of each command
 
 
 @dataclass
@@ -234,14 +244,14 @@ class VecCollector:
                 d = robot.terminated()
                 tr = not d and robot.step_count >= robot.episode_steps
                 if d:
-                    r -= FALL_PENALTY
+                    r -= robot.terminal_penalty()
                 self.ep_return[i] += r
                 rew[t, i], done[t, i], trunc[t, i] = r, d, tr
                 next_raw[i] = self._observe(i, a)
                 if d or tr:
                     self.finished.append(FinishedEpisode(
                         robot.reset_pose, float(self.ep_return[i]), robot.time,
-                        robot.rise_time))
+                        robot.rise_time, list(robot.cmd_log)))
                     self._start_episode(i)
                 else:
                     self.obs[i] = next_raw[i]
@@ -279,6 +289,36 @@ def make_collector(agent, rng, robot=None, viewer=None, n_envs=N_ENVS):
     return collector
 
 
+class RiseCurriculum:
+    """Moves the "mid" training starts from near the stand toward the full
+    fold: deepens by RISE_DEPTH_STEP when at least RISE_DEPTH_PASS_RATE of
+    the mid-start training episodes since the last update rose, backs off
+    below RISE_DEPTH_FAIL_RATE."""
+
+    def __init__(self, robots):
+        self.robots = robots
+
+    @property
+    def depth(self):
+        return self.robots[0].rise_depth
+
+    def update(self, episodes):
+        mids = [ep for ep in episodes if ep.pose == "mid"]
+        if len(mids) < RISE_DEPTH_MIN_EPISODES:
+            return
+        rate = sum(ep.rise_time is not None for ep in mids) / len(mids)
+        depth = self.depth
+        if rate >= RISE_DEPTH_PASS_RATE:
+            depth = min(1.0, depth + RISE_DEPTH_STEP)
+        elif rate < RISE_DEPTH_FAIL_RATE:
+            depth = max(RISE_DEPTH_FLOOR, depth - RISE_DEPTH_STEP)
+        for r in self.robots:
+            r.rise_depth = depth
+
+    def describe(self):
+        return f"rise depth {self.depth:.1f}"
+
+
 class PushCurriculum:
     """Raises the push strength by PUSH_CURRICULUM_STEP when push survival is
     at least PUSH_PASS_RATE, lowers it below PUSH_FAIL_RATE. Once it reaches
@@ -289,16 +329,20 @@ class PushCurriculum:
         self.robots = robots
 
     def update(self, survival_rate):
+        if not PUSHES_ENABLED:
+            return
         s = self.schedule
         if survival_rate >= PUSH_PASS_RATE:
             s.max_vel = min(PUSH_MAX_LIMIT, s.max_vel + PUSH_CURRICULUM_STEP)
         elif survival_rate < PUSH_FAIL_RATE:
             s.max_vel = max(PUSH_MAX_FLOOR, s.max_vel - PUSH_CURRICULUM_STEP)
-        hard = s.max_vel >= HARD_START_PUSH - 1e-9
+        hard = HARD_STARTS_ENABLED and s.max_vel >= HARD_START_PUSH - 1e-9
         for r in self.robots:
             r.hard_starts = hard
 
     def describe(self):
+        if not PUSHES_ENABLED:
+            return "pushes off"
         hard = " (hard starts on)" if self.robots and self.robots[0].hard_starts else ""
         return f"pushes up to {self.schedule.max_vel:.1f} m/s{hard}"
 
@@ -374,6 +418,13 @@ def ppo_update(batch, agent):
     raw_actions = batch.raw_action.reshape(T * N, -1).to(device)
     log_probs_old = batch.log_prob.reshape(-1).to(device)
 
+    # Mirrored observations for the symmetry loss: un-normalize, mirror,
+    # re-normalize (the normalizer's mean is not itself symmetric).
+    norm = agent.norm
+    mean = torch.as_tensor(norm.mean, dtype=obs.dtype, device=device)
+    std = torch.as_tensor(norm.std, dtype=obs.dtype, device=device)
+    obs_mirror = (mirror_obs(obs * std + mean) - mean) / std
+
     n = T * N
     policy_loss = value_loss = torch.tensor(0.0)
     for _epoch in range(EPOCHS):
@@ -388,7 +439,11 @@ def ppo_update(batch, agent):
             ratio = torch.exp(log_probs - log_probs_old[idx])
             surr1 = ratio * adv_b
             surr2 = torch.clamp(ratio, 1.0 - CLIP_EPS, 1.0 + CLIP_EPS) * adv_b
-            policy_loss = -torch.min(surr1, surr2).mean() - ENTROPY_COEF * entropy
+            # Symmetry: the mean action for the mirrored state should be the
+            # mirrored mean action (tanh is odd, so pre-tanh means suffice).
+            sym_loss = F.mse_loss(policy(obs_mirror[idx]), mirror_action(policy(obs_b)))
+            policy_loss = (-torch.min(surr1, surr2).mean() - ENTROPY_COEF * entropy
+                           + SYMMETRY_COEF * sym_loss)
             agent.policy_opt.zero_grad()
             policy_loss.backward()
             torch.nn.utils.clip_grad_norm_(policy.parameters(), MAX_GRAD_NORM)
@@ -504,7 +559,7 @@ def run_eval_batch(robots, agent, specs):
             reward, terms = robot.step_reward(a, st["prev"])
             done = robot.terminated()
             if done:
-                reward -= FALL_PENALTY
+                reward -= robot.terminal_penalty()
             st["ret"] += reward
             for name, value in terms.items():
                 st["terms"][name] = st["terms"].get(name, 0.0) + value
@@ -617,24 +672,40 @@ class EvalTracker:
         n_train = len(train_episodes)
         train_len = (float(np.mean([ep.seconds for ep in train_episodes]))
                      if train_episodes else float("nan"))
-        train_folds = [ep for ep in train_episodes if ep.pose == "fold"]
+        train_folds = [ep for ep in train_episodes if ep.pose in ("fold", "mid")]
         train_rise = (sum(ep.rise_time is not None for ep in train_folds) / len(train_folds)
                       if train_folds else float("nan"))
 
-        self.logger.log(
-            f"Iter {it:3d} | "
-            f"Eval {result.mean_return:9.0f} ({best_return:9.0f}) | "
-            f"Reward {result.per_step_reward:7.2f} | "
-            f"Survival {result.mean_survived:5.2f}s | "
-            f"Rise {result.rise_rate:4.0%} {result.mean_rise_time:4.2f}s | "
-            f"TrainEp {train_len:5.2f}s (n={n_train}, rise {train_rise:4.0%}) | "
-            f"Elapsed {elapsed:6.1f}s | "
-            f"Delta {delta:5.1f}s | "
-            f"SimSpeed {sim_speed:5.1f}x")
-        self.logger.log("    scenarios: " + " | ".join(
-            f"{name} {s['passed']}/{s['total']}" for name, s in result.scenarios.items()))
-        self.logger.log("    terms/step: " + " | ".join(
-            f"{name} {value:+.3f}" for name, value in result.per_step_terms.items()))
+        log = self.logger.log
+        rising = any(ep.pose in ("fold", "mid") for ep in result.episodes) or train_folds
+        log(f"\n=== Iter {it:4d}  |  {elapsed:7.1f}s elapsed (+{delta:4.1f}s, "
+            f"sim {sim_speed:4.1f}x) " + "=" * 20)
+        log(f"  eval     return {result.mean_return:8.0f} (best {best_return:.0f})   "
+            f"reward/step {result.per_step_reward:+6.2f}   "
+            f"survived {result.mean_survived:5.2f}s / {EPISODE_SECONDS:.0f}s")
+        if rising:
+            log(f"           rise {result.rise_rate:4.0%} in {result.mean_rise_time:4.2f}s   "
+                f"(train {train_rise:4.0%})")
+        log(f"  train    {n_train} episodes, mean length {train_len:5.2f}s")
+
+        cmd_of = {ep.scenario: ep.cmd for ep in result.episodes}
+        log("  scenarios  " + "   ".join(
+            f"{name} {sc['passed']}/{sc['total']} "
+            f"({cmd_of[name][0]:+.1f}, {cmd_of[name][1]:+.1f})"
+            for name, sc in result.scenarios.items()))
+        recent = train_episodes[-4:]
+        if recent:
+            log("  recent   " + "   ".join(
+                f"{ep.seconds:4.1f}s @ " + ">".join(
+                    f"({v:+.2f}, {w:+.2f})" for _t, v, w in ep.cmds)
+                for ep in recent) + "   (v m/s, w rad/s)")
+
+        # Every reward term (weighted, per step), split by the sign of its
+        # weight, in REWARD_WEIGHTS order; terms not active this eval show 0.
+        terms = result.per_step_terms
+        for label, sign in (("reward +", 1), ("       -", -1)):
+            names = [n for n, w in REWARD_WEIGHTS.items() if w != 0 and (w > 0) == (sign > 0)]
+            log(f"  {label} " + "  ".join(f"{n} {terms.get(n, 0.0):+.3f}" for n in names))
         self._write_scenarios(it, result)
 
         self.rows.append([it, result.mean_return, best_return, result.per_step_reward,
@@ -710,9 +781,9 @@ def open_viewer(robot):
     with mujoco.viewer.launch_passive(robot.model, robot.data,
                                       show_left_ui=True, show_right_ui=True) as viewer:
         flags = viewer.opt.flags
-        flags[mujoco.mjtVisFlag.mjVIS_CONTACTFORCE] = True
-        flags[mujoco.mjtVisFlag.mjVIS_COM] = True
-        flags[mujoco.mjtVisFlag.mjVIS_BODYBVH] = True
+        flags[mujoco.mjtVisFlag.mjVIS_CONTACTFORCE] = False
+        flags[mujoco.mjtVisFlag.mjVIS_COM] = False
+        flags[mujoco.mjtVisFlag.mjVIS_BODYBVH] = False
         viewer.cam.azimuth = 135
         viewer.cam.elevation = -15
         viewer.cam.distance = 5.0
@@ -748,6 +819,7 @@ def _train_loop(collector, agent, logger, max_iters):
     sampler, pushes = collector.command_sampler, collector.push_schedule
     curriculum = CommandCurriculum(sampler)
     push_curriculum = PushCurriculum(pushes, collector.robots)
+    rise_curriculum = RiseCurriculum(collector.robots)
     best_return = -float("inf")
     iters_done = 0
     streak = 0
@@ -763,20 +835,31 @@ def _train_loop(collector, agent, logger, max_iters):
         if it % EVAL_EVERY == 0:
             at_limits = (sampler.v_max >= CMD_V_MAX_LIMIT - 1e-9
                          and sampler.w_max >= CMD_W_MAX_LIMIT - 1e-9
-                         and pushes.max_vel >= SUCCESS_MIN_PUSH - 1e-9)
+                         and (not PUSHES_ENABLED
+                              or pushes.max_vel >= SUCCESS_MIN_PUSH - 1e-9)
+                         and ("mid" not in RESET_POSE_PROBS
+                              or rise_curriculum.depth >= 1.0 - 1e-9))
             result = evaluate(eval_robots, agent, sampler, pushes)
             if result.mean_return > best_return:
                 best_return = result.mean_return
                 logger.save_best(agent, it, best_return)
-            tracker.record(it, result, best_return, collector.pop_finished())
+            finished = collector.pop_finished()
+            tracker.record(it, result, best_return, finished)
 
             # Curricula: commands widen when driving/turning pass; pushes
             # strengthen with push-scenario survival.
             curriculum.update(result.scenario_pass("drive", "turn", "drive_turn"))
             push_curriculum.update(result.survival_rate("push_stand", "push_drive"))
-            logger.log(f"    curriculum: commands {curriculum.describe()}, "
-                       f"{push_curriculum.describe()}; eval stepping events "
-                       f"{sum(ep.step_events for ep in result.episodes)}")
+            rise_curriculum.update(finished)
+            parts = [f"cmd {curriculum.describe()}"]
+            if "mid" in RESET_POSE_PROBS:
+                parts.append(rise_curriculum.describe())
+            if PUSHES_ENABLED:
+                parts.append(push_curriculum.describe())
+            steps = sum(ep.step_events for ep in result.episodes)
+            if steps:
+                parts.append(f"eval stepping events {steps}")
+            logger.log("  next     " + "   ".join(parts))
 
             streak = streak + 1 if (result.success and at_limits) else 0
             if streak >= SUCCESS_STREAK:
@@ -798,11 +881,14 @@ def _train_loop(collector, agent, logger, max_iters):
     return 1
 
 
-def view_result(checkpoint_path, pose="fold", cmd=(0.0, 0.0)):
+def view_result(checkpoint_path, pose="stand", cmd=None):
     """Replay a checkpoint's deterministic policy in real time from `pose`,
-    following `cmd` = (v, w) once risen."""
+    following `cmd` = (v, w) once risen; cmd=None samples a random command
+    (full ranges) for each episode and every CMD_RESAMPLE_SECONDS."""
     robot = RobotModel()
     robot.fixed_cmd = cmd
+    robot.command_sampler = CommandSampler(CMD_V_MAX_LIMIT, CMD_W_MAX_LIMIT)
+    rng = np.random.default_rng()
     policy, norm, _ = load_checkpoint(checkpoint_path, device)
     policy.eval()
 
@@ -810,8 +896,12 @@ def view_result(checkpoint_path, pose="fold", cmd=(0.0, 0.0)):
         episode = 0
         while viewer.is_running():
             episode += 1
-            print(f"=== Episode {episode} ===", flush=True)
             robot.reset(rng=None, pose=pose)
+            if cmd is None:
+                robot._new_command(rng)
+                robot.cmd_log = robot.cmd_log[-1:]
+            print(f"=== Episode {episode}: cmd v={robot.cmd[0]:+.2f} m/s, "
+                  f"w={robot.cmd[1]:+.2f} rad/s ===", flush=True)
             prev_action = np.zeros(ACTION_DIM)
 
             for step in range(robot.episode_steps):
@@ -821,6 +911,10 @@ def view_result(checkpoint_path, pose="fold", cmd=(0.0, 0.0)):
                 obs_t = to_tensor(norm, robot.observe(prev_action))
                 action = policy.act(obs_t).squeeze(0).cpu().numpy()
                 robot.apply_action(action, rng=None)
+                if cmd is None and robot.time >= robot.next_cmd_time:
+                    robot._new_command(rng)
+                    print(f"  t={robot.time:4.1f}s  new cmd v={robot.cmd[0]:+.2f}, "
+                          f"w={robot.cmd[1]:+.2f}", flush=True)
                 prev_action = action
                 viewer.sync()
 
@@ -848,18 +942,18 @@ def main():
     parser.add_argument("--load", type=str, default=None,
                         help="path to an existing .pt checkpoint to resume from")
     parser.add_argument("--seed", type=int, default=0, help="random seed (default 0)")
-    parser.add_argument("--pose", choices=["fold", "stand"], default="fold",
-                        help="start pose for --view_result (default fold)")
-    parser.add_argument("--cmd", type=float, nargs=2, default=(0.0, 0.0),
+    parser.add_argument("--pose", choices=["fold", "stand"], default="stand",
+                        help="start pose for --view_result (default stand)")
+    parser.add_argument("--cmd", type=float, nargs=2, default=None,
                         metavar=("V", "W"),
                         help="command for --view_result once risen: forward "
-                             "speed m/s, yaw rate rad/s (default 0 0)")
+                             "speed m/s, yaw rate rad/s (default: random each episode)")
     args = parser.parse_args()
 
     if args.view_result:
         if args.load is None:
             parser.error("--view_result requires --load <checkpoint_path>")
-        view_result(args.load, args.pose, tuple(args.cmd))
+        view_result(args.load, args.pose, tuple(args.cmd) if args.cmd else None)
         return 0
     return train(args.iters, args.load, args.seed, show_viewer=args.view_train)
 

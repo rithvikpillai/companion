@@ -161,11 +161,11 @@ An episode lasts at most 20 s (2,500 policy steps). Its start pose is drawn from
 - tilt is below 30°.
 
 **Termination.** The episode ends when any of these happens:
-- a hip, thigh or shin touches the floor (at any time);
-- the body touches the floor after the robot has risen;
-- the robot hasn't risen within 5 s of a fold start.
+- a thigh, shin or hip yaw motor touches the floor (at any time);
+- the torso or a hip roll motor touches the floor after the robot has risen;
+- the robot hasn't risen within 5 s of a fold or `mid` start.
 
-Contacts are checked on every physics substep. Termination adds a penalty of −20 (`FALL_PENALTY`). Reaching the 20 s limit is a **truncation**, not a failure: the critic's estimate of the final state's value is still used to finish the return.
+Contacts are checked on every physics substep. Termination adds a penalty (`RobotModel.terminal_penalty`): −20 for a crash (`FALL_PENALTY`), but only −5 for not rising in time (`RISE_TIMEOUT_PENALTY`), so crashing early is never the cheaper way out. Reaching the 20 s limit is a **truncation**, not a failure: the critic's estimate of the final state's value is still used to finish the return.
 
 ### 3.2 Commands
 
@@ -186,6 +186,8 @@ The reward at each step is $r_t = \sum_i w_i \phi_i$, summed over the terms acti
 
 | Term | $\phi_i$ | Active | $w_i$ |
 |---|---|---|---|
+| Survival | 1 per step | always | +0.2 |
+| Alive | 1 per step | risen | +0.5 |
 | Forward speed tracking | $\exp(-((v_{\text{cmd}} - v_{\text{fwd}})/0.25)^2)$ | risen | +1.0 |
 | Yaw-rate tracking | $\exp(-((\omega_{\text{cmd}} - \omega_z)/0.25)^2)$ | risen | +0.5 |
 | Rise progress | $\max(0, h_t - h_{t-1}) / h_{\text{target}}$ | before rising | +20 |
@@ -202,6 +204,9 @@ The reward at each step is $r_t = \sum_i w_i \phi_i$, summed over the terms acti
 | Self-collision | number of contacts between robot parts | always | −1.0 |
 
 Nothing penalizes lifting a wheel, so stepping can emerge when it helps.
+
+**Symmetry loss.** The robot is left-right symmetric, so the policy should be too. `ppo_update` adds $0.5\,\lVert \mu(\text{mirror}(o)) - \text{mirror}(\mu(o)) 
+Vert^2$ (`SYMMETRY_COEF`) to the policy loss, where mirroring swaps the legs and wheels and flips hip roll, hip yaw, lateral velocity, roll and yaw rates and the yaw-rate command (`mirror_obs`, `mirror_action` in [`classes.py`](classes.py)). This stops the policy from settling on a one-sided habit, such as always dropping the same knee.
 
 ### 3.4 Domain randomization
 
@@ -305,7 +310,7 @@ flowchart TD
     end
     AA --> RW["step_reward: active terms by REWARD_PHASES"]
     RW --> TERM{"terminated()?"}
-    TERM -- yes --> PEN["reward −= FALL_PENALTY; record FinishedEpisode; reset (sample a new pose)"]
+    TERM -- yes --> PEN["reward −= terminal_penalty(); record FinishedEpisode; reset (sample a new pose)"]
     TERM -- no --> TR{"time limit reached?"}
     TR -- yes --> TRUNC["mark truncated; record FinishedEpisode; reset"]
     TR -- no --> NEXT["carry the episode on"]
@@ -400,9 +405,7 @@ Replaying the best checkpoint shows why:
 
 ## 6. Limitations and next steps
 
-1. **The reward makes ending early attractive (main blocker).** Ending an episode by any route costs the same −20. Two options:
-   - give failure (a leg on the floor) a larger penalty than timing out before rising, so waiting is better than crashing;
-   - add a per-step reward for staying alive after rising, so standing is clearly better than falling.
+1. **The reward made ending early attractive.** Since that run, a crash costs more than a rise timeout (−20 against −5), survival and alive rewards are paid per step, starts move from stand toward the fold by a curriculum, and a symmetry loss is added. These changes have not been trained yet.
 2. **Training budget.** Balancing a wheeled inverted pendulum and getting up from the fold typically take tens of millions of steps. At about 1,900 steps/s, 50 million steps take roughly 7 hours.
 3. **Throughput.** Python per-environment overhead dominates. Running the environments in worker processes, one per CPU core, is the next speedup; the plan lists it as an optional part of step 2.
 4. **Placeholders.** Motor torques, armature, friction and latency must be replaced with real hardware values, followed by retraining. Joint stops, hip position and the fold pose still need to be confirmed against the CAD.

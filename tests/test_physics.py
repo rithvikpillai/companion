@@ -114,8 +114,10 @@ def test_no_pushes_before_rising(robot):
     assert not robot.risen and robot.push_times == []
 
 
-def test_random_push_intervals_and_strength(robot):
+def test_random_push_intervals_and_strength(robot, monkeypatch):
+    import classes
     from globals import PUSH_INTERVAL_RANGE
+    monkeypatch.setattr(classes, "PUSHES_ENABLED", True)
     rng = np.random.default_rng(1)
     robot.push_schedule.max_vel = 0.4
     robot.reset(rng, pose="stand")

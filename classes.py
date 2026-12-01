@@ -44,7 +44,10 @@ from globals import (
     RISE_LIFTOFF_HOLD,
     RISE_MAX_TILT_DEG,
     RISE_MIN_HEIGHT_FRAC,
+    RISE_DEPTH_START,
     RISE_TIMEOUT,
+    RISE_TIMEOUT_PENALTY,
+    FALL_PENALTY,
     ROLLING_FRICTION_RATIO,
     SCENE_PATH,
     STAND_POSE,
@@ -74,6 +77,70 @@ def _obs_noise_slices():
 
 
 _OBS_NOISE_SLICES = _obs_noise_slices()
+
+
+# ---------------------------------------------------------------------------
+# Left-right mirror symmetry (reflection through the robot's x-z plane)
+# ---------------------------------------------------------------------------
+# Mirroring swaps left and right and flips every lateral quantity:
+#   - y components of vectors (gravity, linear velocity) flip;
+#   - angular velocity is a pseudovector, so its x and z components flip;
+#   - hip roll (axis x) and hip yaw (axis z) angles flip; hip pitch, knee and
+#     wheels (axis y) keep their sign;
+#   - the yaw-rate command w flips.
+
+_FLIPPED_JOINTS = ("hip_roll", "hip_yaw")
+
+
+def _joint_mirror(names):
+    """(perm, sign) for a list of left_/right_ joint names."""
+    perm = [names.index(("right_" + n[5:]) if n.startswith("left_") else ("left_" + n[6:]))
+            for n in names]
+    sign = [-1.0 if n.split("_", 1)[1] in _FLIPPED_JOINTS else 1.0 for n in names]
+    return perm, sign
+
+
+def _mirror_maps():
+    leg_p, leg_s = _joint_mirror(LEG_JOINTS)
+    wheel_p, wheel_s = _joint_mirror(WHEEL_JOINTS)
+    act_perm = leg_p + [len(LEG_JOINTS) + i for i in wheel_p]
+    act_sign = leg_s + wheel_s
+    blocks = {
+        "command": ([0, 1], [1.0, -1.0]),
+        "gravity": ([0, 1, 2], [1.0, -1.0, 1.0]),
+        "lin_vel": ([0, 1, 2], [1.0, -1.0, 1.0]),
+        "ang_vel": ([0, 1, 2], [-1.0, 1.0, -1.0]),
+        "dof_pos": (leg_p, leg_s),
+        "dof_vel": (leg_p, leg_s),
+        "wheel_vel": (wheel_p, wheel_s),
+        "prev_action": (act_perm, act_sign),
+        "height": ([0], [1.0]),
+        "contact_force": (wheel_p, [1.0] * len(wheel_p)),
+    }
+    obs_perm, obs_sign, offset = [], [], 0
+    for name, size, _ in OBS_LAYOUT:
+        p, s = blocks[name]
+        assert len(p) == size, name
+        obs_perm += [offset + i for i in p]
+        obs_sign += s
+        offset += size
+    return (np.array(obs_perm), np.array(obs_sign),
+            np.array(act_perm), np.array(act_sign))
+
+
+MIRROR_OBS_PERM, MIRROR_OBS_SIGN, MIRROR_ACT_PERM, MIRROR_ACT_SIGN = _mirror_maps()
+
+
+def mirror_obs(obs):
+    """Mirror raw (unnormalized) observations [..., OBS_DIM]; numpy or torch."""
+    sign = MIRROR_OBS_SIGN if isinstance(obs, np.ndarray) else         torch.as_tensor(MIRROR_OBS_SIGN, dtype=obs.dtype, device=obs.device)
+    return obs[..., MIRROR_OBS_PERM] * sign
+
+
+def mirror_action(action):
+    """Mirror actions [..., ACTION_DIM] (or pre-tanh means); numpy or torch."""
+    sign = MIRROR_ACT_SIGN if isinstance(action, np.ndarray) else         torch.as_tensor(MIRROR_ACT_SIGN, dtype=action.dtype, device=action.device)
+    return action[..., MIRROR_ACT_PERM] * sign
 
 
 # ---------------------------------------------------------------------------
@@ -219,6 +286,7 @@ class RobotModel:
         self.push_times = []          # times of the pushes applied this episode
         self._fixed_push_idx = 0
         self.hard_starts = False      # tilted / mid-fold starts (curriculum)
+        self.rise_depth = RISE_DEPTH_START  # how deep mid starts go (curriculum)
 
         # Stepping metrics (since risen)
         self.step_events = 0          # wheel lift-offs lasting >= STEP_MIN_AIR_TIME
@@ -263,7 +331,8 @@ class RobotModel:
 
     def reset(self, rng=None, joint_noise=0.0, vel_noise=0.0, pose=None):
         """Reset to a pose resting on the floor: "fold", "stand", or "mid"
-        (a random point between the two, which has to rise like the fold).
+        (partway from stand toward fold, at most rise_depth of the way; half
+        the time exactly at rise_depth, else U(rise_depth/2, rise_depth)).
 
         pose=None samples from RESET_POSE_PROBS (HARD_START_POSE_PROBS when
         hard_starts is on) when an rng is given, else uses "stand". With an
@@ -293,8 +362,10 @@ class RobotModel:
             m.body_mass[self.base_body] += self.base_mass_perturbation
 
         if pose == "mid":
-            u = rng.uniform(0.0, 1.0) if rng is not None else 0.5
-            q = self.poses["fold"] + u * (self.poses["stand"] - self.poses["fold"])
+            depth = self.rise_depth
+            if rng is not None and rng.random() >= 0.5:
+                depth = rng.uniform(0.5 * depth, depth)
+            q = self.poses["stand"] + depth * (self.poses["fold"] - self.poses["stand"])
         else:
             q = self.poses[pose].copy()
         if rng is not None:
@@ -466,13 +537,20 @@ class RobotModel:
             self.risen = True
             self.rise_time = self.time
 
-    def terminated(self):
+    def terminal_penalty(self):
+        """Penalty for an early termination: a crash costs more than not
+        rising in time."""
+        timed_out = not self.risen and self.time >= RISE_TIMEOUT - 1e-9
+        crashed = self.terminated(include_timeout=False)
+        return FALL_PENALTY if crashed or not timed_out else RISE_TIMEOUT_PENALTY
+
+    def terminated(self, include_timeout=True):
         d = self.data
         floor_contact = self._leg_floor_any or (self._body_floor_any and self.risen)
         rise_timed_out = not self.risen and self.time >= RISE_TIMEOUT - 1e-9
         return bool(
             (CONTACT_TERMINATION and floor_contact)
-            or rise_timed_out
+            or (include_timeout and rise_timed_out)
             or (HEIGHT_TERMINATION and d.qpos[2] < FALL_HEIGHT)
             or (TILT_TERMINATION and self.tilt_deg() > MAX_TILT_DEG)
             or (DRIFT_TERMINATION and self.drift() > MAX_DRIFT)
@@ -609,10 +687,12 @@ class RobotModel:
             if name == "yaw_rate_tracking":
                 return math.exp(-((self.cmd[1] - wz) / TRACKING_SIGMA) ** 2)
             return v_lat ** 2
-        if name == "rise_progress":
-            return max(0.0, float(d.qpos[2]) - self._h_prev) / self.target_height
-        if name == "rise_bonus":
-            return 1.0 if self._just_risen else 0.0
+        # if name == "rise_progress":
+        #     return max(0.0, float(d.qpos[2]) - self._h_prev) / self.target_height
+        # if name == "rise_bonus":
+        #     return 1.0 if self._just_risen else 0.0 
+        if name in ("alive", "survival"):
+            return 1.0
         if name == "z_vel":
             return d.qvel[2] ** 2
         if name == "roll_pitch_rate":
