@@ -10,6 +10,9 @@ import numpy as np
 import config
 
 _DOWN = np.array([0.0, 0.0, -1.0])
+# MuJoCo silently zeroes bad controls or resets the state on these; we raise.
+_INSTABILITY_WARNINGS = (mj.mjtWarning.mjWARN_BADQPOS, mj.mjtWarning.mjWARN_BADQVEL,
+                         mj.mjtWarning.mjWARN_BADQACC, mj.mjtWarning.mjWARN_BADCTRL)
 
 
 def _id(model, kind, name):
@@ -133,8 +136,13 @@ class Robot:
     def step(self, leg_targets, wheel_vel):
         """DECIMATION physics steps, torques recomputed every step and clipped
         to the limits: leg PD toward leg_targets (rad), wheel velocity servo
-        toward wheel_vel (rad/s)."""
+        toward wheel_vel (rad/s). Raises on non-finite targets or an unstable
+        simulation instead of letting MuJoCo recover silently."""
         d = self.data
+        for names, values in ((config.LEG_JOINTS, leg_targets), (config.WHEEL_JOINTS, wheel_vel)):
+            bad = [n for n, v in zip(names, values) if not np.isfinite(v)]
+            if bad:
+                raise ValueError(f"non-finite target for {', '.join(bad)} at t={self.time:.4f}s")
         for _ in range(config.DECIMATION):
             q, qd = d.qpos[self.leg_qpos], d.qvel[self.leg_dof]
             tau_pd = config.LEG_KP * (leg_targets - q) - config.LEG_KD * qd
@@ -144,6 +152,9 @@ class Robot:
             mj.mj_step(self.model, d)
             self.time += self.dt
             self.total_steps += 1
+        unstable = [w.name for w in _INSTABILITY_WARNINGS if d.warning[w].number]
+        if unstable:
+            raise FloatingPointError(f"MuJoCo reported {', '.join(unstable)} by t={self.time:.4f}s")
 
     # ---- sensing -----------------------------------------------------------
 

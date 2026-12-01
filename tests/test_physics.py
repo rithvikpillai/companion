@@ -87,3 +87,18 @@ def test_tilt_beyond_fall_tilt_terminates(env, tilt, ends):
     assert terminated == ends and not truncated
     expected = sum(info["terms"].values()) - (config.FALL_PENALTY if ends else 0.0)
     assert reward == pytest.approx(expected)
+
+
+def test_non_finite_target_raises_and_names_the_joint(robot):
+    robot.reset()
+    targets = robot.stand_q.copy()
+    targets[2] = np.nan
+    with pytest.raises(ValueError, match="left_hip_yaw"):
+        robot.step(targets, np.zeros(2))
+
+
+def test_unstable_simulation_raises(robot):
+    robot.reset()
+    robot.data.qvel[0] = 1e12  # MuJoCo flags this and would silently reset the state
+    with pytest.raises(FloatingPointError, match="BADQVEL"):
+        robot.step(robot.stand_q, np.zeros(2))
