@@ -97,7 +97,10 @@ LEG_FLOOR_BODIES = ["left_hip_roll_link", "left_thigh", "left_shin",
 # (hip_pitch, hip_roll, hip_yaw, knee) in rad; applied to both legs.
 # The fold is out of reach at this scale: rising from it will need a wider
 # scale (RobotModel.action_scale can be changed per robot).
-LEG_ACTION_SCALE = (0.5, 0.25, 0.25, 0.5)
+# Hip roll and yaw get only +-0.1 rad: turning is done with the wheels, and at
+# +-0.25 the policy rolled both hips inward while driving, hitting the hip yaw
+# motors on the torso (15 mm away at zero roll) and falling.
+LEG_ACTION_SCALE = (0.5, 0.1, 0.1, 0.5)
 LEG_KP = 40.0
 LEG_KD = 2.0
 # Torque limits are read from each actuator's ctrlrange in scene.xml.
@@ -195,7 +198,8 @@ REWARD_WEIGHTS = {
     "ang_vel_tracking":  4.0,     # exp(-4 (w_cmd - w_z)^2)
     "z_vel":            -0.5,     # v_z^2
     "ang_vel_xy":       -0.06,    # w_x^2 + w_y^2 (base frame)
-    "orientation":      -6.0,     # g_x^2 + g_y^2 of projected gravity
+    "orientation":     -20.0,     # g_x^2 + g_y^2 of projected gravity (-6 let it stand
+                                  # 6-8 deg tilted, failing the stand scenario)
     "base_height":     -10.0,     # |h_target - h|
     "joint_acc":         0,       # sum qdd^2 over leg + wheel joints (was -2.5e-7)
     "action_rate":      -0.01,    # |a_t - a_{t-1}|^2
@@ -217,7 +221,9 @@ REWARD_PHASES = {
     "lin_vel_tracking": "risen",
     "ang_vel_tracking": "risen",
 }
-TRACKING_SCALE = 4.0             # tracking kernel exp(-TRACKING_SCALE * err^2)
+TRACKING_SCALE = 16.0            # tracking kernel exp(-TRACKING_SCALE * err^2), i.e. a
+                                 # 0.25 m/s (rad/s) width. At 4.0 a 0.15 m/s error still
+                                 # earned 91% of the reward, against a 0.1 pass limit.
 
 # ---------------------------------------------------------------------------
 # PPO hyperparameters

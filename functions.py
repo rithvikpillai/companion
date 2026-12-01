@@ -3,6 +3,7 @@ import datetime
 import hashlib
 import os
 import sys
+import time
 
 import numpy as np
 import torch
@@ -77,7 +78,18 @@ def save_checkpoint(path, policy, norm, metadata, value_net=None,
         data["policy_opt"] = policy_opt.state_dict()
     if value_opt is not None:
         data["value_opt"] = value_opt.state_dict()
-    torch.save(data, path)
+    # Write to a temporary file, then swap it in, so a reader (play.py, or a
+    # killed run) never sees a half-written checkpoint.
+    tmp = f"{path}.tmp"
+    torch.save(data, tmp)
+    for attempt in range(5):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:  # Windows: the target is open in another process
+            if attempt == 4:
+                raise
+            time.sleep(0.1)
 
 
 def load_checkpoint(path, device="cpu"):

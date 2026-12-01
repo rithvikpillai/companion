@@ -111,3 +111,19 @@ def test_key_at_the_trained_limit_is_reported():
     t = play.Teleop(v_max=0.5, w_max=0.5)
     t.on_key(play.KEY_UP)
     assert t.last_event == "Up -> (+0.10, +0.00)"
+
+
+def test_find_latest_checkpoint_skips_corrupt_files(tmp_path):
+    import train
+    torch.manual_seed(0)
+    good = tmp_path / "run_old"
+    good.mkdir()
+    good_path = good / play.BEST_CHECKPOINT_NAME
+    train.Agent.create().save(str(good_path), {"iteration": 1})
+    bad = tmp_path / "run_new"
+    bad.mkdir()
+    bad_path = bad / play.BEST_CHECKPOINT_NAME
+    bad_path.write_bytes(good_path.read_bytes()[:100])          # truncated write
+    os.utime(bad_path, (time.time() + 10, time.time() + 10))
+    assert play.find_latest_checkpoint(str(tmp_path)) == str(good_path)
+    assert not os.path.exists(str(good_path) + ".tmp")        # save is atomic

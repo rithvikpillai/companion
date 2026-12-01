@@ -97,7 +97,7 @@ The policy outputs an action $a \in [-1, 1]^{10}$, and each policy step is held 
 $$q^{\text{target}}_j = \operatorname{clip}\big(q^{\text{stand}}_j + a_j\, s_j,\ \pm q^{\text{half}}_j\big),\qquad
 \tau_j = \operatorname{clip}\big(K_p (q^{\text{target}}_j - q_j) - K_d \dot q_j,\ \pm\tau^{\max}_j\big)$$
 
-- The action is a **residual around `STAND_POSE`**: $a = 0$ holds the nominal stance. The scale $s$ (`LEG_ACTION_SCALE`) is 0.5 rad for hip pitch and knee and 0.25 rad for hip roll and hip yaw.
+- The action is a **residual around `STAND_POSE`**: $a = 0$ holds the nominal stance. The scale $s$ (`LEG_ACTION_SCALE`) is 0.5 rad for hip pitch and knee and 0.1 rad for hip roll and hip yaw. Turning is done with the wheels. At ±0.25 the policy rolled its hips inward while driving and hit the hip yaw motors on the torso.
 - The earlier mapping $a\,q^{\text{half}}$ made $a = 0$ mean straight legs. It also turned the initial exploration noise into ~0.9 rad of random joint target every step, which saturated 36% of PD torques.
 - The fold is out of reach at this scale, so the rise stage will need a wider `RobotModel.action_scale`.
 - $q^{\text{half}}$ is each joint's half-range, read from `scene.xml`.
@@ -199,13 +199,13 @@ The weights below are for stage 1 (standing and driving):
 
 | Term | $\phi_i$ | Active | $w_i$ |
 |---|---|---|---|
-| Forward speed tracking | $\exp(-4\,((v_{\text{cmd}} - v_{\text{fwd}})^2 + v_{\text{lat}}^2))$ | risen | +7.5 |
-| Yaw-rate tracking | $\exp(-4\,(\omega_{\text{cmd}} - \omega_z)^2)$ | risen | +4.0 |
+| Forward speed tracking | $\exp(-16\,((v_{\text{cmd}} - v_{\text{fwd}})^2 + v_{\text{lat}}^2))$ | risen | +7.5 |
+| Yaw-rate tracking | $\exp(-16\,(\omega_{\text{cmd}} - \omega_z)^2)$ | risen | +4.0 |
 | Survival | 1 | always | +1.0 |
 | COM over support (step-free) | $e_{t-1}^2 - e_t^2$, $e$ = COM distance from the wheel line | always | +2.0 |
 | Vertical velocity | $v_z^2$ | always | −0.5 |
 | Roll/pitch rate | $\omega_x^2 + \omega_y^2$ | always | −0.06 |
-| Tilt | $g_x^2 + g_y^2$ | always | −6.0 |
+| Tilt | $g_x^2 + g_y^2$ | always | −20.0 |
 | Height | $\lvert h - h_{\text{target}}\rvert$ | always | −10.0 |
 | Action rate | $\lVert a_t - a_{t-1}\rVert^2$ | always | −0.01 |
 | Torque | $\sum \tau^2$ (N·m) | always | −2.5×10⁻⁵ |

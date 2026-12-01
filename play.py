@@ -111,8 +111,14 @@ class Teleop:
 def find_latest_checkpoint(root=WEIGHTS_DIR, compatible_only=True):
     """Newest run's best checkpoint (by modification time) that the current
     code can load, or None."""
+    def mtime(path):
+        try:
+            return os.path.getmtime(path)
+        except OSError:          # removed since the glob
+            return -1.0
+
     paths = sorted(glob.glob(os.path.join(root, "run_*", BEST_CHECKPOINT_NAME)),
-                   key=os.path.getmtime, reverse=True)
+                   key=mtime, reverse=True)
     for path in paths:
         if not compatible_only:
             return path
@@ -122,6 +128,8 @@ def find_latest_checkpoint(root=WEIGHTS_DIR, compatible_only=True):
         except IncompatibleCheckpoint as err:
             why = str(err).split("definition: ", 1)[-1]
             print(f"  skipping {path}: {why}", flush=True)
+        except Exception as err:  # truncated, corrupt or vanished file
+            print(f"  skipping {path}: unreadable ({type(err).__name__})", flush=True)
     return None
 
 
