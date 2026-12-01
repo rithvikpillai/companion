@@ -120,7 +120,6 @@ def test_rate_reward_is_never_negative(robot):
     rng = np.random.default_rng(6)
     robot.reset(rng, pose="stand")
     prev = np.zeros(ACTION_DIM)
-    clipped = 0
     for _ in range(50):
         a = rng.uniform(-1, 1, ACTION_DIM)
         robot.apply_action(a, rng)
@@ -128,7 +127,6 @@ def test_rate_reward_is_never_negative(robot):
         step_free = sum(v for n, v in terms.items() if n in STEP_FREE_TERMS)
         assert total - step_free >= -1e-12
         assert total == pytest.approx(sum(terms.values()))
-        clipped += "positive_clip" in terms
         prev = a
         if robot.terminated():
             break

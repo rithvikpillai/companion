@@ -6,7 +6,7 @@
 - driving and turning to follow forward-speed and yaw-rate commands;
 - recovering from pushes, stepping if needed.
 
-The policy outputs leg joint targets, tracked by joint-level PD controllers at 500 Hz, plus wheel torques, and acts at 125 Hz. It is trained with Proximal Policy Optimization (PPO) [1] and Generalized Advantage Estimation (GAE) [2]. Training uses domain randomization, curricula on the command range and push strength, and an evaluation over eight fixed scenarios. **Status:** the full method is implemented and tested (62 unit tests), but the policy doesn't yet learn to rise or balance; see §5.
+The policy outputs leg joint targets, tracked by joint-level PD controllers at 400 Hz, plus wheel torques, and acts at 100 Hz. It is trained with Proximal Policy Optimization (PPO) [1] and Generalized Advantage Estimation (GAE) [2]. Training uses domain randomization, curricula on the command range and push strength, and an evaluation over eight fixed scenarios. **Status:** the full method is implemented and tested (66 unit tests), but the policy doesn't yet learn to rise or balance; see §5.
 
 Dependencies are in [requirements.txt](requirements.txt): `pip install -r requirements.txt` in a Python ≥ 3.10 virtual environment. The step-by-step build plan is in [implementation_plan.md](implementation_plan.md).
 
@@ -65,7 +65,7 @@ Thigh and shin sit side by side rather than in line, so the knee can fold to 2.6
 **Joint and simulation settings:**
 - Every leg joint's range is **symmetric about 0, and 0 means a straight leg**.
 - Joint damping is 1 N·m·s/rad (0.02 on the wheels), with a placeholder armature of 0.005.
-- The simulation uses the `implicitfast` integrator with Δt = 2 ms.
+- The simulation uses the `implicitfast` integrator with Δt = 2.5 ms.
 
 **Collision groups:** floor 1, torso 2, upper leg 4 (hip motors, thigh, knee motor), wheel 8, shin 16.
 - All of them collide with the floor and the torso.
@@ -155,7 +155,7 @@ flowchart LR
 
 ### 3.1 Episodes, rising and termination
 
-An episode lasts at most 20 s (2,500 policy steps). Its start pose is drawn from `RESET_POSE_PROBS`: fold 0.3, stand 0.7.
+An episode lasts at most 20 s (2,000 policy steps). Its start pose is drawn from `RESET_POSE_PROBS`: stand only in stage 1. Fold and `mid` starts come back with the rise stage.
 
 **Rising.** A fold start begins with `risen = False`. The robot counts as **risen** once all of the following have held together for 0.2 s:
 - the body is off the floor;
@@ -170,7 +170,7 @@ An episode lasts at most 20 s (2,500 policy steps). Its start pose is drawn from
 
 Contacts are checked on every physics substep. Termination adds a penalty (`RobotModel.terminal_penalty`): −2 for a crash (`FALL_PENALTY`), but only −0.5 for not rising in time (`RISE_TIMEOUT_PENALTY`), so crashing early is never the cheaper way out.
 
-The penalties are in return units. Each step's reward is $\Delta t \sum_i w_i \phi_i$, with $\Delta t$ = 0.01 s, and it is clipped at ≥ 0 (`ONLY_POSITIVE_REWARDS`). Staying alive therefore never costs reward, and the terminal penalty is the only negative signal. Reaching the 20 s limit is a **truncation**, not a failure: the critic's estimate of the final state's value is still used to finish the return.
+The penalties are in return units. The per-step reward's rate terms are clipped at ≥ 0 (`ONLY_POSITIVE_REWARDS`, §3.3), so staying alive never costs reward. Reaching the 20 s limit is a **truncation**, not a failure: the critic's estimate of the final state's value is still used to finish the return.
 
 ### 3.2 Commands
 
@@ -187,26 +187,32 @@ Speeds are drawn uniformly within the current ranges, which start at ±0.3 m/s a
 
 ### 3.3 Reward
 
-The reward at each step is $r_t = \sum_i w_i \phi_i$, summed over the terms active at that point (`REWARD_WEIGHTS` and `REWARD_PHASES` in [`globals.py`](globals.py)).
+The reward at each step is
+
+$$r_t = \max\Big(0,\ \Delta t \sum_{i \in \text{rate}} w_i \phi_i\Big) + \sum_{i \in \text{step-free}} w_i \phi_i,$$
+
+summed over the terms active at that point (`REWARD_WEIGHTS`, `REWARD_PHASES` and `STEP_FREE_TERMS` in [`globals.py`](globals.py)).
+- **Rate terms** are scaled by $\Delta t$ = 0.01 s, so their weights are per second.
+- **Step-free terms** are potential differences and one-off events (`com_support`, and later `rise_progress` and `rise_bonus`). They are added unscaled, after the clip.
+
+The weights below are for stage 1 (standing and driving):
 
 | Term | $\phi_i$ | Active | $w_i$ |
 |---|---|---|---|
-| Survival | 1 per step | always | +0.2 |
-| Alive | 1 per step | risen | +0.5 |
-| Forward speed tracking | $\exp(-((v_{\text{cmd}} - v_{\text{fwd}})/0.25)^2)$ | risen | +1.0 |
-| Yaw-rate tracking | $\exp(-((\omega_{\text{cmd}} - \omega_z)/0.25)^2)$ | risen | +0.5 |
-| Rise progress | $\max(0, h_t - h_{t-1}) / h_{\text{target}}$ | before rising | +20 |
-| Rise bonus | 1 on the step the robot first counts as risen | — | +10 |
-| Sideways velocity | $v_{\text{lat}}^2$ | always | −1.0 |
-| Vertical velocity | $v_z^2$ | risen | −0.5 |
-| Roll/pitch rate | $\omega_x^2 + \omega_y^2$ | always | −0.05 |
-| Tilt | $g_x^2 + g_y^2$ | always | −2.0 |
-| Height | $(h - h_{\text{target}})^2$ | risen | −2.0 |
-| Stand still | $\lVert\dot q_{\text{wheel}}\rVert^2 + \lVert\dot q_{\text{leg}}\rVert^2 + \lVert q - q_{\text{stand}}\rVert^2$ | risen, command (0, 0) | −0.01 |
+| Forward speed tracking | $\exp(-4\,((v_{\text{cmd}} - v_{\text{fwd}})^2 + v_{\text{lat}}^2))$ | risen | +7.5 |
+| Yaw-rate tracking | $\exp(-4\,(\omega_{\text{cmd}} - \omega_z)^2)$ | risen | +4.0 |
+| Survival | 1 | always | +1.0 |
+| COM over support (step-free) | $e_{t-1}^2 - e_t^2$, $e$ = COM distance from the wheel line | always | +2.0 |
+| Vertical velocity | $v_z^2$ | always | −0.5 |
+| Roll/pitch rate | $\omega_x^2 + \omega_y^2$ | always | −0.06 |
+| Tilt | $g_x^2 + g_y^2$ | always | −6.0 |
+| Height | $\lvert h - h_{\text{target}}\rvert$ | always | −10.0 |
 | Action rate | $\lVert a_t - a_{t-1}\rVert^2$ | always | −0.01 |
-| Torque | $\lVert\tau/\tau_{\max}\rVert^2$ | always | −0.01 |
-| Joint limit | $\sum_j \max(0, \lvert q_j\rvert - 0.9\,q^{\text{half}}_j)$ | always | −1.0 |
-| Self-collision | number of contacts between robot parts | always | −1.0 |
+| Torque | $\sum \tau^2$ (N·m) | always | −2.5×10⁻⁵ |
+| Self-collision | contacts between robot parts | always | −30.0 |
+| Torque over limit | $\sum \max(0, \lvert\tau_{\text{PD}}\rvert - \tau_{\max})$ | always | −0.01 |
+
+`joint_acc` and `lin_vel_smooth` are off (weight 0) for now. Under exploration noise, they and a larger `torque_limit` made every step alive cost more than falling, so the policy learned to fall. They can come back once the robot stands.
 
 Nothing penalizes lifting a wheel, so stepping can emerge when it helps.
 
@@ -378,7 +384,7 @@ flowchart TD
 
 **[`bench.py`](bench.py)** measures throughput: policy steps per second and SimSpeed (simulated seconds per wall-clock second).
 
-**Tests:** run `python -m pytest tests`, 62 tests in total.
+**Tests:** run `python -m pytest tests`, 66 tests in total.
 
 | File | What it checks |
 |---|---|
@@ -412,7 +418,7 @@ Replaying the best checkpoint shows why:
 
 ## 6. Limitations and next steps
 
-1. **The reward made ending early attractive.** Since that run, a crash costs more than a rise timeout (−20 against −5), survival and alive rewards are paid per step, starts move from stand toward the fold by a curriculum, and a symmetry loss is added. These changes have not been trained yet.
+1. **The reward made ending early attractive.** Since that run, a crash costs more than a rise timeout (−2 against −0.5, in the rescaled return units of §3.3), survival is paid per second alive, starts move from stand toward the fold by a curriculum, and a symmetry loss is added. These changes have not been trained yet.
 2. **Training budget.** Balancing a wheeled inverted pendulum and getting up from the fold typically take tens of millions of steps. At about 1,900 steps/s, 50 million steps take roughly 7 hours.
 3. **Throughput.** Python per-environment overhead dominates. Running the environments in worker processes, one per CPU core, is the next speedup; the plan lists it as an optional part of step 2.
 4. **Placeholders.** Motor torques, armature, friction and latency must be replaced with real hardware values, followed by retraining. Joint stops, hip position and the fold pose still need to be confirmed against the CAD.
