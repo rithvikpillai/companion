@@ -61,7 +61,8 @@ class VecCollector:
 
     def collect(self, n_steps=config.ROLLOUT_STEPS):
         """RolloutBatch of n_steps transitions ([n_steps / n_envs, n_envs]),
-        or None if the viewer was closed."""
+        or None if the viewer was closed. The policy sees observations
+        normalized with the current statistics; ppo_update() updates them."""
         n = len(self.envs)
         if n_steps % n:
             raise ValueError(f"n_steps={n_steps} must be a multiple of n_envs={n}")
@@ -75,10 +76,10 @@ class VecCollector:
         for t in range(T):
             if self.viewer is not None and not self.viewer.is_running():
                 return None
-            obs_t = torch.from_numpy(norm.normalize(self.obs)).float()
-            norm.update_batch(self.obs)
             with torch.no_grad():
-                action_t, raw_t, logp_t, _ = self.agent.policy.sample(obs_t)
+                action_t, raw_t, logp_t, _ = self.agent.policy.sample(
+                    torch.from_numpy(norm.normalize(self.obs)).float())
+            obs_buf[t] = torch.from_numpy(self.obs).float()
             for i, (env, a) in enumerate(zip(self.envs, action_t.numpy())):
                 obs, r, d, tr, _ = env.step(a)
                 next_obs[i] = add_observation_noise(obs, self.ep_rngs[i])
@@ -90,8 +91,8 @@ class VecCollector:
                     self._start_episode(i)
                 else:
                     self.obs[i] = next_obs[i]
-            obs_buf[t], raw_buf[t], logp_buf[t] = obs_t, raw_t, logp_t
-            next_buf[t] = torch.from_numpy(norm.normalize(next_obs)).float()
+            raw_buf[t], logp_buf[t] = raw_t, logp_t
+            next_buf[t] = torch.from_numpy(next_obs).float()
             if self.viewer is not None:
                 self.viewer.sync()  # the viewer shows env 0
 

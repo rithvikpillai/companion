@@ -139,6 +139,21 @@ def test_time_limit_is_truncation_not_termination(agent):
     assert not torch.any((batch.truncated > 0) & (batch.done > 0))
 
 
+def test_normalization_frozen_during_collection(agent):
+    """Re-evaluating the stored actions right after collection gives the
+    stored log-probs (PPO ratio 1); the stats change only in ppo_update."""
+    col = train.make_collector(agent, np.random.default_rng(5), n_envs=4)
+    count = agent.norm.count
+    batch = col.collect(n_steps=32)
+    assert agent.norm.count == count
+    obs = torch.from_numpy(agent.norm.normalize(batch.obs.double().numpy())).float()
+    with torch.no_grad():
+        log_prob, _ = agent.policy.evaluate(obs, batch.raw_action)
+    torch.testing.assert_close(log_prob, batch.log_prob, rtol=1e-4, atol=1e-4)
+    ppo_update(batch, agent)
+    assert agent.norm.count == pytest.approx(count + 32)
+
+
 def test_ppo_update_runs_and_changes_policy(agent):
     col = train.make_collector(agent, np.random.default_rng(2), n_envs=4)
     batch = col.collect(n_steps=64)

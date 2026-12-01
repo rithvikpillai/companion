@@ -80,12 +80,13 @@ class ValueNetwork(nn.Module):
 
 
 class RunningNorm:
-    """Running mean/std of observations (Welford; Chan et al. for batches)."""
+    """Running mean/std of observations (Welford; Chan et al. for batches).
+    Starts at mean 0, variance 1, so the first rollout is not rescaled."""
 
     def __init__(self, dim=config.OBS_DIM):
         self.count = 1e-4
         self.mean = np.zeros(dim)
-        self.m2 = np.zeros(dim)
+        self.m2 = np.full(dim, self.count)   # variance = m2 / count = 1
 
     def update(self, x):
         self.count += 1.0
@@ -207,13 +208,13 @@ class Agent:
 
 class RolloutBatch(NamedTuple):
     """Time-major rollout from several environments: fields are [T, N, ...]."""
-    obs: torch.Tensor         # normalized observations
+    obs: torch.Tensor         # raw (noisy, unnormalized) observations
     raw_action: torch.Tensor  # pre-tanh action samples
     log_prob: torch.Tensor
     reward: torch.Tensor
     done: torch.Tensor        # 1 where the episode terminated (failure)
     truncated: torch.Tensor   # 1 where the episode hit the time limit
-    next_obs: torch.Tensor    # normalized observation after the step
+    next_obs: torch.Tensor    # raw observation after the step
 
 
 def compute_gae(rewards, values, next_values, episode_ends):
@@ -231,11 +232,19 @@ def compute_gae(rewards, values, next_values, episode_ends):
 
 def ppo_update(batch, agent):
     """One PPO update (clipped surrogate + entropy + symmetry loss; critic
-    MSE). Returns (policy_loss, value_loss) of the last minibatch."""
-    policy, value_net = agent.policy, agent.value_net
+    MSE), then fold the batch into the observation statistics.
+
+    Observations are normalized with the statistics the policy acted on
+    during collection, so the PPO ratio starts at exactly 1.
+    Returns (policy_loss, value_loss) of the last minibatch."""
+    policy, value_net, norm = agent.policy, agent.value_net, agent.norm
     T, N = batch.reward.shape
-    obs = batch.obs.reshape(T * N, -1).to(device)
-    next_obs = batch.next_obs.reshape(T * N, -1).to(device)
+    obs_raw = batch.obs.reshape(T * N, -1).to(device)
+    mean = torch.as_tensor(norm.mean, dtype=obs_raw.dtype, device=device)
+    std = torch.as_tensor(norm.std, dtype=obs_raw.dtype, device=device)
+    obs = (obs_raw - mean) / std
+    obs_mirror = (mirror_obs(obs_raw) - mean) / std
+    next_obs = (batch.next_obs.reshape(T * N, -1).to(device) - mean) / std
 
     with torch.no_grad():
         values = value_net(obs).reshape(T, N)
@@ -247,12 +256,6 @@ def ppo_update(batch, agent):
     advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
     raw_actions = batch.raw_action.reshape(T * N, -1).to(device)
     log_probs_old = batch.log_prob.reshape(-1).to(device)
-
-    # Mirrored observations: un-normalize, mirror, re-normalize (the
-    # normalizer's mean is not itself symmetric).
-    mean = torch.as_tensor(agent.norm.mean, dtype=obs.dtype, device=device)
-    std = torch.as_tensor(agent.norm.std, dtype=obs.dtype, device=device)
-    obs_mirror = (mirror_obs(obs * std + mean) - mean) / std
 
     n = T * N
     policy_loss = value_loss = torch.tensor(0.0)
@@ -284,4 +287,5 @@ def ppo_update(batch, agent):
             torch.nn.utils.clip_grad_norm_(value_net.parameters(), config.MAX_GRAD_NORM)
             agent.value_opt.step()
 
+    norm.update_batch(obs_raw.double().cpu().numpy())
     return policy_loss.item(), value_loss.item()
