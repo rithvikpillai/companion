@@ -138,12 +138,8 @@ class BipedEnv:
             r.gravity_body(),            # gravity
             R.T @ d.qvel[0:3],           # lin_vel
             d.qvel[3:6],                 # ang_vel
-            d.qpos[r.leg_qpos],          # dof_pos
-            d.qvel[r.leg_dof],           # dof_vel
             d.qvel[r.wheel_dof],         # wheel_vel
             self.prev_action,            # prev_action
-            [d.qpos[2]],                 # height
-            r.wheel_forces,              # contact_force
         ]).astype(np.float64)
 
     def reward_terms(self, action):

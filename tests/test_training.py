@@ -65,6 +65,30 @@ def test_heading_frame_velocity(robot):
     assert wz == pytest.approx(0.7, abs=1e-6)
 
 
+# ---- symmetry ---------------------------------------------------------------
+
+def _set_state(env, roll, qvel6, wheel_vel, cmd, prev_action):
+    import mujoco as mj
+    d = env.robot.data
+    d.qpos[3:7] = [np.cos(roll / 2), np.sin(roll / 2), 0, 0]
+    d.qvel[0:6] = qvel6
+    d.qvel[env.robot.wheel_dof] = wheel_vel
+    env.cmd, env.prev_action = np.array(cmd), np.array(prev_action)
+    mj.mj_forward(env.robot.model, d)
+    return env.observe()
+
+
+def test_mirror_obs_matches_mirrored_physical_state(env):
+    from symmetry import mirror_action, mirror_obs
+    env.reset()
+    obs = _set_state(env, 0.1, [0.3, 0.2, 0.05, 0.4, -0.6, 0.7], [3.0, 5.0], [0.5, 0.3], [0.2, -0.4])
+    mirrored = _set_state(env, -0.1, [0.3, -0.2, 0.05, -0.4, -0.6, -0.7], [5.0, 3.0],
+                          [0.5, -0.3], [0.2, 0.4])
+    np.testing.assert_allclose(mirror_obs(obs), mirrored, atol=1e-12)
+    np.testing.assert_allclose(mirror_obs(mirror_obs(obs)), obs)
+    np.testing.assert_allclose(mirror_action(np.array([0.2, -0.4])), [0.2, 0.4])
+
+
 # ---- normalization and GAE ------------------------------------------------
 
 def test_running_norm_batch_matches_sequential():

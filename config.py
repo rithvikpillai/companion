@@ -67,17 +67,15 @@ CMD_CURRICULUM_STEP = 0.1      # range change per evaluation
 # Observation: (name, size, uniform noise half-width) in vector order.
 # env.BipedEnv.observe() concatenates the blocks in exactly this order.
 # ---------------------------------------------------------------------------
+# Only what an IMU and wheel encoders provide (plus base velocity, which
+# hardware would estimate); the held legs are not observed.
 OBS_LAYOUT = [
-    ("command",       2,                 0.0),   # given, not measured
-    ("gravity",       3,                 0.05),  # gravity direction, base frame
-    ("lin_vel",       3,                 0.1),   # m/s, base frame
-    ("ang_vel",       3,                 0.2),   # rad/s, base frame
-    ("dof_pos",       len(LEG_JOINTS),   0.01),  # rad
-    ("dof_vel",       len(LEG_JOINTS),   1.5),   # rad/s
-    ("wheel_vel",     len(WHEEL_JOINTS), 0.1),   # rad/s
-    ("prev_action",   ACTION_DIM,        0.0),
-    ("height",        1,                 0.0),   # base z (m)
-    ("contact_force", len(WHEEL_JOINTS), 0.0),   # wheel normal force / half the weight
+    ("command",     2,          0.0),    # (v, w) given, not measured
+    ("gravity",     3,          0.05),   # gravity direction, base frame
+    ("lin_vel",     3,          0.1),    # m/s, base frame
+    ("ang_vel",     3,          0.2),    # rad/s, base frame
+    ("wheel_vel",   2,          0.1),    # rad/s, WHEEL_JOINTS order
+    ("prev_action", ACTION_DIM, 0.0),
 ]
 OBS_DIM = sum(size for _, size, _ in OBS_LAYOUT)
 
