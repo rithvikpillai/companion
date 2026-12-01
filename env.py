@@ -102,7 +102,7 @@ class BipedEnv:
 
         terms = self.reward_terms(action)
         reward = float(sum(terms.values()))
-        terminated = bool(r.floor_contact)
+        terminated = r.tilt() > config.FALL_TILT
         if terminated:
             reward -= config.FALL_PENALTY
         truncated = not terminated and self.step_count >= self.episode_steps
@@ -175,8 +175,6 @@ class BipedEnv:
             return np.sum((action - self.prev_action) ** 2)
         if name == "joint_torque":
             return np.sum(d.ctrl[r.leg_act] ** 2) + np.sum(d.ctrl[r.wheel_act] ** 2)
-        if name == "collision":
-            return float(r.self_contacts)
         if name == "torque_limit":
             return np.sum(np.maximum(r.pd_tau_max - r.leg_tau_max, 0.0))
         if name == "lin_vel_smooth":

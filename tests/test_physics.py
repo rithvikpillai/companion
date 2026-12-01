@@ -69,24 +69,21 @@ def test_policy_step_is_decimation_physics_steps(env):
     assert env.robot.time == pytest.approx(config.DECIMATION * env.robot.dt)
 
 
-def test_standing_still_has_no_floor_contact(env):
+def test_standing_still_does_not_terminate(env):
     env.reset()
     for _ in range(int(0.5 / env.robot.control_dt)):
         _, _, terminated, _, _ = env.step(np.zeros(config.ACTION_DIM))
         assert not terminated
 
 
-def test_contact_on_any_substep_terminates(env, monkeypatch):
-    """A floor contact seen on one substep only must still end the episode."""
+@pytest.mark.parametrize("tilt, ends", [(0.9, False), (1.1, True)])
+def test_tilt_beyond_fall_tilt_terminates(env, tilt, ends):
     env.reset()
-    original, calls = env.robot._scan_contacts, {"n": 0}
-
-    def scan_with_blip():
-        floor, n_self = original()
-        calls["n"] += 1
-        return (floor or calls["n"] == 1), n_self  # first of the DECIMATION substeps
-
-    monkeypatch.setattr(env.robot, "_scan_contacts", scan_with_blip)
+    d = env.robot.data
+    d.qpos[3:7] = [np.cos(tilt / 2), 0, np.sin(tilt / 2), 0]  # pitch about y
+    d.qvel[:] = 0.0
+    mj.mj_forward(env.robot.model, d)
     _, reward, terminated, truncated, info = env.step(np.zeros(config.ACTION_DIM))
-    assert terminated and not truncated
-    assert reward == pytest.approx(sum(info["terms"].values()) - config.FALL_PENALTY)
+    assert terminated == ends and not truncated
+    expected = sum(info["terms"].values()) - (config.FALL_PENALTY if ends else 0.0)
+    assert reward == pytest.approx(expected)

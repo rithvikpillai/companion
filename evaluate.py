@@ -89,7 +89,7 @@ def run_episodes(envs, agent, specs):
                 st.reward_terms[name] = st.reward_terms.get(name, 0.0) + value
             if env.robot.time >= config.TRACK_SETTLE_S:
                 speed = float(np.linalg.norm(env.robot.data.qvel[0:2]))
-                samples[i].append((speed, env.robot.tilt_deg(), *env.tracking_errors()))
+                samples[i].append((speed, np.degrees(env.robot.tilt()), *env.tracking_errors()))
             if terminated or truncated:
                 st.terminated = terminated
             else:

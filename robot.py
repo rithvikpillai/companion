@@ -57,7 +57,6 @@ class Robot:
         self.wheel_geoms = [_id(m, GEOM, n) for n in config.WHEEL_GEOMS]
         self.robot_geoms = [g for g in range(m.ngeom) if g != self.floor_geom]
 
-        self.force_scale = float(np.sum(m.body_mass)) * 9.81 / 2.0  # half the weight
         self.original_friction = m.geom_friction[self.floor_geom].copy()
         self.original_body_mass = m.body_mass.copy()
         self.wheel_radius = float(m.geom_size[self.wheel_geoms[0], 0])  # cylinder radius
@@ -65,11 +64,7 @@ class Robot:
 
         self.total_steps = 0
         self.time = 0.0
-        # Contact state, aggregated over the substeps of the last step()
-        self.wheel_forces = np.zeros(len(self.wheel_geoms))  # last substep
-        self.floor_contact = False       # a non-wheel part touched the floor
-        self.self_contacts = 0           # max robot-robot contacts
-        self.pd_tau_max = np.zeros(len(leg))  # max |unclipped leg PD torque|
+        self.pd_tau_max = np.zeros(len(leg))  # max |unclipped leg PD torque|, last step()
 
     def _actuator(self, joint_id):
         acts = [a for a in range(self.model.nu) if self.model.actuator_trnid[a, 0] == joint_id]
@@ -103,7 +98,6 @@ class Robot:
 
         mj.mj_forward(m, d)
         self.time = 0.0
-        self.floor_contact, self.self_contacts = self._scan_contacts()
         self.pd_tau_max[:] = 0.0
 
     def lowest_point(self):
@@ -144,7 +138,6 @@ class Robot:
         to the limits: leg PD toward leg_targets (rad), wheel velocity servo
         toward wheel_vel (rad/s)."""
         d = self.data
-        floor_contact, self_max = False, 0
         pd_max = np.zeros(len(self.leg_dof))
         for _ in range(config.DECIMATION):
             q, qd = d.qpos[self.leg_qpos], d.qvel[self.leg_dof]
@@ -156,34 +149,7 @@ class Robot:
             mj.mj_step(self.model, d)
             self.time += self.dt
             self.total_steps += 1
-            floor, n_self = self._scan_contacts()
-            floor_contact |= floor
-            self_max = max(self_max, n_self)
-        self.floor_contact, self.self_contacts, self.pd_tau_max = floor_contact, self_max, pd_max
-
-    def _scan_contacts(self):
-        """One pass over contacts: updates wheel_forces; returns (a non-wheel
-        part touches the floor, number of robot-robot contacts)."""
-        m, d = self.model, self.data
-        forces = np.zeros(len(self.wheel_geoms))
-        floor_contact, n_self = False, 0
-        f6 = np.zeros(6)
-        for i in range(d.ncon):
-            con = d.contact[i]
-            if con.geom1 == self.floor_geom:
-                other = con.geom2
-            elif con.geom2 == self.floor_geom:
-                other = con.geom1
-            else:
-                n_self += 1
-                continue
-            if other in self.wheel_geoms:
-                mj.mj_contactForce(m, d, i, f6)
-                forces[self.wheel_geoms.index(other)] += abs(f6[0])
-            else:
-                floor_contact = True
-        self.wheel_forces = forces / self.force_scale
-        return floor_contact, n_self
+        self.pd_tau_max = pd_max
 
     # ---- sensing -----------------------------------------------------------
 
@@ -195,9 +161,9 @@ class Robot:
         """Gravity direction (unit vector) in the base frame."""
         return self.base_rot().T @ _DOWN
 
-    def tilt_deg(self):
-        """Angle between the base z axis and vertical (deg)."""
-        return math.degrees(math.acos(max(-1.0, min(1.0, -self.gravity_body()[2]))))
+    def tilt(self):
+        """Angle between the base z axis and vertical (rad)."""
+        return math.acos(max(-1.0, min(1.0, -self.gravity_body()[2])))
 
     def heading_velocity(self):
         """(forward, lateral) base velocity (m/s) in the heading frame (world

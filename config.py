@@ -45,7 +45,8 @@ DECIMATION = 2
 # Episodes
 # ---------------------------------------------------------------------------
 EPISODE_SECONDS = 20           # time limit (truncation, not failure)
-FALL_PENALTY = 20.0            # subtracted on termination (a non-wheel part touches the floor)
+FALL_TILT = 1.0                # rad: tilting further ends the episode (Upkie's fall_pitch)
+FALL_PENALTY = 20.0            # subtracted from the reward on that step
 
 TRAIN_JOINT_NOISE = 0.03       # reset: uniform +/- on leg joint angles (rad)
 TRAIN_VEL_NOISE = 0.05         # reset: gaussian std on every qvel
@@ -93,7 +94,6 @@ REWARD_WEIGHTS = {
     "joint_acc":        -2.5e-7,  # sum qdd^2, legs + wheels
     "action_rate":      -0.01,    # |a_t - a_{t-1}|^2
     "joint_torque":     -2.5e-5,  # sum tau^2, legs + wheels
-    "collision":       -30.0,     # robot-robot contacts (max over substeps)
     "torque_limit":     -0.1,     # sum max(|tau_pd| - tau_max, 0) before clipping
     "lin_vel_smooth":   -0.05,    # |acc_xy,t - acc_xy,t-1|
     "survival":          1.0,     # 1 per step
