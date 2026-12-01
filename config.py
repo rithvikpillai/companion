@@ -81,23 +81,16 @@ OBS_LAYOUT = [
 OBS_DIM = sum(size for _, size, _ in OBS_LAYOUT)
 
 # ---------------------------------------------------------------------------
-# Reward: sum of weight * term. A weight of 0 disables the term.
-# Definitions in env.BipedEnv.reward_terms.
+# Reward: sum of weight * term per step (env.BipedEnv.reward_terms).
+# A weight of 0 disables the term. Tracking dominates; the rest shape it.
 # ---------------------------------------------------------------------------
 REWARD_WEIGHTS = {
-    "lin_vel_tracking":  7.5,     # exp(-k |v_cmd - v|^2), heading frame
+    "lin_vel_tracking":  7.5,     # exp(-k ((v_cmd - v_fwd)^2 + v_lat^2)), heading frame
     "ang_vel_tracking":  4.0,     # exp(-k (w_cmd - w_z)^2)
-    "z_vel":            -0.5,     # v_z^2
-    "ang_vel_xy":       -0.06,    # w_x^2 + w_y^2 (base frame)
-    "orientation":      -6.0,     # g_x^2 + g_y^2 of the gravity direction
-    "base_height":     -10.0,     # |h_target - h|
-    "joint_acc":        -2.5e-7,  # sum qdd^2, legs + wheels
+    "orientation":      -6.0,     # g_x^2 + g_y^2 of the gravity direction (0 upright)
+    "ang_vel_xy":       -0.06,    # w_x^2 + w_y^2, base frame (roll and pitch rates)
     "action_rate":      -0.01,    # |a_t - a_{t-1}|^2
-    "joint_torque":     -2.5e-5,  # sum tau^2, legs + wheels
-    "torque_limit":     -0.1,     # sum max(|tau_pd| - tau_max, 0) before clipping
-    "lin_vel_smooth":   -0.05,    # |acc_xy,t - acc_xy,t-1|
     "survival":          1.0,     # 1 per step
-    "com_support":       2.0,     # e_before^2 - e_after^2, e = COM distance from the wheel line
 }
 TRACKING_SCALE = 4.0           # k in the tracking kernels
 

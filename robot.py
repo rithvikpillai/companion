@@ -60,11 +60,10 @@ class Robot:
         self.original_friction = m.geom_friction[self.floor_geom].copy()
         self.original_body_mass = m.body_mass.copy()
         self.wheel_radius = float(m.geom_size[self.wheel_geoms[0], 0])  # cylinder radius
-        self.stand_height, self.track = self._measure_stance()
+        self.track = self._stand_track()
 
         self.total_steps = 0
         self.time = 0.0
-        self.pd_tau_max = np.zeros(len(leg))  # max |unclipped leg PD torque|, last step()
 
     def _actuator(self, joint_id):
         acts = [a for a in range(self.model.nu) if self.model.actuator_trnid[a, 0] == joint_id]
@@ -98,7 +97,6 @@ class Robot:
 
         mj.mj_forward(m, d)
         self.time = 0.0
-        self.pd_tau_max[:] = 0.0
 
     def lowest_point(self):
         """Signed distance (m) from the floor to the lowest robot geom.
@@ -113,16 +111,15 @@ class Robot:
         self.data.qpos[2] += clearance - self.lowest_point()
         mj.mj_kinematics(self.model, self.data)
 
-    def _measure_stance(self):
-        """(base height, wheel track) in m with STAND_POSE resting on the floor."""
+    def _stand_track(self):
+        """Distance between the wheel centers (m) in STAND_POSE."""
         d = self.data
         mj.mj_resetData(self.model, d)
         d.qpos[self.leg_qpos] = self.stand_q
-        self.place_on_floor(0.0)
-        height = float(d.qpos[2])
+        mj.mj_kinematics(self.model, d)
         track = float(abs(d.xpos[self.wheel_bodies[0]][1] - d.xpos[self.wheel_bodies[1]][1]))
         mj.mj_resetData(self.model, d)
-        return height, track
+        return track
 
     # ---- actuation ---------------------------------------------------------
 
@@ -138,18 +135,15 @@ class Robot:
         to the limits: leg PD toward leg_targets (rad), wheel velocity servo
         toward wheel_vel (rad/s)."""
         d = self.data
-        pd_max = np.zeros(len(self.leg_dof))
         for _ in range(config.DECIMATION):
             q, qd = d.qpos[self.leg_qpos], d.qvel[self.leg_dof]
             tau_pd = config.LEG_KP * (leg_targets - q) - config.LEG_KD * qd
-            pd_max = np.maximum(pd_max, np.abs(tau_pd))
             d.ctrl[self.leg_act] = np.clip(tau_pd, -self.leg_tau_max, self.leg_tau_max)
             wheel_tau = config.WHEEL_KD * (wheel_vel - d.qvel[self.wheel_dof])
             d.ctrl[self.wheel_act] = np.clip(wheel_tau, -self.wheel_tau_max, self.wheel_tau_max)
             mj.mj_step(self.model, d)
             self.time += self.dt
             self.total_steps += 1
-        self.pd_tau_max = pd_max
 
     # ---- sensing -----------------------------------------------------------
 
@@ -176,15 +170,3 @@ class Robot:
         v = d.qvel[0:2]                    # free joint: world-frame linear velocity
         wz = float((R @ d.qvel[3:6])[2])   # free joint: body-frame angular velocity
         return float(v @ h), float(v @ np.array([-h[1], h[0]])), wz
-
-    def support_error(self):
-        """Horizontal distance (m) of the COM from the line through the wheel centers."""
-        d = self.data
-        com = d.subtree_com[self.base_body][0:2]
-        p0 = d.xpos[self.wheel_bodies[0]][0:2]
-        p1 = d.xpos[self.wheel_bodies[1]][0:2]
-        line, rel = p1 - p0, com - p0
-        length = float(np.linalg.norm(line))
-        if length < 1e-9:
-            return float(np.linalg.norm(rel))
-        return abs(float(line[0] * rel[1] - line[1] * rel[0])) / length

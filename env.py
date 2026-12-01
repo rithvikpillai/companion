@@ -67,9 +67,6 @@ class BipedEnv:
         self.next_cmd_time = 0.0
         self.step_count = 0
         self.prev_action = np.zeros(config.ACTION_DIM)
-        self._acc_xy = np.zeros(2)         # base horizontal acceleration, last step
-        self._acc_xy_prev = np.zeros(2)
-        self._support_err_prev = 0.0       # COM-to-wheel-line distance at step start
 
     def reset(self, rng=None, joint_noise=0.0, vel_noise=0.0):
         """New episode. rng=None: no randomization and a (0, 0) command
@@ -78,24 +75,15 @@ class BipedEnv:
         self.robot.reset(rng, joint_noise, vel_noise)
         self.step_count = 0
         self.prev_action = np.zeros(config.ACTION_DIM)
-        self._acc_xy[:] = 0.0
-        self._acc_xy_prev[:] = 0.0
-        self._support_err_prev = self.robot.support_error()
         self.cmd_log = []
         self._new_command()
         return self.observe()
 
     def step(self, action):
-        r, d = self.robot, self.robot.data
+        r = self.robot
         action = np.asarray(action, dtype=np.float64)
         a = np.clip(action, -1.0, 1.0)
-        wheel_vel = r.wheel_targets(a[0] * config.MAX_GROUND_VEL, a[1] * config.MAX_YAW_VEL)
-
-        v_xy_prev = d.qvel[0:2].copy()
-        self._acc_xy_prev = self._acc_xy.copy()
-        self._support_err_prev = r.support_error()
-        r.step(r.stand_q, wheel_vel)
-        self._acc_xy = (d.qvel[0:2] - v_xy_prev) / r.control_dt
+        r.step(r.stand_q, r.wheel_targets(a[0] * config.MAX_GROUND_VEL, a[1] * config.MAX_YAW_VEL))
         self.step_count += 1
         if r.time >= self.next_cmd_time:
             self._new_command()
@@ -144,41 +132,16 @@ class BipedEnv:
 
     def reward_terms(self, action):
         """Weighted reward terms for the step just taken (weights in config)."""
-        values = {}
-        for name, weight in config.REWARD_WEIGHTS.items():
-            if weight != 0.0:
-                values[name] = weight * self._term(name, action)
-        return values
-
-    def _term(self, name, action):
         r, d = self.robot, self.robot.data
-        if name == "lin_vel_tracking":
-            v_fwd, v_lat, _ = r.heading_velocity()
-            return math.exp(-config.TRACKING_SCALE * ((self.cmd[0] - v_fwd) ** 2 + v_lat ** 2))
-        if name == "ang_vel_tracking":
-            wz = r.heading_velocity()[2]
-            return math.exp(-config.TRACKING_SCALE * (self.cmd[1] - wz) ** 2)
-        if name == "survival":
-            return 1.0
-        if name == "z_vel":
-            return d.qvel[2] ** 2
-        if name == "ang_vel_xy":
-            return d.qvel[3] ** 2 + d.qvel[4] ** 2
-        if name == "orientation":
-            g = r.gravity_body()
-            return g[0] ** 2 + g[1] ** 2
-        if name == "base_height":
-            return abs(r.stand_height - float(d.qpos[2]))
-        if name == "joint_acc":
-            return np.sum(d.qacc[r.leg_dof] ** 2) + np.sum(d.qacc[r.wheel_dof] ** 2)
-        if name == "action_rate":
-            return np.sum((action - self.prev_action) ** 2)
-        if name == "joint_torque":
-            return np.sum(d.ctrl[r.leg_act] ** 2) + np.sum(d.ctrl[r.wheel_act] ** 2)
-        if name == "torque_limit":
-            return np.sum(np.maximum(r.pd_tau_max - r.leg_tau_max, 0.0))
-        if name == "lin_vel_smooth":
-            return float(np.linalg.norm(self._acc_xy - self._acc_xy_prev))
-        if name == "com_support":
-            return self._support_err_prev ** 2 - r.support_error() ** 2
-        raise KeyError(f"unknown reward term {name!r}")
+        v_fwd, v_lat, wz = r.heading_velocity()
+        g = r.gravity_body()
+        k = config.TRACKING_SCALE
+        raw = {
+            "lin_vel_tracking": math.exp(-k * ((self.cmd[0] - v_fwd) ** 2 + v_lat ** 2)),
+            "ang_vel_tracking": math.exp(-k * (self.cmd[1] - wz) ** 2),
+            "orientation": g[0] ** 2 + g[1] ** 2,       # 0 when upright
+            "ang_vel_xy": d.qvel[3] ** 2 + d.qvel[4] ** 2,  # roll and pitch rates
+            "action_rate": float(np.sum((action - self.prev_action) ** 2)),
+            "survival": 1.0,
+        }
+        return {name: w * raw[name] for name, w in config.REWARD_WEIGHTS.items() if w != 0.0}
