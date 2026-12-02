@@ -91,7 +91,8 @@ def test_straight_legs_from_fold_never_count_as_risen(robot):
     while not robot.terminated():
         robot.apply_action(action)
         assert not robot.risen
-    assert robot.time == pytest.approx(RISE_TIMEOUT, abs=robot.control_dt)
+    # Ends unrisen: tipped over (a crash) or at the rise timeout
+    assert robot.time <= RISE_TIMEOUT + robot.control_dt
 
 
 def test_standing_upright_counts_as_risen_after_hold(robot):
@@ -124,9 +125,8 @@ def test_no_pushes_before_rising(robot):
 
 
 def test_random_push_intervals_and_strength(robot, monkeypatch):
-    import classes
     from globals import PUSH_INTERVAL_RANGE
-    monkeypatch.setattr(classes, "PUSHES_ENABLED", True)
+    robot.pushes_enabled = True
     rng = np.random.default_rng(1)
     robot.push_schedule.max_vel = 0.4
     robot.reset(rng, pose="stand")

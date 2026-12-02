@@ -1,0 +1,232 @@
+training PPO: rollout=4096 steps over 16 envs, episode=20.0s, max 1000 iterations, device=cpu, run dir weights\run_dec2_12.21pm
+
+=== Iter    0  |      3.1s elapsed (+ 3.1s, sim 14.4x) ====================
+  eval     return     0.49 (best 0.49)   reward/step +0.0084   survived  0.58s / 20s
+           rise   0% in  nans   (train   0%)
+  train    72 episodes, mean length  0.51s
+  scenarios  stand 0/3 (+0.0, +0.0, +0.0)   rise 0/3 (+0.0, +0.0, +0.0)
+  recent    1.0s @     0.5s @ (+0.00, +0.00, +0.00)    0.4s @     0.5s @ (+0.00, +0.00, +0.00)   (vx, vy m/s, w rad/s)
+  reward/s + lin_vel_tracking +3.995  ang_vel_tracking +0.826  survival +1.000  com_support -0.519  rise_progress +2.904  rise_bonus +0.000  positive_clip +5.631
+           - z_vel -0.756  ang_vel_xy -0.839  orientation -6.572  base_height -1.360  action_rate -0.000  joint_torque -0.007  collision +0.000  torque_limit -0.043
+  critic   explained variance +0.01   policy std 0.302
+  next     cmd stage 1/6 rise: vx +-0.0 m/s, vy +-0.00 m/s, w +-0.00 rad/s   rise depth 0.2   eval stepping events 3
+
+=== Iter   10  |     92.2s elapsed (+89.1s, sim  4.7x) ====================
+  eval     return     5.42 (best 5.42)   reward/step +0.0606   survived  0.89s / 20s
+           rise  33% in 0.70s   (train   0%)
+  train    712 episodes, mean length  0.57s
+  scenarios  stand 0/3 (+0.0, +0.0, +0.0)   rise 0/3 (+0.0, +0.0, +0.0)
+  recent    0.7s @ (+0.00, +0.00, +0.00)    0.7s @     0.7s @     0.5s @    (vx, vy m/s, w rad/s)
+  reward/s + lin_vel_tracking +3.104  ang_vel_tracking +0.579  survival +1.000  com_support -0.380  rise_progress +3.899  rise_bonus +1.862  positive_clip +3.473
+           - z_vel -0.500  ang_vel_xy -0.728  orientation -3.035  base_height -0.936  action_rate -0.000  joint_torque -0.010  collision +0.000  torque_limit -0.036
+  critic   explained variance +0.29   policy std 0.306
+  next     cmd stage 1/6 rise: vx +-0.0 m/s, vy +-0.00 m/s, w +-0.00 rad/s   rise depth 0.2   eval stepping events 1
+
+=== Iter   20  |    117.3s elapsed (+25.1s, sim 16.5x) ====================
+  eval     return     5.03 (best 5.42)   reward/step +0.0773   survived  0.65s / 20s
+           rise   0% in  nans   (train   0%)
+  train    671 episodes, mean length  0.61s
+  scenarios  stand 0/3 (+0.0, +0.0, +0.0)   rise 0/3 (+0.0, +0.0, +0.0)
+  recent    0.6s @     0.5s @ (+0.00, +0.00, +0.00)    0.7s @     0.6s @ (+0.00, +0.00, +0.00)   (vx, vy m/s, w rad/s)
+  reward/s + lin_vel_tracking +3.466  ang_vel_tracking +0.405  survival +1.000  com_support -0.408  rise_progress +8.937  rise_bonus +0.000  positive_clip +5.761
+           - z_vel -0.701  ang_vel_xy -0.927  orientation -5.541  base_height -1.081  action_rate -0.000  joint_torque -0.008  collision +0.000  torque_limit -0.094
+  critic   explained variance +0.43   policy std 0.309
+  next     cmd stage 1/6 rise: vx +-0.0 m/s, vy +-0.00 m/s, w +-0.00 rad/s   rise depth 0.2   eval stepping events 2
+
+=== Iter   30  |    161.5s elapsed (+44.2s, sim  9.4x) ====================
+  eval     return     2.79 (best 5.42)   reward/step +0.0374   survived  0.74s / 20s
+           rise   0% in  nans   (train   0%)
+  train    662 episodes, mean length  0.62s
+  scenarios  stand 0/3 (+0.0, +0.0, +0.0)   rise 0/3 (+0.0, +0.0, +0.0)
+  recent    0.6s @     0.7s @     0.6s @ (+0.00, +0.00, +0.00)    0.5s @    (vx, vy m/s, w rad/s)
+  reward/s + lin_vel_tracking +2.945  ang_vel_tracking +0.795  survival +1.000  com_support -0.419  rise_progress +5.180  rise_bonus +0.000  positive_clip +6.834
+           - z_vel -0.664  ang_vel_xy -0.670  orientation -7.348  base_height -1.108  action_rate -0.000  joint_torque -0.008  collision +0.000  torque_limit -0.107
+  critic   explained variance +0.57   policy std 0.315
+  next     cmd stage 1/6 rise: vx +-0.0 m/s, vy +-0.00 m/s, w +-0.00 rad/s   rise depth 0.2   eval stepping events 7
+
+=== Iter   40  |    259.1s elapsed (+97.6s, sim  4.2x) ====================
+  eval     return     5.72 (best 5.72)   reward/step +0.0845   survived  0.68s / 20s
+           rise   0% in  nans   (train   0%)
+  train    633 episodes, mean length  0.65s
+  scenarios  stand 0/3 (+0.0, +0.0, +0.0)   rise 0/3 (+0.0, +0.0, +0.0)
+  recent    0.3s @     0.6s @     0.8s @ (+0.00, +0.00, +0.00)    0.9s @ (+0.00, +0.00, +0.00)   (vx, vy m/s, w rad/s)
+  reward/s + lin_vel_tracking +2.419  ang_vel_tracking +0.413  survival +1.000  com_support -0.347  rise_progress +10.169  rise_bonus +0.000  positive_clip +8.254
+           - z_vel -0.994  ang_vel_xy -0.982  orientation -6.959  base_height -1.400  action_rate -0.000  joint_torque -0.010  collision +0.000  torque_limit -0.153
+  critic   explained variance +0.60   policy std 0.319
+  next     cmd stage 1/6 rise: vx +-0.0 m/s, vy +-0.00 m/s, w +-0.00 rad/s   rise depth 0.2   eval stepping events 15
+
+=== Iter   50  |    286.1s elapsed (+27.0s, sim 15.4x) ====================
+  eval     return     5.43 (best 5.72)   reward/step +0.0621   survived  0.87s / 20s
+           rise   0% in  nans   (train   0%)
+  train    595 episodes, mean length  0.68s
+  scenarios  stand 0/3 (+0.0, +0.0, +0.0)   rise 0/3 (+0.0, +0.0, +0.0)
+  recent    0.9s @     0.8s @     1.1s @     0.9s @ (+0.00, +0.00, +0.00)   (vx, vy m/s, w rad/s)
+  reward/s + lin_vel_tracking +2.251  ang_vel_tracking +0.674  survival +1.000  com_support -0.298  rise_progress +7.120  rise_bonus +0.000  positive_clip +7.627
+           - z_vel -0.801  ang_vel_xy -0.680  orientation -6.655  base_height -1.183  action_rate -0.000  joint_torque -0.010  collision -0.401  torque_limit -0.139
+  critic   explained variance +0.75   policy std 0.324
+  next     cmd stage 1/6 rise: vx +-0.0 m/s, vy +-0.00 m/s, w +-0.00 rad/s   rise depth 0.2   eval stepping events 22
+
+=== Iter   60  |    312.6s elapsed (+26.5s, sim 16.0x) ====================
+  eval     return     5.55 (best 5.72)   reward/step +0.0248   survived  2.24s / 20s
+           rise   0% in  nans   (train   0%)
+  train    426 episodes, mean length  0.95s
+  scenarios  stand 0/3 (+0.0, +0.0, +0.0)   rise 0/3 (+0.0, +0.0, +0.0)
+  recent    0.6s @     0.7s @     0.9s @     0.3s @    (vx, vy m/s, w rad/s)
+  reward/s + lin_vel_tracking +1.815  ang_vel_tracking +0.511  survival +1.000  com_support -0.163  rise_progress +2.192  rise_bonus +0.000  positive_clip +5.676
+           - z_vel -0.320  ang_vel_xy -0.363  orientation -5.456  base_height -0.602  action_rate -0.000  joint_torque -0.007  collision -0.849  torque_limit -0.057
+  critic   explained variance +0.70   policy std 0.330
+  next     cmd stage 1/6 rise: vx +-0.0 m/s, vy +-0.00 m/s, w +-0.00 rad/s   rise depth 0.2   eval stepping events 60
+
+=== Iter   70  |    341.7s elapsed (+29.1s, sim 15.3x) ====================
+  eval     return    11.41 (best 11.41)   reward/step +0.0190   survived  6.00s / 20s
+           rise   0% in  nans   (train   0%)
+  train    284 episodes, mean length  1.42s
+  scenarios  stand 0/3 (+0.0, +0.0, +0.0)   rise 0/3 (+0.0, +0.0, +0.0)
+  recent    2.3s @     1.4s @     1.9s @     0.5s @    (vx, vy m/s, w rad/s)
+  reward/s + lin_vel_tracking +1.489  ang_vel_tracking +0.564  survival +1.000  com_support -0.044  rise_progress +1.059  rise_bonus +0.000  positive_clip +3.925
+           - z_vel -0.145  ang_vel_xy -0.288  orientation -4.636  base_height -0.385  action_rate -0.000  joint_torque -0.006  collision -0.325  torque_limit -0.027
+  critic   explained variance +0.74   policy std 0.334
+  next     cmd stage 1/6 rise: vx +-0.0 m/s, vy +-0.00 m/s, w +-0.00 rad/s   rise depth 0.2   eval stepping events 147
+
+=== Iter   80  |    412.6s elapsed (+70.9s, sim  6.7x) ====================
+  eval     return    29.03 (best 29.03)   reward/step +0.0279   survived 10.41s / 20s
+           rise   0% in  nans   (train   0%)
+  train    187 episodes, mean length  2.08s
+  scenarios  stand 0/3 (+0.0, +0.0, +0.0)   rise 0/3 (+0.0, +0.0, +0.0)
+  recent    3.1s @     2.0s @     5.0s @     1.9s @    (vx, vy m/s, w rad/s)
+  reward/s + lin_vel_tracking +2.738  ang_vel_tracking +0.117  survival +1.000  com_support -0.002  rise_progress +0.619  rise_bonus +0.000  positive_clip +0.203
+           - z_vel -0.178  ang_vel_xy -0.288  orientation -0.944  base_height -0.347  action_rate -0.000  joint_torque -0.009  collision +0.000  torque_limit -0.024
+  critic   explained variance +0.67   policy std 0.338
+  next     cmd stage 1/6 rise: vx +-0.0 m/s, vy +-0.00 m/s, w +-0.00 rad/s   rise depth 0.2   eval stepping events 511
+
+=== Iter   90  |    443.4s elapsed (+30.8s, sim 15.7x) ====================
+  eval     return    48.32 (best 48.32)   reward/step +0.0396   survived 12.22s / 20s
+           rise  33% in 1.51s   (train   0%)
+  train    84 episodes, mean length  4.33s
+  scenarios  stand 0/3 (+0.0, +0.0, +0.0)   rise 0/3 (+0.0, +0.0, +0.0)
+  recent    8.9s @ (+0.00, +0.00, +0.00)    4.3s @     2.1s @     5.0s @    (vx, vy m/s, w rad/s)
+  reward/s + lin_vel_tracking +3.739  ang_vel_tracking +0.111  survival +1.000  com_support -0.006  rise_progress +0.545  rise_bonus +0.136  positive_clip +0.836
+           - z_vel -0.180  ang_vel_xy -0.224  orientation -1.008  base_height -0.377  action_rate -0.000  joint_torque -0.008  collision -0.548  torque_limit -0.020
+  critic   explained variance +0.65   policy std 0.343
+  next     cmd stage 1/6 rise: vx +-0.0 m/s, vy +-0.00 m/s, w +-0.00 rad/s   rise depth 0.2   eval stepping events 488
+
+=== Iter  100  |    473.9s elapsed (+30.6s, sim 15.9x) ====================
+  eval     return    73.62 (best 73.62)   reward/step +0.0589   survived 12.50s / 20s
+           rise   0% in  nans   (train   0%)
+  train    62 episodes, mean length  6.84s
+  scenarios  stand 0/3 (+0.0, +0.0, +0.0)   rise 0/3 (+0.0, +0.0, +0.0)
+  recent   20.0s @ (+0.00, +0.00, +0.00)>(+0.00, +0.00, +0.00)>(+0.00, +0.00, +0.00)    5.0s @     3.8s @ (+0.00, +0.00, +0.00)   20.0s @ (+0.00, +0.00, +0.00)>(+0.00, +0.00, +0.00)>(+0.00, +0.00, +0.00)   (vx, vy m/s, w rad/s)
+  reward/s + lin_vel_tracking +5.297  ang_vel_tracking +0.142  survival +1.000  com_support -0.000  rise_progress +0.520  rise_bonus +0.000  positive_clip +0.101
+           - z_vel -0.239  ang_vel_xy -0.120  orientation -0.366  base_height -0.386  action_rate -0.000  joint_torque -0.009  collision +0.000  torque_limit -0.031
+  critic   explained variance +0.66   policy std 0.346
+  next     cmd stage 1/6 rise: vx +-0.0 m/s, vy +-0.00 m/s, w +-0.00 rad/s   rise depth 0.2   eval stepping events 431
+
+=== Iter  110  |    503.3s elapsed (+29.3s, sim 16.5x) ====================
+  eval     return    91.03 (best 91.03)   reward/step +0.0728   survived 12.50s / 20s
+           rise   0% in  nans   (train   0%)
+  train    57 episodes, mean length  6.96s
+  scenarios  stand 0/3 (+0.0, +0.0, +0.0)   rise 0/3 (+0.0, +0.0, +0.0)
+  recent    5.0s @     5.0s @    20.0s @ (+0.00, +0.00, +0.00)>(+0.00, +0.00, +0.00)>(+0.00, +0.00, +0.00)    5.0s @    (vx, vy m/s, w rad/s)
+  reward/s + lin_vel_tracking +6.467  ang_vel_tracking +0.324  survival +1.000  com_support -0.000  rise_progress +0.520  rise_bonus +0.000  positive_clip +0.060
+           - z_vel -0.257  ang_vel_xy -0.103  orientation -0.265  base_height -0.402  action_rate -0.000  joint_torque -0.008  collision +0.000  torque_limit -0.032
+  critic   explained variance +0.61   policy std 0.353
+  next     cmd stage 1/6 rise: vx +-0.0 m/s, vy +-0.00 m/s, w +-0.00 rad/s   rise depth 0.2   eval stepping events 417
+
+=== Iter  120  |    580.8s elapsed (+77.5s, sim  6.3x) ====================
+  eval     return    62.04 (best 91.03)   reward/step +0.0496   survived 12.50s / 20s
+           rise   0% in  nans   (train   0%)
+  train    58 episodes, mean length  6.71s
+  scenarios  stand 0/3 (+0.0, +0.0, +0.0)   rise 0/3 (+0.0, +0.0, +0.0)
+  recent   20.0s @ (+0.00, +0.00, +0.00)>(+0.00, +0.00, +0.00)>(+0.00, +0.00, +0.00)    5.0s @     5.0s @     5.0s @    (vx, vy m/s, w rad/s)
+  reward/s + lin_vel_tracking +3.993  ang_vel_tracking +0.127  survival +1.000  com_support -0.000  rise_progress +0.511  rise_bonus +0.000  positive_clip +0.061
+           - z_vel -0.215  ang_vel_xy -0.081  orientation -0.096  base_height -0.281  action_rate -0.001  joint_torque -0.009  collision +0.000  torque_limit -0.026
+  critic   explained variance +0.52   policy std 0.355
+  next     cmd stage 1/6 rise: vx +-0.0 m/s, vy +-0.00 m/s, w +-0.00 rad/s   rise depth 0.2   eval stepping events 448
+
+=== Iter  130  |    650.6s elapsed (+69.8s, sim  7.2x) ====================
+  eval     return   105.47 (best 105.47)   reward/step +0.0703   survived 15.00s / 20s
+           rise  33% in 1.70s   (train   0%)
+  train    57 episodes, mean length  7.84s
+  scenarios  stand 0/3 (+0.0, +0.0, +0.0)   rise 0/3 (+0.0, +0.0, +0.0)
+  recent    5.0s @     5.0s @     5.0s @     5.0s @    (vx, vy m/s, w rad/s)
+  reward/s + lin_vel_tracking +4.574  ang_vel_tracking +1.421  survival +1.000  com_support -0.009  rise_progress +0.402  rise_bonus +0.111  positive_clip +0.068
+           - z_vel -0.094  ang_vel_xy -0.053  orientation -0.215  base_height -0.148  action_rate -0.001  joint_torque -0.006  collision +0.000  torque_limit -0.009
+  critic   explained variance +0.53   policy std 0.360
+  next     cmd stage 1/6 rise: vx +-0.0 m/s, vy +-0.00 m/s, w +-0.00 rad/s   rise depth 0.2   eval stepping events 873
+
+=== Iter  140  |    688.2s elapsed (+37.6s, sim 12.9x) ====================
+  eval     return    93.72 (best 105.47)   reward/step +0.0750   survived 12.50s / 20s
+           rise   0% in  nans   (train   0%)
+  train    53 episodes, mean length  7.26s
+  scenarios  stand 0/3 (+0.0, +0.0, +0.0)   rise 0/3 (+0.0, +0.0, +0.0)
+  recent    5.0s @     5.0s @     5.0s @     5.0s @    (vx, vy m/s, w rad/s)
+  reward/s + lin_vel_tracking +6.314  ang_vel_tracking +0.089  survival +1.000  com_support -0.000  rise_progress +0.489  rise_bonus +0.000  positive_clip +0.116
+           - z_vel -0.094  ang_vel_xy -0.043  orientation -0.188  base_height -0.147  action_rate -0.000  joint_torque -0.005  collision +0.000  torque_limit -0.012
+  critic   explained variance +0.31   policy std 0.363
+  next     cmd stage 1/6 rise: vx +-0.0 m/s, vy +-0.00 m/s, w +-0.00 rad/s   rise depth 0.2   eval stepping events 767
+
+=== Iter  150  |    781.1s elapsed (+92.9s, sim  5.3x) ====================
+  eval     return    42.46 (best 105.47)   reward/step +0.0309   survived 13.73s / 20s
+           rise  33% in 2.19s   (train   0%)
+  train    51 episodes, mean length  8.06s
+  scenarios  stand 0/3 (+0.0, +0.0, +0.0)   rise 0/3 (+0.0, +0.0, +0.0)
+  recent    5.0s @     5.0s @     5.0s @     5.0s @    (vx, vy m/s, w rad/s)
+  reward/s + lin_vel_tracking +2.211  ang_vel_tracking +0.086  survival +1.000  com_support -0.002  rise_progress +0.320  rise_bonus +0.121  positive_clip +0.152
+           - z_vel -0.044  ang_vel_xy -0.022  orientation -0.188  base_height -0.474  action_rate -0.000  joint_torque -0.006  collision +0.000  torque_limit -0.011
+  critic   explained variance +0.32   policy std 0.367
+  next     cmd stage 1/6 rise: vx +-0.0 m/s, vy +-0.00 m/s, w +-0.00 rad/s   rise depth 0.2   eval stepping events 11
+
+=== Iter  160  |    808.9s elapsed (+27.8s, sim 17.0x) ====================
+  eval     return    96.95 (best 105.47)   reward/step +0.0932   survived 10.40s / 20s
+           rise   0% in  nans   (train   0%)
+  train    58 episodes, mean length  7.33s
+  scenarios  stand 0/3 (+0.0, +0.0, +0.0)   rise 0/3 (+0.0, +0.0, +0.0)
+  recent    5.0s @    20.0s @ (+0.00, +0.00, +0.00)>(+0.00, +0.00, +0.00)>(+0.00, +0.00, +0.00)    5.0s @     5.0s @    (vx, vy m/s, w rad/s)
+  reward/s + lin_vel_tracking +6.620  ang_vel_tracking +2.135  survival +1.000  com_support -0.005  rise_progress +0.219  rise_bonus +0.000  positive_clip +0.191
+           - z_vel -0.043  ang_vel_xy -0.036  orientation -0.396  base_height -0.246  action_rate -0.002  joint_torque -0.004  collision +0.000  torque_limit -0.012
+  critic   explained variance +0.28   policy std 0.375
+  next     cmd stage 1/6 rise: vx +-0.0 m/s, vy +-0.00 m/s, w +-0.00 rad/s   rise depth 0.2   eval stepping events 5
+
+=== Iter  170  |    871.7s elapsed (+62.8s, sim  7.5x) ====================
+  eval     return    78.01 (best 105.47)   reward/step +0.0791   survived  9.86s / 20s
+           rise   0% in  nans   (train   0%)
+  train    45 episodes, mean length  8.33s
+  scenarios  stand 1/3 (+0.0, +0.0, +0.0)   rise 0/3 (+0.0, +0.0, +0.0)
+  recent    5.0s @     5.0s @     5.0s @     5.0s @    (vx, vy m/s, w rad/s)
+  reward/s + lin_vel_tracking +6.658  ang_vel_tracking +0.872  survival +1.000  com_support -0.007  rise_progress +0.101  rise_bonus +0.000  positive_clip +0.689
+           - z_vel -0.058  ang_vel_xy -0.064  orientation -0.496  base_height -0.241  action_rate -0.005  joint_torque -0.009  collision -0.340  torque_limit -0.019
+  critic   explained variance +0.24   policy std 0.383
+  next     cmd stage 1/6 rise: vx +-0.0 m/s, vy +-0.00 m/s, w +-0.00 rad/s   rise depth 0.2   eval stepping events 4
+
+=== Iter  180  |    901.7s elapsed (+30.0s, sim 15.8x) ====================
+  eval     return    77.05 (best 105.47)   reward/step +0.0730   survived 10.56s / 20s
+           rise   0% in  nans   (train   0%)
+  train    56 episodes, mean length  7.64s
+  scenarios  stand 0/3 (+0.0, +0.0, +0.0)   rise 0/3 (+0.0, +0.0, +0.0)
+  recent    5.0s @     5.0s @     5.0s @     5.0s @    (vx, vy m/s, w rad/s)
+  reward/s + lin_vel_tracking +6.673  ang_vel_tracking +0.315  survival +1.000  com_support -0.009  rise_progress +0.011  rise_bonus +0.000  positive_clip +0.449
+           - z_vel -0.064  ang_vel_xy -0.064  orientation -0.611  base_height -0.246  action_rate -0.008  joint_torque -0.011  collision +0.000  torque_limit -0.043
+  critic   explained variance +0.30   policy std 0.390
+  next     cmd stage 1/6 rise: vx +-0.0 m/s, vy +-0.00 m/s, w +-0.00 rad/s   rise depth 0.2   eval stepping events 36
+
+=== Iter  190  |    939.3s elapsed (+37.6s, sim 12.6x) ====================
+  eval     return    77.88 (best 105.47)   reward/step +0.0742   survived 10.49s / 20s
+           rise   0% in  nans   (train   0%)
+  train    46 episodes, mean length  8.26s
+  scenarios  stand 2/3 (+0.0, +0.0, +0.0)   rise 0/3 (+0.0, +0.0, +0.0)
+  recent    5.0s @     5.0s @    20.0s @ (+0.00, +0.00, +0.00)>(+0.00, +0.00, +0.00)>(+0.00, +0.00, +0.00)   20.0s @ (+0.00, +0.00, +0.00)>(+0.00, +0.00, +0.00)>(+0.00, +0.00, +0.00)   (vx, vy m/s, w rad/s)
+  reward/s + lin_vel_tracking +6.949  ang_vel_tracking +0.201  survival +1.000  com_support -0.001  rise_progress -0.063  rise_bonus +0.000  positive_clip +0.401
+           - z_vel -0.057  ang_vel_xy -0.059  orientation -0.505  base_height -0.315  action_rate -0.005  joint_torque -0.007  collision +0.000  torque_limit -0.017
+  critic   explained variance +0.19   policy std 0.398
+  next     cmd stage 1/6 rise: vx +-0.0 m/s, vy +-0.00 m/s, w +-0.00 rad/s   rise depth 0.2   eval stepping events 2
+
+=== Iter  200  |   1015.2s elapsed (+75.8s, sim  6.2x) ====================
+  eval     return   102.33 (best 102.33)   reward/step +0.0986   survived 10.38s / 20s
+           rise   0% in  nans   (train   0%)
+  train    63 episodes, mean length  6.98s
+  scenarios  stand 3/3 (+0.0, +0.0, +0.0)   rise 0/3 (+0.0, +0.0, +0.0)
+  recent    5.0s @     5.0s @     5.0s @     5.0s @    (vx, vy m/s, w rad/s)
+  reward/s + lin_vel_tracking +7.088  ang_vel_tracking +2.447  survival +1.000  com_support -0.005  rise_progress -0.160  rise_bonus +0.000  positive_clip +0.262
+           - z_vel -0.053  ang_vel_xy -0.064  orientation -0.294  base_height -0.236  action_rate -0.005  joint_torque -0.008  collision +0.000  torque_limit -0.017
+  critic   explained variance +0.47   policy std 0.407
+  next     cmd stage 1/6 rise: vx +-0.0 m/s, vy +-0.00 m/s, w +-0.00 rad/s   rise depth 0.2   eval stepping events 2

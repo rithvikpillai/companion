@@ -15,45 +15,68 @@ sys.path.insert(0, ROOT)
 os.chdir(ROOT)  # RobotModel loads scene.xml relative to the repo
 
 import play  # noqa: E402
-from globals import ACTION_DIM, CMD_V_MAX_LIMIT, CMD_W_MAX_LIMIT  # noqa: E402
+from globals import (ACTION_DIM, CMD_V_MAX_LIMIT, CMD_VY_MAX_LIMIT,  # noqa: E402
+                     CMD_W_MAX_LIMIT)
 
 
-def test_arrow_keys_step_and_clamp_the_command():
-    t = play.Teleop(v_max=0.3, w_max=0.2)
-    t.on_key(play.KEY_UP)
-    t.on_key(play.KEY_UP)
-    assert t.command == (pytest.approx(0.2), 0.0)
-    for _ in range(10):
-        t.on_key(play.KEY_UP)
-    assert t.command[0] == pytest.approx(0.3)           # clamped to v_max
+def test_tap_fallback_steps_and_clamps_the_command():
+    t = play.Teleop(v_max=1.0, vy_max=0.5, w_max=0.2)       # no key_state: tap mode
+    t.on_key(play.KEY_W)
+    t.on_key(play.KEY_W)
+    assert t.command == (pytest.approx(0.2), 0.0, 0.0)
+    for _ in range(20):
+        t.on_key(play.KEY_W)
+    assert t.command[0] == pytest.approx(1.0)           # clamped to v_max
+    t.on_key(play.KEY_A)                                 # A = strafe left = +vy
+    assert t.command[1] == pytest.approx(0.05)
     t.on_key(play.KEY_LEFT)                              # left = turn left = +w
-    assert t.command[1] == pytest.approx(0.1)
-    for _ in range(10):
+    assert t.command[2] == pytest.approx(0.02)
+    for _ in range(20):
         t.on_key(play.KEY_RIGHT)
-    assert t.command[1] == pytest.approx(-0.2)          # clamped to -w_max
-    for _ in range(3):
-        t.on_key(play.KEY_DOWN)
+    assert t.command[2] == pytest.approx(-0.2)          # clamped to -w_max
+    for _ in range(10):
+        t.on_key(play.KEY_S)
     assert t.command[0] == 0.0                           # exactly 0, no float drift
-    t.on_key(ord("A"))                                   # other keys are ignored
-    assert t.command == (0.0, pytest.approx(-0.2))
+    t.on_key(ord("Q"))                                   # other keys are ignored
+    assert t.command == (0.0, pytest.approx(0.05), pytest.approx(-0.2))
 
 
-def test_enter_stops_and_delete_requests_one_reset():
+def test_held_keys_ramp_toward_the_capped_range_and_back():
+    held = set()
+    t = play.Teleop(v_max=10.0, vy_max=3.0, w_max=4.0, key_state=held.__contains__)
+    held |= {ord("W"), ord("D"), play.VK_LEFT}
+    t.update(0.1)
+    vx, vy, w = t.command
+    assert vx == pytest.approx(0.1 * play.ACCEL[0]) and vy == pytest.approx(-0.1 * play.ACCEL[1])
+    assert w == pytest.approx(0.1 * play.ACCEL[2])
+    for _ in range(100):
+        t.update(0.1)
+    assert t.command == (pytest.approx(10.0), pytest.approx(-3.0), pytest.approx(4.0))
+    t.on_key(play.KEY_DOWN)                              # speed cap 90%
+    assert t.command[0] == pytest.approx(9.0)
+    t.on_key(play.KEY_W)                                 # taps do nothing while polling
+    held.clear()
+    for _ in range(100):
+        t.update(0.1)
+    assert t.command == (0.0, 0.0, 0.0)
+
+
+def test_space_stops_and_delete_requests_one_reset():
     t = play.Teleop()
-    t.on_key(play.KEY_UP)
+    t.on_key(play.KEY_W)
     t.on_key(play.KEY_LEFT)
-    t.on_key(play.KEY_ENTER)
-    assert t.command == (0.0, 0.0) and not t.take_reset_request()
-    t.on_key(play.KEY_UP)
+    t.on_key(play.KEY_SPACE)
+    assert t.command == (0.0, 0.0, 0.0) and not t.take_reset_request()
+    t.on_key(play.KEY_W)
     t.on_key(play.KEY_DELETE)
-    assert t.command == (0.0, 0.0)
+    assert t.command == (0.0, 0.0, 0.0)
     assert t.take_reset_request() and not t.take_reset_request()
 
 
 def test_trained_ranges_from_checkpoint_metadata():
-    assert play.trained_ranges({}) == (CMD_V_MAX_LIMIT, CMD_W_MAX_LIMIT)
-    meta = {"curriculum": {"stage": 1, "v_max": 0.6, "w_max": 0.0}}
-    assert play.trained_ranges(meta) == (0.6, 0.0)
+    assert play.trained_ranges({}) == (CMD_V_MAX_LIMIT, CMD_VY_MAX_LIMIT, CMD_W_MAX_LIMIT)
+    meta = {"curriculum": {"stage": 1, "v_max": 0.6, "vy_max": 0.3, "w_max": 0.0}}
+    assert play.trained_ranges(meta) == (0.6, 0.3, 0.0)
 
 
 def test_find_latest_checkpoint(tmp_path):
@@ -77,13 +100,13 @@ def test_policy_step_follows_the_keyboard_command():
     robot.reset(rng=None, pose="stand")
     prev = np.zeros(ACTION_DIM)
     for _ in range(int(1.0 / robot.control_dt)):   # past no resample, but 1 s of steps
-        prev = play.policy_step(robot, policy, norm, prev, (0.4, -0.2))
+        prev = play.policy_step(robot, policy, norm, prev, (0.4, 0.1, -0.2))
         assert prev.shape == (ACTION_DIM,) and np.all(np.abs(prev) <= 1.0)
-    np.testing.assert_allclose(robot.cmd, [0.4, -0.2])
+    np.testing.assert_allclose(robot.cmd, [0.4, 0.1, -0.2])
     # A resample (every CMD_RESAMPLE_SECONDS) keeps the keyboard command
     robot.time = robot.next_cmd_time
-    play.policy_step(robot, policy, norm, prev, (0.4, -0.2))
-    np.testing.assert_allclose(robot.cmd, [0.4, -0.2])
+    play.policy_step(robot, policy, norm, prev, (0.4, 0.1, -0.2))
+    np.testing.assert_allclose(robot.cmd, [0.4, 0.1, -0.2])
 
 
 def test_find_latest_checkpoint_skips_incompatible_ones(tmp_path):
@@ -105,12 +128,12 @@ def test_find_latest_checkpoint_skips_incompatible_ones(tmp_path):
 
 
 def test_key_at_the_trained_limit_is_reported():
-    t = play.Teleop(v_max=0.0, w_max=0.0)
-    t.on_key(play.KEY_UP)
-    assert t.command == (0.0, 0.0) and "trained limit" in t.last_event
-    t = play.Teleop(v_max=0.5, w_max=0.5)
-    t.on_key(play.KEY_UP)
-    assert t.last_event == "Up -> (+0.10, +0.00)"
+    t = play.Teleop(v_max=0.0, vy_max=0.0, w_max=0.0)
+    t.on_key(play.KEY_W)
+    assert t.command == (0.0, 0.0, 0.0) and "trained limit" in t.last_event
+    t = play.Teleop(v_max=1.0, vy_max=0.5, w_max=0.5)
+    t.on_key(play.KEY_W)
+    assert t.last_event == "W -> (+0.10, +0.00, +0.00)"
 
 
 def test_find_latest_checkpoint_skips_corrupt_files(tmp_path):

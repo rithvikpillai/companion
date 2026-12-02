@@ -166,16 +166,16 @@ def test_fingerprint_tracks_stand_pose(monkeypatch):
 def test_command_sampler_types_and_ranges():
     from classes import CommandSampler
     from globals import CMD_TYPE_PROBS
-    s = CommandSampler(v_max=0.5, w_max=0.4)
+    s = CommandSampler(v_max=0.5, w_max=0.4, vy_max=0.3)
     rng = np.random.default_rng(0)
     cmds = np.array([s.sample(rng) for _ in range(20000)])
-    assert np.all(np.abs(cmds[:, 0]) <= 0.5) and np.all(np.abs(cmds[:, 1]) <= 0.4)
-    zero = np.mean(np.all(cmds == 0, axis=1))
-    v_only = np.mean((cmds[:, 0] != 0) & (cmds[:, 1] == 0))
-    w_only = np.mean((cmds[:, 0] == 0) & (cmds[:, 1] != 0))
-    assert zero == pytest.approx(CMD_TYPE_PROBS["stand"], abs=0.02)
-    assert v_only == pytest.approx(CMD_TYPE_PROBS["straight"], abs=0.02)
-    assert w_only == pytest.approx(CMD_TYPE_PROBS["turn"], abs=0.02)
+    assert np.all(np.abs(cmds) <= [0.5, 0.3, 0.4])
+    nz = cmds != 0
+    assert np.mean(~nz.any(axis=1)) == pytest.approx(CMD_TYPE_PROBS["stand"], abs=0.02)
+    for kind, axis in (("straight", 0), ("lateral", 1), ("turn", 2)):
+        only = nz[:, axis] & (nz.sum(axis=1) == 1)
+        assert np.mean(only) == pytest.approx(CMD_TYPE_PROBS[kind], abs=0.02)
+    assert np.mean(nz.all(axis=1)) == pytest.approx(CMD_TYPE_PROBS["combined"], abs=0.02)
 
 
 @pytest.fixture()
@@ -186,16 +186,17 @@ def robot():
 
 def test_command_zero_until_risen_then_sampled(robot):
     rng = np.random.default_rng(3)
-    robot.command_sampler.probs = [0.0, 1.0, 0.0, 0.0]  # always "straight"
+    robot.command_sampler.types = ["straight"]
+    robot.command_sampler.probs = [1.0]
     robot.reset(rng, pose="stand")
     robot.risen = False          # pretend it started folded
     robot.cmd[:] = 0.0
     hold = np.r_[robot.leg_action_for_pose(robot.poses["stand"]), 0.0, 0.0]
     while not robot.risen:
         assert not np.any(robot.cmd)
-        assert not np.any(robot.observe(np.zeros(ACTION_DIM))[:2])  # command block
+        assert not np.any(robot.observe(np.zeros(ACTION_DIM))[:3])  # command block
         robot.apply_action(hold, rng)
-    assert robot.cmd[0] != 0.0 and robot.cmd[1] == 0.0
+    assert robot.cmd[0] != 0.0 and robot.cmd[1] == 0.0 and robot.cmd[2] == 0.0
 
 
 def test_command_resamples_after_interval(robot):
@@ -233,23 +234,25 @@ def test_heading_frame_velocity(robot):
 
 def test_rise_terms(robot, monkeypatch):
     import classes
-    # Rise terms are off in stage 1; switch them on for this test.
-    monkeypatch.setitem(classes.REWARD_WEIGHTS, "rise_progress", 20.0)
-    monkeypatch.setitem(classes.REWARD_WEIGHTS, "rise_bonus", 10.0)
-    monkeypatch.setitem(classes.REWARD_PHASES, "rise_progress", "rising")
+    assert classes.REWARD_WEIGHTS["rise_progress"] > 0 and classes.REWARD_WEIGHTS["rise_bonus"] > 0
+    assert classes.REWARD_PHASES["rise_progress"] == "rising"
     robot.reset(rng=None, pose="stand")
     robot.risen = False
     hold = np.r_[robot.leg_action_for_pose(robot.poses["stand"]), 0.0, 0.0]
-    bonuses = 0
+    bonuses, progress, h0 = 0, 0.0, float(robot.data.qpos[2])
+    w = classes.REWARD_WEIGHTS["rise_progress"]
     while robot.time < 1.0:
         robot.apply_action(hold)
         _, terms = robot.step_reward(hold, hold)
-        if "rise_progress" in terms:
-            assert terms["rise_progress"] >= 0.0
+        if not robot.risen:        # the step it rises on isn't "rising" any more
+            h_last = float(robot.data.qpos[2])
+        progress += terms.get("rise_progress", 0.0)
         bonuses += terms.get("rise_bonus", 0.0) > 0
         if robot.risen:
             assert "rise_progress" not in terms  # only before rising
     assert robot.risen and bonuses == 1
+    # A potential: the steps sum to the net height gained while rising
+    assert progress == pytest.approx(w * (h_last - h0) / robot.target_height, abs=1e-6)
 
 
 def test_checkpoint_fingerprint_roundtrip_and_rejection(tmp_path, agent):
@@ -306,16 +309,21 @@ def test_scenario_pass_rules():
 def test_scenario_targets_capped_at_curriculum():
     from classes import CommandSampler, PushSchedule
     from globals import EVAL_SCENARIOS, EVAL_SEEDS
-    specs = train.scenario_specs(CommandSampler(0.3, 0.2), PushSchedule(0.4))
+    from globals import CMD_V_MAX_LIMIT, CMD_VY_MAX_LIMIT, CMD_W_MAX_LIMIT
+    specs = train.scenario_specs(CommandSampler(0.3, 0.2, 0.1), PushSchedule(0.4))
     assert len(specs) == len(EVAL_SCENARIOS) * len(EVAL_SEEDS)
     for sc, _seed, cmd, push in specs:
-        assert abs(cmd[0]) <= 0.3 and abs(cmd[1]) <= 0.2 and push <= 0.4
+        assert np.all(np.abs(cmd) <= [0.3, 0.1, 0.2]) and push <= 0.4
     by_name = {sc["name"]: (cmd, push) for sc, _s, cmd, push in specs}
-    assert by_name["drive"][0] == (0.3, 0.0)
-    if "push_stand" in by_name:
-        assert by_name["push_stand"][1] == 0.4
-    full = train.scenario_specs(CommandSampler(1.0, 1.0), PushSchedule(1.5))
-    assert {sc["name"]: cmd for sc, _s, cmd, _p in full}["drive"] == (1.0, 0.0)
+    assert by_name["drive"][0] == (0.3, 0.0, 0.0)
+    assert by_name["strafe"][0] == (0.0, 0.1, 0.0)
+    assert by_name["omni"][0] == (0.3, 0.1, 0.2)
+    assert by_name["push_stand"][1] == 0.4
+    full = train.scenario_specs(
+        CommandSampler(CMD_V_MAX_LIMIT, CMD_W_MAX_LIMIT, CMD_VY_MAX_LIMIT), PushSchedule(2.5))
+    full = {sc["name"]: cmd for sc, _s, cmd, _p in full}
+    assert full["drive"] == (CMD_V_MAX_LIMIT, 0.0, 0.0)
+    assert full["omni"] == (CMD_V_MAX_LIMIT, CMD_VY_MAX_LIMIT, CMD_W_MAX_LIMIT)
 
 
 def test_evaluate_runs_every_scenario(agent):
@@ -340,44 +348,70 @@ def _stage_names():
 
 
 def test_command_curriculum_walks_the_stages():
-    from classes import CommandSampler
-    from globals import (CMD_STAGE_STREAK, CMD_V_MAX_LIMIT, CMD_V_MAX_START,
-                         CMD_W_MAX_LIMIT, CMD_W_MAX_START)
-    s = CommandSampler()
-    cur = train.CommandCurriculum(s)
-    assert _stage_names() == ["stand", "drive", "drive_turn"]
-    # Stand: commands are all zero, no range to grow
-    assert cur.name == "stand" and s.v_max == 0.0 and s.w_max == 0.0
+    from classes import CommandSampler, PushSchedule, RobotModel
+    from globals import (CMD_STAGE_STREAK, CMD_STEPS, CMD_V_MAX_LIMIT, CMD_V_MAX_START,
+                         CMD_VY_MAX_LIMIT, CMD_VY_MAX_START, CMD_W_MAX_LIMIT,
+                         CMD_W_MAX_START, SUCCESS_MIN_PUSH)
+    robots = [RobotModel()]
+    s, pushes = CommandSampler(), PushSchedule()
+    rise = train.RiseCurriculum(robots)
+    push = train.PushCurriculum(pushes, robots)
+    cur = train.CommandCurriculum(s, robots=robots, rise=rise, push=push)
+    assert _stage_names() == ["rise", "stand", "drive", "lateral", "drive_turn", "push"]
     rng = np.random.default_rng(0)
-    assert not np.any([s.sample(rng) for _ in range(50)])
-    for _ in range(CMD_STAGE_STREAK - 1):
-        assert cur.update(True) == "" and cur.name == "stand"
-    assert cur.update(True).startswith("advanced") and cur.name == "drive"
-    # Drive: v starts at its start range, w stays 0 (no turning commands)
-    assert s.v_max == pytest.approx(CMD_V_MAX_START) and s.w_max == 0.0
+
+    def advance(name):
+        for _ in range(CMD_STAGE_STREAK - 1):
+            cur.update(True)
+        assert cur.update(True).startswith("advanced") and cur.name == name
+
+    # Rise: zero commands, mostly mid starts; waits for the rise depth
+    assert cur.name == "rise" and not np.any([s.sample(rng) for _ in range(50)])
+    assert "mid" in robots[0].reset_pose_probs and not robots[0].pushes_enabled
+    for _ in range(5):
+        assert cur.update(True) == "" and cur.name == "rise"
+    robots[0].rise_depth = 1.0
+    advance("stand")
+    advance("drive")
+    # Drive: v starts at its start range, vy and w stay 0
+    assert s.v_max == pytest.approx(CMD_V_MAX_START) and s.vy_max == 0.0 and s.w_max == 0.0
     cmds = np.array([s.sample(rng) for _ in range(200)])
-    assert np.all(cmds[:, 1] == 0.0) and np.any(cmds[:, 0] != 0.0)
+    assert np.all(cmds[:, 1:] == 0.0) and np.any(cmds[:, 0] != 0.0)
     widened = 0
     while not cur.at_stage_limit():
         assert cur.update(True) == "widened"
         widened += 1
     assert s.v_max == pytest.approx(CMD_V_MAX_LIMIT)
-    assert widened == round((CMD_V_MAX_LIMIT - CMD_V_MAX_START) / 0.1)
-    for _ in range(CMD_STAGE_STREAK - 1):
+    assert widened == int(np.ceil((CMD_V_MAX_LIMIT - CMD_V_MAX_START) / CMD_STEPS["v"]))
+    advance("lateral")
+    # Lateral: v stays at its limit, vy starts
+    assert s.v_max == pytest.approx(CMD_V_MAX_LIMIT) and s.vy_max == pytest.approx(CMD_VY_MAX_START)
+    cmds = np.array([s.sample(rng) for _ in range(200)])
+    assert np.any(cmds[:, 1] != 0.0) and np.all(cmds[:, 2] == 0.0)
+    while not cur.at_stage_limit():
         cur.update(True)
-    assert cur.update(True).startswith("advanced") and cur.name == "drive_turn"
-    # Drive + turn: v stays at its limit, w starts
-    assert s.v_max == pytest.approx(CMD_V_MAX_LIMIT)
-    assert s.w_max == pytest.approx(CMD_W_MAX_START)
-    while not cur.complete:
+    advance("drive_turn")
+    assert s.vy_max == pytest.approx(CMD_VY_MAX_LIMIT) and s.w_max == pytest.approx(CMD_W_MAX_START)
+    while not cur.at_stage_limit():
         cur.update(True)
-    assert s.w_max == pytest.approx(CMD_W_MAX_LIMIT) and cur.is_last
-    assert cur.update(True) == "" and cur.name == "drive_turn"  # nowhere further
+    assert not push.enabled
+    advance("push")
+    # Push: pushes on; complete once pushes reach SUCCESS_MIN_PUSH
+    assert push.enabled and robots[0].pushes_enabled and not cur.complete
+    assert set(cur.scenarios) == {sc["name"] for sc in train.EVAL_SCENARIOS}
+    while pushes.max_vel < SUCCESS_MIN_PUSH - 1e-9:
+        push.update(1.0)
+    assert robots[0].hard_starts
+    assert cur.complete and cur.is_last
+    assert s.w_max == pytest.approx(CMD_W_MAX_LIMIT)
+    assert cur.update(True) == "" and cur.name == "push"  # nowhere further
+    state = cur.state()
+    assert state["rise_depth"] == 1.0 and state["push_max"] == pytest.approx(pushes.max_vel)
 
 
 def test_command_curriculum_needs_consecutive_passes_at_the_limit():
     from classes import CommandSampler
-    cur = train.CommandCurriculum(CommandSampler())
+    cur = train.CommandCurriculum(CommandSampler(), stage=1)   # stand
     cur.update(True)
     cur.update(False)            # breaks the streak
     cur.update(True)
@@ -388,26 +422,27 @@ def test_command_curriculum_needs_consecutive_passes_at_the_limit():
 
 def test_command_curriculum_narrows_after_two_failures_not_below_start():
     from classes import CommandSampler
-    from globals import CMD_V_MAX_START
+    from globals import CMD_STEPS, CMD_V_MAX_START
     s = CommandSampler()
-    cur = train.CommandCurriculum(s, stage=1)   # drive
+    cur = train.CommandCurriculum(s, stage=2)   # drive
+    step = CMD_STEPS["v"]
     cur.update(True)
     cur.update(True)
-    assert s.v_max == pytest.approx(CMD_V_MAX_START + 0.2)
+    assert s.v_max == pytest.approx(CMD_V_MAX_START + 2 * step)
     assert cur.update(False) == ""
     assert cur.update(False) == "narrowed"
-    assert s.v_max == pytest.approx(CMD_V_MAX_START + 0.1)
+    assert s.v_max == pytest.approx(CMD_V_MAX_START + step)
     for _ in range(6):
         cur.update(False)
     assert s.v_max == pytest.approx(CMD_V_MAX_START)
     assert cur.name == "drive"   # never demoted to an earlier stage
-    stand = train.CommandCurriculum(CommandSampler())
+    stand = train.CommandCurriculum(CommandSampler(), stage=1)
     assert stand.update(False) == "" and stand.update(False) == ""
 
 
 def test_command_curriculum_state_roundtrip():
     from classes import CommandSampler
-    a = train.CommandCurriculum(CommandSampler(), stage=1)
+    a = train.CommandCurriculum(CommandSampler(), stage=2)
     a.update(True)
     b = train.CommandCurriculum(CommandSampler())
     b.restore(a.state())
@@ -420,10 +455,10 @@ def test_evaluation_runs_only_the_stage_scenarios(agent):
     from globals import EVAL_SEEDS
     specs = train.scenario_specs(CommandSampler(), PushSchedule(), names=("stand",))
     assert {sc["name"] for sc, *_ in specs} == {"stand"} and len(specs) == len(EVAL_SEEDS)
-    cur = train.CommandCurriculum(CommandSampler(), stage=1)
+    cur = train.CommandCurriculum(CommandSampler(), stage=2)
     result = train.evaluate(train.make_eval_robots(), agent, cur.sampler,
                             PushSchedule(), names=cur.scenarios)
-    assert set(result.scenarios) == {"stand", "drive"}
+    assert set(result.scenarios) == {"rise", "stand", "drive"}
     with pytest.raises(ValueError):
         train.evaluate(train.make_eval_robots(), agent, cur.sampler, PushSchedule(),
                        names=("nope",))
@@ -433,16 +468,17 @@ def test_commands_use_a_fixed_scale_not_running_stats():
     """In the stand stage commands are always 0; a running std would collapse
     and clip the first drive commands to +/-5. They are divided by the limits."""
     from classes import RunningNorm
-    from globals import CMD_V_MAX_LIMIT, CMD_W_MAX_LIMIT, OBS_CLIP
+    from globals import CMD_V_MAX_LIMIT, CMD_VY_MAX_LIMIT, CMD_W_MAX_LIMIT, OBS_CLIP
     norm = RunningNorm()
     rng = np.random.default_rng(0)
     x = rng.normal(size=(500, OBS_DIM))
-    x[:, 0:2] = 0.0                       # stand stage: zero commands only
+    x[:, 0:3] = 0.0                       # stand stage: zero commands only
     norm.update_batch(x)
     probe = x[0].copy()
-    probe[0:2] = [0.3, -0.5]
+    probe[0:3] = [0.3, 0.2, -0.5]
     out = norm.normalize(probe)
-    np.testing.assert_allclose(out[0:2], [0.3 / CMD_V_MAX_LIMIT, -0.5 / CMD_W_MAX_LIMIT])
+    np.testing.assert_allclose(out[0:3], [0.3 / CMD_V_MAX_LIMIT, 0.2 / CMD_VY_MAX_LIMIT,
+                                          -0.5 / CMD_W_MAX_LIMIT])
     assert np.all(np.abs(out) <= OBS_CLIP)
     np.testing.assert_allclose(norm.center[0:2], 0.0)
     # Other blocks still use the running statistics

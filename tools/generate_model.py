@@ -60,15 +60,15 @@ PARAMS = {
     "wheel_offset_y": 0.06,            # |wheel plane - shin plane|: just clears the shin
     "wheel_radius": 0.08, "wheel_half_width": 0.03, "wheel_mass": 0.3,
     # Joints (symmetric ranges about 0 = straight leg)
-    # None = continuous (no limit). Hip yaw is limited: a free yaw lets the
-    # wheel axles swing, which makes balancing much harder to learn.
-    "range": {"hip_pitch": 2.9, "hip_roll": 0.6, "hip_yaw": 0.8, "knee": 2.9},
-    "damping": 1.0, "wheel_damping": 0.02, "armature": 0.005,
+    # None = continuous (no limit). Hip yaw reaches just past +-90 deg, so the
+    # wheels can be steered sideways for lateral driving.
+    "range": {"hip_pitch": 2.9, "hip_roll": 0.6, "hip_yaw": 1.65, "knee": 2.9},
+    "damping": 1.0, "wheel_damping": 0.005, "armature": 0.005,
     "timestep": 0.0025,                # physics step (s); policy = DECIMATION steps
     # Actuator limits: placeholders until the motors are chosen
-    "torque": {"hip_pitch": 30.0, "hip_roll": 30.0, "hip_yaw": 15.0, "knee": 30.0,
-               "wheel": 3.0},
-    "velocity": {"leg": 4.0, "wheel": 50.0},  # URDF only
+    "torque": {"hip_pitch": 30.0, "hip_roll": 30.0, "hip_yaw": 25.0, "knee": 30.0,
+               "wheel": 8.0},
+    "velocity": {"leg": 4.0, "wheel": 140.0},  # URDF only
 }
 
 LEG_JOINT_ORDER = ["hip_pitch", "hip_roll", "hip_yaw", "knee"]

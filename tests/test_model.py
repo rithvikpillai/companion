@@ -142,13 +142,14 @@ def test_action_is_a_residual_around_the_stand_pose(robot):
                                robot.leg_targets(np.ones(N_LEG)))  # clipped to [-1, 1]
     q = stand + 0.4 * scale
     np.testing.assert_allclose(robot.leg_targets(robot.leg_action_for_pose(q)), q)
-    with pytest.raises(ValueError):
-        robot.leg_action_for_pose(robot.poses["fold"])  # out of reach at this scale
+    # The fold is within reach, so the policy can rise from it
+    fold = robot.poses["fold"]
+    np.testing.assert_allclose(robot.leg_targets(robot.leg_action_for_pose(fold)), fold)
 
 
 def test_randomized_resets_start_just_above_floor(robot):
-    from globals import (RESET_POSE_PROBS, START_CLEARANCE, TRAIN_JOINT_NOISE,
-                         TRAIN_VEL_NOISE)
+    from globals import START_CLEARANCE, TRAIN_JOINT_NOISE, TRAIN_VEL_NOISE
+    robot.reset_pose_probs = {"stand": 0.4, "mid": 0.3, "fold": 0.3}
     rng = np.random.default_rng(0)
     poses = set()
     for _ in range(100):
@@ -156,7 +157,7 @@ def test_randomized_resets_start_just_above_floor(robot):
         poses.add(robot.reset_pose)
         assert robot._lowest_point() == pytest.approx(START_CLEARANCE, abs=1e-6)
         assert robot.risen == (robot.reset_pose == "stand")
-    assert poses == set(RESET_POSE_PROBS)
+    assert poses == set(robot.reset_pose_probs)
 
 
 def test_holding_the_fold_sits_still_then_times_out(robot):
@@ -201,6 +202,6 @@ def test_fold_is_compact(robot):
     robot.reset(rng=None, pose="fold")
     m, d = robot.model, robot.data
     xs = [d.geom_xpos[g][0] for g in robot.robot_geoms]
-    assert max(xs) - min(xs) < 0.30          # torso is 0.28 m long
+    assert max(xs) - min(xs) < 0.31          # thighs reach 0.3 m forward of the hips
     top = max(d.geom_xpos[g][2] + m.geom_rbound[g] for g in robot.robot_geoms)
     assert top < 0.5                         # vs ~0.75 m standing with straight legs

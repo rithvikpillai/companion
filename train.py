@@ -24,18 +24,17 @@ from classes import (CommandSampler, PolicyNetwork, PushSchedule, RobotModel,
 from functions import RunLogger, load_checkpoint, save_checkpoint
 from globals import (
     ACTION_DIM,
-    CMD_CURRICULUM_STEP,
     CMD_STAGES,
     CMD_STAGE_STREAK,
+    CMD_STEPS,
     CMD_V_MAX_LIMIT,
     CMD_V_MAX_START,
+    CMD_VY_MAX_LIMIT,
+    CMD_VY_MAX_START,
     CMD_W_MAX_LIMIT,
     CMD_W_MAX_START,
     CLIP_EPS,
     ENTROPY_COEF,
-    HARD_STARTS_ENABLED,
-    PUSHES_ENABLED,
-    RESET_POSE_PROBS,
     REWARD_WEIGHTS,
     SYMMETRY_COEF,
     EPISODE_SECONDS,
@@ -44,6 +43,7 @@ from globals import (
     EVAL_JOINT_NOISE,
     EVAL_SCENARIOS,
     EVAL_SEEDS,
+    EVAL_V_ERR_REL,
     EVAL_VEL_NOISE,
     RISE_DEPTH_FAIL_RATE,
     RISE_DEPTH_FLOOR,
@@ -102,7 +102,7 @@ class FinishedEpisode:
     ret: float
     seconds: float
     rise_time: Optional[float]
-    cmds: list = field(default_factory=list)  # (time, v, w) of each command
+    cmds: list = field(default_factory=list)  # (time, vx, vy, w) of each command
 
 
 @dataclass
@@ -116,13 +116,13 @@ class EpisodeStats:
     reward_terms: dict = field(default_factory=dict)  # summed weighted terms
     pose: str = "stand"       # reset pose
     rise_time: Optional[float] = None  # s until risen (fold resets that rose)
-    mean_v_err: float = float("nan")   # mean |v_cmd - v_fwd| while risen
+    mean_v_err: float = float("nan")   # mean |v_cmd_xy - v_xy| while risen
     mean_w_err: float = float("nan")   # mean |w_cmd - w_z| while risen
     step_events: int = 0               # wheel lift-offs >= STEP_MIN_AIR_TIME
     air_time: float = 0.0              # s, summed over those lift-offs
     scenario: str = ""                 # evaluation scenario name
     seed: int = 0
-    cmd: tuple = (0.0, 0.0)            # command used (after capping)
+    cmd: tuple = (0.0, 0.0, 0.0)       # command used (after capping)
     push: float = 0.0                  # push magnitude used (after capping)
     mean_speed: float = float("nan")   # mean horizontal speed once settled
     mean_tilt: float = float("nan")    # mean tilt once risen (deg)
@@ -332,48 +332,63 @@ class RiseCurriculum:
 
 class PushCurriculum:
     """Raises the push strength by PUSH_CURRICULUM_STEP when push survival is
-    at least PUSH_PASS_RATE, lowers it below PUSH_FAIL_RATE. Once it reaches
-    HARD_START_PUSH, the training robots also get harder starting states."""
+    at least PUSH_PASS_RATE, lowers it below PUSH_FAIL_RATE. Only runs while
+    `enabled` (set by the command curriculum's stage); once it reaches
+    HARD_START_PUSH, and the stage allows them, the training robots also get
+    harder starting states."""
 
     def __init__(self, schedule, robots):
         self.schedule = schedule
         self.robots = robots
+        self.enabled = False
+        self.hard_allowed = False
 
     def update(self, survival_rate):
-        if not PUSHES_ENABLED:
+        if not self.enabled:
             return
         s = self.schedule
         if survival_rate >= PUSH_PASS_RATE:
             s.max_vel = min(PUSH_MAX_LIMIT, s.max_vel + PUSH_CURRICULUM_STEP)
         elif survival_rate < PUSH_FAIL_RATE:
             s.max_vel = max(PUSH_MAX_FLOOR, s.max_vel - PUSH_CURRICULUM_STEP)
-        hard = HARD_STARTS_ENABLED and s.max_vel >= HARD_START_PUSH - 1e-9
+        self.apply_hard_starts()
+
+    def apply_hard_starts(self):
+        hard = (self.enabled and self.hard_allowed
+                and self.schedule.max_vel >= HARD_START_PUSH - 1e-9)
         for r in self.robots:
             r.hard_starts = hard
 
     def describe(self):
-        if not PUSHES_ENABLED:
+        if not self.enabled:
             return "pushes off"
         hard = " (hard starts on)" if self.robots and self.robots[0].hard_starts else ""
         return f"pushes up to {self.schedule.max_vel:.1f} m/s{hard}"
 
 
 _RANGE_ATTR = {"v": ("v_max", CMD_V_MAX_START, CMD_V_MAX_LIMIT),
+               "vy": ("vy_max", CMD_VY_MAX_START, CMD_VY_MAX_LIMIT),
                "w": ("w_max", CMD_W_MAX_START, CMD_W_MAX_LIMIT)}
 
 
 class CommandCurriculum:
-    """Staged command curriculum over globals.CMD_STAGES (stand -> drive ->
-    drive_turn). It owns the shared CommandSampler's type mix and ranges.
+    """Staged curriculum over globals.CMD_STAGES (rise -> stand -> drive ->
+    lateral -> drive_turn -> push). It owns the shared CommandSampler's type
+    mix and ranges, and sets the training robots' reset mix and whether
+    pushes / hard starts are on.
 
-    Within a stage, the stage's range widens by CMD_CURRICULUM_STEP after each
-    evaluation in which all the stage's scenarios pass, and narrows after two
-    failures in a row (not below its start). Once the range is at its limit,
+    Within a stage, a command range widens by CMD_STEPS after each evaluation
+    in which all the stage's scenarios pass, and narrows after two failures
+    in a row (not below its start); the rise and push stages instead wait for
+    RiseCurriculum / PushCurriculum to reach their limits. Once at the limit,
     CMD_STAGE_STREAK passes in a row move on to the next stage.
     """
 
-    def __init__(self, sampler, stage=0):
+    def __init__(self, sampler, stage=0, robots=(), rise=None, push=None):
         self.sampler = sampler
+        self.robots = list(robots)
+        self.rise = rise
+        self.push = push
         self.set_stage(stage)
 
     # ---- state -------------------------------------------------------------
@@ -388,8 +403,9 @@ class CommandCurriculum:
 
     @property
     def scenarios(self):
-        """Evaluation scenarios this stage is judged on."""
-        return tuple(self.spec["scenarios"])
+        """Evaluation scenarios this stage is judged on (None = all)."""
+        names = self.spec["scenarios"]
+        return tuple(sc["name"] for sc in EVAL_SCENARIOS) if names is None else tuple(names)
 
     @property
     def is_last(self):
@@ -399,17 +415,25 @@ class CommandCurriculum:
         grow = self.spec["grow"]
         if grow is None:
             return True
+        if grow == "rise":
+            return self._rise_done()
+        if grow == "push":
+            return self.push is None or self.push.schedule.max_vel >= SUCCESS_MIN_PUSH - 1e-9
         attr, _start, limit = _RANGE_ATTR[grow]
         return getattr(self.sampler, attr) >= limit - 1e-9
 
     @property
     def complete(self):
-        """Final stage, with its range at the limit."""
-        return self.is_last and self.at_stage_limit()
+        """Final stage at its limit, with rising trained to the full fold."""
+        return self.is_last and self.at_stage_limit() and self._rise_done()
+
+    def _rise_done(self):
+        return self.rise is None or self.rise.depth >= 1.0 - 1e-9
 
     def set_stage(self, stage):
-        """Enter a stage: its type mix, earlier stages' ranges at their
-        limits, its own range at the start, later ones at 0."""
+        """Enter a stage: its type mix and reset mix, pushes / hard starts,
+        earlier stages' ranges at their limits, its own range at the start,
+        later ones at 0."""
         if not 0 <= stage < len(CMD_STAGES):
             raise ValueError(f"no command stage {stage}")
         self.stage = stage
@@ -422,22 +446,42 @@ class CommandCurriculum:
         for key, (attr, start, limit) in _RANGE_ATTR.items():
             value = limit if key in grown_before else start if key == self.spec["grow"] else 0.0
             setattr(s, attr, value)
+        for r in self.robots:
+            r.reset_pose_probs = dict(self.spec.get("poses", {"stand": 1.0}))
+            r.pushes_enabled = bool(self.spec.get("pushes", False))
+        if self.push is not None:
+            self.push.enabled = bool(self.spec.get("pushes", False))
+            self.push.hard_allowed = bool(self.spec.get("hard_starts", False))
+            self.push.apply_hard_starts()
 
     def state(self):
         """Checkpoint metadata, to resume with restore()."""
-        return {"stage": self.stage, "v_max": self.sampler.v_max,
-                "w_max": self.sampler.w_max}
+        state = {"stage": self.stage, "v_max": self.sampler.v_max,
+                 "vy_max": self.sampler.vy_max, "w_max": self.sampler.w_max}
+        if self.rise is not None:
+            state["rise_depth"] = self.rise.depth
+        if self.push is not None:
+            state["push_max"] = self.push.schedule.max_vel
+        return state
 
     def restore(self, state):
         self.set_stage(int(state["stage"]))
         self.sampler.v_max = float(state["v_max"])
+        self.sampler.vy_max = float(state.get("vy_max", self.sampler.vy_max))
         self.sampler.w_max = float(state["w_max"])
+        if self.rise is not None and "rise_depth" in state:
+            for r in self.rise.robots:
+                r.rise_depth = float(state["rise_depth"])
+        if self.push is not None and "push_max" in state:
+            self.push.schedule.max_vel = float(state["push_max"])
+            self.push.apply_hard_starts()
 
     # ---- update --------------------------------------------------------------
 
     def _step(self, direction):
-        attr, start, limit = _RANGE_ATTR[self.spec["grow"]]
-        value = getattr(self.sampler, attr) + direction * CMD_CURRICULUM_STEP
+        grow = self.spec["grow"]
+        attr, start, limit = _RANGE_ATTR[grow]
+        value = getattr(self.sampler, attr) + direction * CMD_STEPS[grow]
         setattr(self.sampler, attr, round(min(limit, max(start, value)), 6))
 
     def update(self, passed):
@@ -446,7 +490,7 @@ class CommandCurriculum:
         if not passed:
             self.pass_streak = 0
             self.fail_streak += 1
-            if self.fail_streak >= 2 and self.spec["grow"] is not None:
+            if self.fail_streak >= 2 and self.spec["grow"] in _RANGE_ATTR:
                 self.fail_streak = 0
                 before = self.level()
                 self._step(-1)
@@ -455,6 +499,8 @@ class CommandCurriculum:
         self.fail_streak = 0
         if not self.at_stage_limit():
             self.pass_streak = 0   # the streak counts only passes at the limit
+            if self.spec["grow"] not in _RANGE_ATTR:
+                return ""          # rise / push grow in their own curricula
             self._step(+1)
             return "widened"
         self.pass_streak += 1
@@ -465,12 +511,20 @@ class CommandCurriculum:
 
     def level(self):
         """Curriculum progress, comparable across evaluations: (stage, sum
-        of ranges)."""
-        return (self.stage, round(self.sampler.v_max + self.sampler.w_max, 6))
+        of ranges, rise depth and push strength)."""
+        s = self.sampler
+        total = s.v_max + s.vy_max + s.w_max
+        if self.rise is not None:
+            total += self.rise.depth
+        if self.push is not None:
+            total += self.push.schedule.max_vel
+        return (self.stage, round(total, 6))
 
     def describe(self):
+        s = self.sampler
         return (f"stage {self.stage + 1}/{len(CMD_STAGES)} {self.name}: "
-                f"+-{self.sampler.v_max:.1f} m/s, +-{self.sampler.w_max:.1f} rad/s")
+                f"vx +-{s.v_max:.1f} m/s, vy +-{s.vy_max:.2f} m/s, "
+                f"w +-{s.w_max:.2f} rad/s")
 
 
 # ---------------------------------------------------------------------------
@@ -608,8 +662,8 @@ def scenario_specs(sampler, pushes, names=None):
     for sc in EVAL_SCENARIOS:
         if names is not None and sc["name"] not in names:
             continue
-        v, w = sc.get("cmd", (0.0, 0.0))
-        cmd = (_capped(v, sampler.v_max), _capped(w, sampler.w_max))
+        caps = (sampler.v_max, sampler.vy_max, sampler.w_max)
+        cmd = tuple(_capped(c, cap) for c, cap in zip(sc.get("cmd", (0.0, 0.0, 0.0)), caps))
         push = _capped(sc.get("push", 0.0), pushes.max_vel)
         for seed in EVAL_SEEDS:
             specs.append((sc, seed, cmd, push))
@@ -633,10 +687,13 @@ def scenario_passed(sc, ep):
         return False
     if "rise_within" in sc and (ep.rise_time is None or ep.rise_time > sc["rise_within"]):
         return False
-    checks = (("max_speed", ep.mean_speed), ("max_mean_tilt", ep.mean_tilt),
-              ("max_v_err", ep.mean_v_err), ("max_w_err", ep.mean_w_err))
-    for key, value in checks:
-        if key in sc and not value <= sc[key]:  # nan fails
+    # Tracking limits are relaxed to EVAL_V_ERR_REL x the commanded speed
+    v_mag, w_mag = float(np.hypot(ep.cmd[0], ep.cmd[1])), abs(ep.cmd[2])
+    checks = (("max_speed", ep.mean_speed, 0.0), ("max_mean_tilt", ep.mean_tilt, 0.0),
+              ("max_v_err", ep.mean_v_err, EVAL_V_ERR_REL * v_mag),
+              ("max_w_err", ep.mean_w_err, EVAL_V_ERR_REL * w_mag))
+    for key, value, relaxed in checks:
+        if key in sc and not value <= max(sc[key], relaxed):  # nan fails
             return False
     if "settle_within" in sc and any(t > sc["settle_within"] for t in ep.settle_times):
         return False
@@ -806,14 +863,14 @@ class EvalTracker:
         cmd_of = {ep.scenario: ep.cmd for ep in result.episodes}
         log("  scenarios  " + "   ".join(
             f"{name} {sc['passed']}/{sc['total']} "
-            f"({cmd_of[name][0]:+.1f}, {cmd_of[name][1]:+.1f})"
+            f"({', '.join(f'{c:+.1f}' for c in cmd_of[name])})"
             for name, sc in result.scenarios.items()))
         recent = train_episodes[-4:]
         if recent:
             log("  recent   " + "   ".join(
                 f"{ep.seconds:4.1f}s @ " + ">".join(
-                    f"({v:+.2f}, {w:+.2f})" for _t, v, w in ep.cmds)
-                for ep in recent) + "   (v m/s, w rad/s)")
+                    f"({v:+.2f}, {vy:+.2f}, {w:+.2f})" for _t, v, vy, w in ep.cmds)
+                for ep in recent) + "   (vx, vy m/s, w rad/s)")
 
         # Every reward term (weighted, per second of simulated time, so the
         # values compare with the weights), split by the sign of its weight,
@@ -839,7 +896,7 @@ class EvalTracker:
 
     SCENARIO_COLUMNS = ["It", "Scenario", "Seed", "Passed", "Survived", "RiseTime",
                         "MeanSpeed", "MeanVErr", "MeanWErr", "MeanTilt", "MaxSettle",
-                        "StepEvents", "CmdV", "CmdW", "Push"]
+                        "StepEvents", "CmdV", "CmdVy", "CmdW", "Push"]
 
     def _write_scenarios(self, it, result):
         """Append one row per evaluation episode to eval_scenarios.csv."""
@@ -856,7 +913,7 @@ class EvalTracker:
                     round(ep.mean_speed, 4), round(ep.mean_v_err, 4),
                     round(ep.mean_w_err, 4), round(ep.mean_tilt, 2),
                     round(max(ep.settle_times), 3) if ep.settle_times else "",
-                    ep.step_events, ep.cmd[0], ep.cmd[1], ep.push])
+                    ep.step_events, *ep.cmd, ep.push])
 
     def save_plots(self):
         if not self.rows:
@@ -937,13 +994,18 @@ def _train_loop(collector, agent, logger, max_iters):
     eval_robots = make_eval_robots()
     tracker = EvalTracker(logger, collector.robots + eval_robots)
     sampler, pushes = collector.command_sampler, collector.push_schedule
-    curriculum = CommandCurriculum(sampler)
-    saved = agent.metadata.get("curriculum")
-    if saved:  # resuming: continue the command curriculum where it was
-        curriculum.restore(saved)
-        logger.log(f"resumed command curriculum: {curriculum.describe()}")
     push_curriculum = PushCurriculum(pushes, collector.robots)
     rise_curriculum = RiseCurriculum(collector.robots)
+    curriculum = CommandCurriculum(sampler, robots=collector.robots,
+                                   rise=rise_curriculum, push=push_curriculum)
+    saved = agent.metadata.get("curriculum")
+    if saved:  # resuming: continue the curriculum where it was
+        curriculum.restore(saved)
+        logger.log(f"resumed curriculum: {curriculum.describe()}")
+    # The collector started its first episodes before the curriculum set the
+    # reset mix: restart them with it.
+    for i in range(collector.n_envs):
+        collector._start_episode(i)
     # The best checkpoint is ranked by whether the evaluation passed its stage,
     # then by the curriculum level it passed, then by the fraction of
     # scenarios passed, then by return (returns from different stages test
@@ -965,11 +1027,7 @@ def _train_loop(collector, agent, logger, max_iters):
         iters_done = it + 1
 
         if it % EVAL_EVERY == 0:
-            at_limits = (curriculum.complete
-                         and (not PUSHES_ENABLED
-                              or pushes.max_vel >= SUCCESS_MIN_PUSH - 1e-9)
-                         and ("mid" not in RESET_POSE_PROBS
-                              or rise_curriculum.depth >= 1.0 - 1e-9))
+            at_limits = curriculum.complete
             # Only the current stage's scenarios (all of them in the last stage)
             result = evaluate(eval_robots, agent, sampler, pushes,
                               names=curriculum.scenarios)
@@ -987,7 +1045,7 @@ def _train_loop(collector, agent, logger, max_iters):
             finished = collector.pop_finished()
             tracker.record(it, result, best_return, finished)
             logger.log(f"  critic   explained variance {stats.explained_var:+.2f}   "
-                       f"policy std {agent.policy.log_std.exp().mean():.3f}")
+                       f"policy std {agent.policy.std().mean():.3f}")
 
             # Curricula: the command stage advances or its range widens when
             # the stage's scenarios pass; pushes strengthen with push survival.
@@ -997,9 +1055,9 @@ def _train_loop(collector, agent, logger, max_iters):
             push_curriculum.update(result.survival_rate("push_stand", "push_drive"))
             rise_curriculum.update(finished)
             parts = [f"cmd {curriculum.describe()}"]
-            if "mid" in RESET_POSE_PROBS:
+            if "mid" in collector.robots[0].reset_pose_probs:
                 parts.append(rise_curriculum.describe())
-            if PUSHES_ENABLED:
+            if push_curriculum.enabled:
                 parts.append(push_curriculum.describe())
             steps = sum(ep.step_events for ep in result.episodes)
             if steps:
@@ -1028,11 +1086,11 @@ def _train_loop(collector, agent, logger, max_iters):
 
 def view_result(checkpoint_path, pose="stand", cmd=None):
     """Replay a checkpoint's deterministic policy in real time from `pose`,
-    following `cmd` = (v, w) once risen; cmd=None samples a random command
+    following `cmd` = (vx, vy, w) once risen; cmd=None samples a random command
     (full ranges) for each episode and every CMD_RESAMPLE_SECONDS."""
     robot = RobotModel()
     robot.fixed_cmd = cmd
-    robot.command_sampler = CommandSampler(CMD_V_MAX_LIMIT, CMD_W_MAX_LIMIT)
+    robot.command_sampler = CommandSampler(CMD_V_MAX_LIMIT, CMD_W_MAX_LIMIT, CMD_VY_MAX_LIMIT)
     rng = np.random.default_rng()
     policy, norm, _ = load_checkpoint(checkpoint_path, device)
     policy.eval()
@@ -1045,8 +1103,8 @@ def view_result(checkpoint_path, pose="stand", cmd=None):
             if cmd is None:
                 robot._new_command(rng)
                 robot.cmd_log = robot.cmd_log[-1:]
-            print(f"=== Episode {episode}: cmd v={robot.cmd[0]:+.2f} m/s, "
-                  f"w={robot.cmd[1]:+.2f} rad/s ===", flush=True)
+            print(f"=== Episode {episode}: cmd vx={robot.cmd[0]:+.2f}, "
+                  f"vy={robot.cmd[1]:+.2f} m/s, w={robot.cmd[2]:+.2f} rad/s ===", flush=True)
             prev_action = np.zeros(ACTION_DIM)
 
             for step in range(robot.episode_steps):
@@ -1057,13 +1115,13 @@ def view_result(checkpoint_path, pose="stand", cmd=None):
                 action = policy.act(obs_t).squeeze(0).cpu().numpy()
                 n_cmds = len(robot.cmd_log)
                 robot.apply_action(action, rng=None)
-                # Without an rng, apply_action sets (0, 0) on rising and at
+                # Without an rng, apply_action sets 0 on rising and at
                 # each resample; replace that with a random command.
                 if cmd is None and len(robot.cmd_log) > n_cmds:
                     robot.cmd_log.pop()
                     robot._new_command(rng)
-                    print(f"  t={robot.time:4.1f}s  new cmd v={robot.cmd[0]:+.2f}, "
-                          f"w={robot.cmd[1]:+.2f}", flush=True)
+                    print(f"  t={robot.time:4.1f}s  new cmd vx={robot.cmd[0]:+.2f}, "
+                          f"vy={robot.cmd[1]:+.2f}, w={robot.cmd[2]:+.2f}", flush=True)
                 prev_action = action
                 viewer.sync()
 
@@ -1093,10 +1151,10 @@ def main():
     parser.add_argument("--seed", type=int, default=0, help="random seed (default 0)")
     parser.add_argument("--pose", choices=["fold", "stand"], default="stand",
                         help="start pose for --view_result (default stand)")
-    parser.add_argument("--cmd", type=float, nargs=2, default=None,
-                        metavar=("V", "W"),
-                        help="command for --view_result once risen: forward "
-                             "speed m/s, yaw rate rad/s (default: random each episode)")
+    parser.add_argument("--cmd", type=float, nargs=3, default=None,
+                        metavar=("VX", "VY", "W"),
+                        help="command for --view_result once risen: forward and "
+                             "lateral speed m/s, yaw rate rad/s (default: random each episode)")
     args = parser.parse_args()
 
     if args.view_result:

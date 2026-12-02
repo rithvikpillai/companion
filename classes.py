@@ -14,6 +14,7 @@ from globals import (
     CMD_RESAMPLE_SECONDS,
     CMD_TYPE_PROBS,
     CMD_V_MAX_START,
+    CMD_VY_MAX_START,
     CMD_W_MAX_START,
     CONTACT_FORCE_THRESHOLD,
     CONTACT_TERMINATION,
@@ -27,6 +28,7 @@ from globals import (
     HARD_START_POSE_PROBS,
     HEIGHT_TERMINATION,
     LEG_ACTION_SCALE,
+    FOLD_FLOOR_BODIES,
     LEG_FLOOR_BODIES,
     LEG_JOINTS,
     LEG_KD,
@@ -41,10 +43,9 @@ from globals import (
     PUSH_INTERVAL_RANGE,
     PUSH_MAX_START,
     PUSH_YAW_KICK,
-    PUSHES_ENABLED,
-    RESET_POSE_PROBS,
     REWARD_PHASES,
     REWARD_WEIGHTS,
+    RISE_FALL_TILT_DEG,
     RISE_LIFTOFF_HOLD,
     RISE_MAX_TILT_DEG,
     RISE_MIN_HEIGHT_FRAC,
@@ -62,6 +63,7 @@ from globals import (
     STEP_MIN_AIR_TIME,
     TILT_TERMINATION,
     TORSIONAL_FRICTION_RATIO,
+    TRACKING_REL,
     TRACKING_SCALE,
     WHEEL_BODIES,
     WHEEL_GEOMS,
@@ -92,7 +94,7 @@ _OBS_NOISE_SLICES = _obs_noise_slices()
 #   - angular velocity is a pseudovector, so its x and z components flip;
 #   - hip roll (axis x) and hip yaw (axis z) angles flip; hip pitch, knee and
 #     wheels (axis y) keep their sign;
-#   - the yaw-rate command w flips.
+#   - the lateral and yaw-rate commands vy and w flip.
 
 _FLIPPED_JOINTS = ("hip_roll", "hip_yaw")
 
@@ -111,7 +113,7 @@ def _mirror_maps():
     act_perm = leg_p + [len(LEG_JOINTS) + i for i in wheel_p]
     act_sign = leg_s + wheel_s
     blocks = {
-        "command": ([0, 1], [1.0, -1.0]),
+        "command": ([0, 1, 2], [1.0, -1.0, -1.0]),
         "gravity": ([0, 1, 2], [1.0, -1.0, 1.0]),
         "lin_vel": ([0, 1, 2], [1.0, -1.0, 1.0]),
         "ang_vel": ([0, 1, 2], [-1.0, 1.0, -1.0]),
@@ -172,21 +174,26 @@ def joint_dof_adr(model, name):
 # ---------------------------------------------------------------------------
 
 class CommandSampler:
-    """Samples (v, w) commands: a command type by CMD_TYPE_PROBS, then
-    uniform speeds within the current ranges (+/- v_max, +/- w_max), which a
-    curriculum widens over training. Shared by all training environments."""
+    """Samples (vx, vy, w) commands: a command type by CMD_TYPE_PROBS, then
+    uniform speeds within the current ranges (+/- v_max, vy_max, w_max),
+    which a curriculum widens over training. Shared by all training
+    environments."""
 
-    def __init__(self, v_max=CMD_V_MAX_START, w_max=CMD_W_MAX_START):
+    def __init__(self, v_max=CMD_V_MAX_START, w_max=CMD_W_MAX_START,
+                 vy_max=CMD_VY_MAX_START):
         self.v_max = v_max
+        self.vy_max = vy_max
         self.w_max = w_max
         self.types = list(CMD_TYPE_PROBS)
         self.probs = list(CMD_TYPE_PROBS.values())
 
     def sample(self, rng):
         kind = self.types[rng.choice(len(self.types), p=self.probs)]
-        v = rng.uniform(-self.v_max, self.v_max) if kind in ("straight", "combined") else 0.0
-        w = rng.uniform(-self.w_max, self.w_max) if kind in ("turn", "combined") else 0.0
-        return np.array([v, w])
+        def u(limit, kinds):
+            return rng.uniform(-limit, limit) if kind in kinds else 0.0
+        return np.array([u(self.v_max, ("straight", "combined")),
+                         u(self.vy_max, ("lateral", "combined")),
+                         u(self.w_max, ("turn", "combined"))])
 
 
 class PushSchedule:
@@ -248,6 +255,7 @@ class RobotModel:
 
         self.body_floor_geoms = geoms_of(BODY_FLOOR_BODIES)
         self.leg_floor_geoms = geoms_of(LEG_FLOOR_BODIES)
+        self.fold_floor_geoms = geoms_of(FOLD_FLOOR_BODIES)  # body until risen
         self.robot_geoms = [g for g in range(m.ngeom) if g != self.floor_geom]
 
         # Leg joints: half-ranges from scene.xml (inf for a continuous joint)
@@ -281,13 +289,13 @@ class RobotModel:
 
         self.force_scale = float(np.sum(m.body_mass)) * 9.81 / 2.0
         self.target_height = self._stand_height()
-        # Command (v, w): held at (0, 0) until risen, then sampled/resampled.
+        # Command (vx, vy, w): held at 0 until risen, then sampled/resampled.
         # fixed_cmd, if set, replaces sampling (evaluation scenarios, replay).
         self.command_sampler = CommandSampler()
-        self.cmd = np.zeros(2)
+        self.cmd = np.zeros(3)
         self.fixed_cmd = None
         self.next_cmd_time = 0.0
-        self.cmd_log = []             # (time, v, w) of each command this episode
+        self.cmd_log = []             # (time, vx, vy, w) of each command this episode
 
         # Pushes: random (strength from push_schedule) once risen, or, if
         # fixed_pushes is set, a scripted list of (time s, magnitude m/s).
@@ -295,13 +303,18 @@ class RobotModel:
         self.fixed_pushes = None
         self.push_times = []          # times of the pushes applied this episode
         self._fixed_push_idx = 0
-        self.hard_starts = False      # tilted / mid-fold starts (curriculum)
+        self.hard_starts = False      # tilted starts, HARD_START_POSE_PROBS (curriculum)
+        self.reset_pose_probs = {"stand": 1.0}  # training reset mix (curriculum)
+        self.pushes_enabled = False   # random pushes once risen (curriculum)
         self.rise_depth = RISE_DEPTH_START  # how deep mid starts go (curriculum)
 
         # Stepping metrics (since risen)
         self.step_events = 0          # wheel lift-offs lasting >= STEP_MIN_AIR_TIME
         self.air_time = 0.0           # s, summed over those lift-offs
         self._wheel_air = np.zeros(len(WHEEL_JOINTS))
+        # While rising: s each wheel has been off the ground (bounces shorter
+        # than STEP_MIN_AIR_TIME still count as down)
+        self._rise_air = np.full(len(WHEEL_JOINTS), STEP_MIN_AIR_TIME)
 
         # Originals, restored before each domain-randomized reset
         self.original_friction = m.geom_friction[self.floor_geom].copy()
@@ -349,7 +362,7 @@ class RobotModel:
         (partway from stand toward fold, at most rise_depth of the way; half
         the time exactly at rise_depth, else U(rise_depth/2, rise_depth)).
 
-        pose=None samples from RESET_POSE_PROBS (HARD_START_POSE_PROBS when
+        pose=None samples from reset_pose_probs (HARD_START_POSE_PROBS when
         hard_starts is on) when an rng is given, else uses "stand". With an
         rng, domain randomization is applied; with hard_starts also a random
         initial tilt, and an initial base velocity for stand starts.
@@ -359,7 +372,7 @@ class RobotModel:
             if rng is None:
                 pose = "stand"
             else:
-                probs = HARD_START_POSE_PROBS if self.hard_starts else RESET_POSE_PROBS
+                probs = HARD_START_POSE_PROBS if self.hard_starts else self.reset_pose_probs
                 names = list(probs)
                 pose = names[rng.choice(len(names), p=list(probs.values()))]
         mj.mj_resetData(m, d)
@@ -410,6 +423,7 @@ class RobotModel:
         self.step_events = 0
         self.air_time = 0.0
         self._wheel_air[:] = 0.0
+        self._rise_air[:] = STEP_MIN_AIR_TIME  # down only once a wheel has touched
         self._body_floor_any = self._body_floor
         self._leg_floor_any = self._leg_floor
         self._self_contacts_max = self._self_contacts
@@ -419,7 +433,7 @@ class RobotModel:
         self._lifted_time = 0.0
         self._just_risen = False
         self._h_prev = float(d.qpos[2])
-        self.cmd = np.zeros(2)
+        self.cmd = np.zeros(3)
         self.cmd_log = []
         self._pd_tau_max[:] = 0.0
         self._v_xy_prev = d.qvel[0:2].copy()
@@ -525,7 +539,7 @@ class RobotModel:
     def _next_push(self, rng):
         """Time of the next random push (None without an rng, or with
         pushes disabled)."""
-        if rng is None or not PUSHES_ENABLED:
+        if rng is None or not self.pushes_enabled:
             return None
         return self.time + rng.uniform(*PUSH_INTERVAL_RANGE)
 
@@ -570,10 +584,14 @@ class RobotModel:
     def _update_rise(self):
         """Per physics step while folded: count how long the risen conditions
         (body off the floor, both wheels down, high enough, upright) have held
-        continuously; risen once that reaches RISE_LIFTOFF_HOLD."""
+        continuously; risen once that reaches RISE_LIFTOFF_HOLD. A wheel is
+        down unless it has been off the ground for STEP_MIN_AIR_TIME, so
+        contact chatter (bouncing under exploration noise) doesn't reset it."""
+        touching = self._wheel_forces >= CONTACT_FORCE_THRESHOLD
+        self._rise_air = np.where(touching, 0.0, self._rise_air + self.dt)
         standing_up = (
             not self._body_floor
-            and bool(np.all(self._wheel_forces >= CONTACT_FORCE_THRESHOLD))
+            and bool(np.all(self._rise_air < STEP_MIN_AIR_TIME - 1e-9))
             and self.data.qpos[2] >= RISE_MIN_HEIGHT_FRAC * self.target_height
             and self.tilt_deg() < RISE_MAX_TILT_DEG
         )
@@ -593,8 +611,10 @@ class RobotModel:
         d = self.data
         floor_contact = self._leg_floor_any or (self._body_floor_any and self.risen)
         rise_timed_out = not self.risen and self.time >= RISE_TIMEOUT - 1e-9
+        fell_over = not self.risen and self.tilt_deg() > RISE_FALL_TILT_DEG
         return bool(
             (CONTACT_TERMINATION and floor_contact)
+            or fell_over
             or (include_timeout and rise_timed_out)
             or (HEIGHT_TERMINATION and d.qpos[2] < FALL_HEIGHT)
             or (TILT_TERMINATION and self.tilt_deg() > MAX_TILT_DEG)
@@ -621,7 +641,8 @@ class RobotModel:
             else:
                 self_contacts += 1  # robot part touching robot part
                 continue
-            if other in self.body_floor_geoms:
+            if other in self.body_floor_geoms or (
+                    not self.risen and other in self.fold_floor_geoms):
                 body_floor = True
             elif other in self.leg_floor_geoms:
                 leg_floor = True
@@ -680,15 +701,15 @@ class RobotModel:
 
     def _new_command(self, rng):
         """Pick the command for the next CMD_RESAMPLE_SECONDS: the fixed
-        command if one is set, a sampled one with an rng, else (0, 0)."""
+        command if one is set, a sampled one with an rng, else 0."""
         if self.fixed_cmd is not None:
             self.cmd = np.asarray(self.fixed_cmd, dtype=np.float64).copy()
         elif rng is not None:
             self.cmd = self.command_sampler.sample(rng)
         else:
-            self.cmd = np.zeros(2)
+            self.cmd = np.zeros(3)
         self.next_cmd_time = self.time + CMD_RESAMPLE_SECONDS
-        self.cmd_log.append((self.time, float(self.cmd[0]), float(self.cmd[1])))
+        self.cmd_log.append((self.time, *map(float, self.cmd)))
 
     def heading_velocity(self):
         """(forward, lateral) base velocity in the heading frame (the world
@@ -705,9 +726,11 @@ class RobotModel:
         return v_fwd, v_lat, wz
 
     def tracking_errors(self):
-        """|v_cmd - v_fwd| and |w_cmd - w_z| for the current command."""
-        v_fwd, _v_lat, wz = self.heading_velocity()
-        return abs(self.cmd[0] - v_fwd), abs(self.cmd[1] - wz)
+        """|v_cmd_xy - v_xy| (heading frame) and |w_cmd - w_z| for the
+        current command."""
+        v_fwd, v_lat, wz = self.heading_velocity()
+        return (math.hypot(self.cmd[0] - v_fwd, self.cmd[1] - v_lat),
+                abs(self.cmd[2] - wz))
 
     # ---- reward --------------------------------------------------------------
 
@@ -742,15 +765,19 @@ class RobotModel:
         d = self.data
         if name in ("lin_vel_tracking", "ang_vel_tracking"):
             v_fwd, v_lat, wz = self.heading_velocity()
-            if name == "lin_vel_tracking":  # heading frame, v_cmd_y = 0
-                err2 = (self.cmd[0] - v_fwd) ** 2 + v_lat ** 2
+            if name == "lin_vel_tracking":  # heading frame
+                err2 = (self.cmd[0] - v_fwd) ** 2 + (self.cmd[1] - v_lat) ** 2
+                mag = math.hypot(self.cmd[0], self.cmd[1])
             else:
-                err2 = (self.cmd[1] - wz) ** 2
-            return math.exp(-TRACKING_SCALE * err2)
+                err2 = (self.cmd[2] - wz) ** 2
+                mag = abs(self.cmd[2])
+            # Kernel width grows with speed (relative tolerance at 10 m/s)
+            sigma2 = 1.0 / TRACKING_SCALE + (TRACKING_REL * mag) ** 2
+            return math.exp(-err2 / sigma2)
         if name == "survival":
             return 1.0
         if name == "rise_progress":
-            return max(0.0, float(d.qpos[2]) - self._h_prev) / self.target_height
+            return (float(d.qpos[2]) - self._h_prev) / self.target_height
         if name == "rise_bonus":
             return 1.0 if self._just_risen else 0.0
         if name == "z_vel":
@@ -832,7 +859,8 @@ class PolicyNetwork(nn.Module):
     # std ~= 0.61 (x LEG_ACTION_SCALE: ~0.3 rad on hip pitch / knee). In a
     # 60-iteration check this reached 20 s stand episodes; -1.2 (0.30) was
     # still at ~1.9 s.
-    INIT_LOG_STD = -0.5
+    INIT_LOG_STD = -1.2   # std 0.3: the wide leg action ranges make larger noise violent
+    MAX_STD = 0.5
 
     def __init__(self):
         super().__init__()
@@ -847,7 +875,12 @@ class PolicyNetwork(nn.Module):
         return self.mu(x)
 
     def _dist(self, obs):
-        return torch.distributions.Normal(self.forward(obs), torch.exp(self.log_std))
+        return torch.distributions.Normal(self.forward(obs), self.std())
+
+    def std(self):
+        """Action std, capped at MAX_STD: with flat rewards the entropy bonus
+        otherwise grows it without bound (to 1.7 in 1000 iterations)."""
+        return torch.exp(self.log_std.clamp(max=math.log(self.MAX_STD)))
 
     @torch.no_grad()
     def act(self, obs):
