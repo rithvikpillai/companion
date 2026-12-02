@@ -34,7 +34,10 @@ from globals import (
     CMD_W_MAX_LIMIT,
     CMD_W_MAX_START,
     CLIP_EPS,
+    STD_SCHEDULE,
+    TARGET_KL,
     ENTROPY_COEF,
+    REWARD_CURRICULUM,
     REWARD_WEIGHTS,
     SYMMETRY_COEF,
     EPISODE_SECONDS,
@@ -384,9 +387,10 @@ class CommandCurriculum:
     CMD_STAGE_STREAK passes in a row move on to the next stage.
     """
 
-    def __init__(self, sampler, stage=0, robots=(), rise=None, push=None):
+    def __init__(self, sampler, stage=0, robots=(), rise=None, push=None, eval_robots=()):
         self.sampler = sampler
         self.robots = list(robots)
+        self.eval_robots = list(eval_robots)   # get the reward scales only
         self.rise = rise
         self.push = push
         self.set_stage(stage)
@@ -449,6 +453,10 @@ class CommandCurriculum:
         for r in self.robots:
             r.reset_pose_probs = dict(self.spec.get("poses", {"stand": 1.0}))
             r.pushes_enabled = bool(self.spec.get("pushes", False))
+        frac = stage / max(1, len(CMD_STAGES) - 1)
+        scale = {name: lo + frac * (hi - lo) for name, (lo, hi) in REWARD_CURRICULUM.items()}
+        for r in self.robots + self.eval_robots:
+            r.reward_scale = dict(scale)
         if self.push is not None:
             self.push.enabled = bool(self.spec.get("pushes", False))
             self.push.hard_allowed = bool(self.spec.get("hard_starts", False))
@@ -590,6 +598,8 @@ def ppo_update(batch, agent):
 
     n = T * N
     policy_loss = value_loss = torch.tensor(0.0)
+    policy.project_std()       # e.g. a checkpoint saved above the cap
+    policy_done = False        # set once the policy has moved TARGET_KL
     for _epoch in range(EPOCHS):
         perm = torch.randperm(n, device=device)
         for start in range(0, n, MINIBATCH):
@@ -597,20 +607,13 @@ def ppo_update(batch, agent):
             obs_b, adv_b, ret_b = obs[idx], advantages[idx], returns[idx]
 
             # Policy: clipped surrogate + entropy bonus
-            log_probs, entropies = policy.evaluate(obs_b, raw_actions[idx])
-            entropy = entropies.mean()
-            ratio = torch.exp(log_probs - log_probs_old[idx])
-            surr1 = ratio * adv_b
-            surr2 = torch.clamp(ratio, 1.0 - CLIP_EPS, 1.0 + CLIP_EPS) * adv_b
-            # Symmetry: the mean action for the mirrored state should be the
-            # mirrored mean action (tanh is odd, so pre-tanh means suffice).
-            sym_loss = F.mse_loss(policy(obs_mirror[idx]), mirror_action(policy(obs_b)))
-            policy_loss = (-torch.min(surr1, surr2).mean() - ENTROPY_COEF * entropy
-                           + SYMMETRY_COEF * sym_loss)
-            agent.policy_opt.zero_grad()
-            policy_loss.backward()
-            torch.nn.utils.clip_grad_norm_(policy.parameters(), MAX_GRAD_NORM)
-            agent.policy_opt.step()
+            if not policy_done:
+                policy_loss = _policy_step(agent, obs_b, obs_mirror[idx], raw_actions[idx],
+                                           log_probs_old[idx], adv_b)
+                with torch.no_grad():   # approx KL(old || new) on this minibatch
+                    log_ratio = policy.evaluate(obs_b, raw_actions[idx])[0] - log_probs_old[idx]
+                    kl = float(((log_ratio.exp() - 1.0) - log_ratio).mean())
+                policy_done = kl > TARGET_KL
 
             # Value: plain MSE to the GAE returns. (PPO-style value clipping
             # with CLIP_EPS=0.2 is far too tight for unnormalized returns.)
@@ -621,6 +624,28 @@ def ppo_update(batch, agent):
             agent.value_opt.step()
 
     return UpdateStats(policy_loss.item(), value_loss.item(), explained_var)
+
+
+def _policy_step(agent, obs_b, obs_mirror_b, raw_b, log_probs_old_b, adv_b):
+    """One policy minibatch step: clipped surrogate, entropy bonus and the
+    mirror-symmetry loss. Returns the loss."""
+    policy = agent.policy
+    log_probs, entropies = policy.evaluate(obs_b, raw_b)
+    entropy = entropies.mean()
+    ratio = torch.exp(log_probs - log_probs_old_b)
+    surr1 = ratio * adv_b
+    surr2 = torch.clamp(ratio, 1.0 - CLIP_EPS, 1.0 + CLIP_EPS) * adv_b
+    # Symmetry: the mean action for the mirrored state should be the
+    # mirrored mean action (tanh is odd, so pre-tanh means suffice).
+    sym_loss = F.mse_loss(policy(obs_mirror_b), mirror_action(policy(obs_b)))
+    policy_loss = (-torch.min(surr1, surr2).mean() - ENTROPY_COEF * entropy
+                   + SYMMETRY_COEF * sym_loss)
+    agent.policy_opt.zero_grad()
+    policy_loss.backward()
+    torch.nn.utils.clip_grad_norm_(policy.parameters(), MAX_GRAD_NORM)
+    agent.policy_opt.step()
+    policy.project_std()
+    return policy_loss
 
 
 # ---------------------------------------------------------------------------
@@ -700,10 +725,12 @@ def scenario_passed(sc, ep):
     return True
 
 
-def run_eval_batch(robots, agent, specs):
+def run_eval_batch(robots, agent, specs, noisy=False):
     """Run every spec on its own robot, all in lockstep with one batched,
     deterministic policy call per step (mean action, no observation noise,
-    frozen normalization). Returns EpisodeStats in spec order."""
+    frozen normalization). Returns EpisodeStats in spec order. noisy=True
+    runs the policy as in training instead (sampled actions, observation
+    noise), to compare."""
     policy, norm = agent.policy, agent.norm
     states = []
     for robot, (sc, seed, cmd, push) in zip(robots, specs):
@@ -720,7 +747,13 @@ def run_eval_batch(robots, agent, specs):
     active = list(range(len(specs)))
     while active:
         obs = np.stack([robots[i].observe(states[i]["prev"]) for i in active])
-        actions = policy.act(torch.from_numpy(norm.normalize(obs)).float()).numpy()
+        if noisy:
+            obs = np.stack([robots[i].add_observation_noise(o, states[i]["rng"])
+                            for i, o in zip(active, obs)])
+            with torch.no_grad():
+                actions = policy.sample(torch.from_numpy(norm.normalize(obs)).float())[0].numpy()
+        else:
+            actions = policy.act(torch.from_numpy(norm.normalize(obs)).float()).numpy()
         still = []
         for k, i in enumerate(active):
             robot, st, a = robots[i], states[i], actions[k]
@@ -771,14 +804,14 @@ def run_eval_batch(robots, agent, specs):
     return episodes
 
 
-def evaluate(robots, agent, sampler, pushes, names=None):
+def evaluate(robots, agent, sampler, pushes, names=None, noisy=False):
     """Run the evaluation scenarios (all, or only those in `names`).
     `robots` must hold at least len(EVAL_SCENARIOS) * len(EVAL_SEEDS)
     RobotModels."""
     specs = scenario_specs(sampler, pushes, names)
     if not specs:
         raise ValueError(f"no evaluation scenarios match {names}")
-    episodes = run_eval_batch(robots[:len(specs)], agent, specs)
+    episodes = run_eval_batch(robots[:len(specs)], agent, specs, noisy=noisy)
 
     scenarios = {}
     for ep in episodes:
@@ -997,7 +1030,8 @@ def _train_loop(collector, agent, logger, max_iters):
     push_curriculum = PushCurriculum(pushes, collector.robots)
     rise_curriculum = RiseCurriculum(collector.robots)
     curriculum = CommandCurriculum(sampler, robots=collector.robots,
-                                   rise=rise_curriculum, push=push_curriculum)
+                                   rise=rise_curriculum, push=push_curriculum,
+                                   eval_robots=eval_robots)
     saved = agent.metadata.get("curriculum")
     if saved:  # resuming: continue the curriculum where it was
         curriculum.restore(saved)
@@ -1018,7 +1052,9 @@ def _train_loop(collector, agent, logger, max_iters):
     def extra():
         return {"curriculum": curriculum.state()}
 
+    std_start, std_end, std_iters = STD_SCHEDULE
     for it in range(max_iters):
+        agent.policy.set_std(std_start + (std_end - std_start) * min(1.0, it / std_iters))
         batch = collector.collect()
         if batch is None:
             logger.log(f"viewer closed at iteration {it}")
@@ -1046,6 +1082,15 @@ def _train_loop(collector, agent, logger, max_iters):
             tracker.record(it, result, best_return, finished)
             logger.log(f"  critic   explained variance {stats.explained_var:+.2f}   "
                        f"policy std {agent.policy.std().mean():.3f}")
+            # The same scenarios with the training-time policy (sampled actions,
+            # observation noise): a gap to the eval above means the policy
+            # relies on the exploration noise.
+            noisy = evaluate(eval_robots, agent, sampler, pushes,
+                             names=curriculum.scenarios, noisy=True)
+            logger.log(f"  noisy    survived {noisy.mean_survived:5.2f}s (eval "
+                       f"{result.mean_survived:5.2f}s)   " + "   ".join(
+                           f"{name} {sc['passed']}/{sc['total']}"
+                           for name, sc in noisy.scenarios.items()))
 
             # Curricula: the command stage advances or its range widens when
             # the stage's scenarios pass; pushes strengthen with push survival.

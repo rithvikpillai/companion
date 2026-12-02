@@ -47,8 +47,8 @@ RISE_FALL_TILT_DEG = 60.0      # tipping past this before rising is a crash (the
                                # fold rests on its knees at ~33 deg)
 
 # Reset noise applied to training episodes
-TRAIN_JOINT_NOISE = 0.03     # uniform +/- on leg joint angles (rad)
-TRAIN_VEL_NOISE = 0.05       # gaussian std on all qvel
+TRAIN_JOINT_NOISE = 0.05     # uniform +/- on leg joint angles (rad); = eval, so the
+TRAIN_VEL_NOISE = 0.2        # gaussian std on all qvel     ... policy trains on what it's judged on
 
 # Reset noise applied to evaluation episodes
 EVAL_JOINT_NOISE = 0.05
@@ -151,7 +151,7 @@ CMD_STEPS = {"v": 0.5, "vy": 0.25, "w": 0.25}   # range change per evaluation
 # aren't forgotten.
 _KEEP_RISING = {"mid": 0.2, "stand": 0.8}
 CMD_STAGES = [
-    {"name": "rise", "grow": "rise", "poses": {"mid": 0.8, "stand": 0.2},
+    {"name": "rise", "grow": "rise", "poses": {"mid": 0.6, "stand": 0.4},
      "types": {"stand": 1.0},
      "scenarios": ("rise", "stand")},
     {"name": "stand", "grow": None, "poses": {"mid": 0.3, "stand": 0.7},
@@ -226,7 +226,10 @@ REWARD_WEIGHTS = {
     "orientation":     -20.0,     # g_x^2 + g_y^2 of projected gravity (-6 let it stand
                                   # 6-8 deg tilted, failing the stand scenario)
     "base_height":     -10.0,     # |h_target - h|
-    "joint_acc":         0,       # sum qdd^2 over leg + wheel joints (was -2.5e-7)
+    "joint_acc":        -5e-5,    # min(sum qdd^2 over leg joints, JOINT_ACC_CAP), once
+                                  # risen; ramped by REWARD_CURRICULUM (the standing
+                                  # hip yaw swing is ~1e4, so -0.1/s at first, -0.5/s
+                                  # at the end)
     "action_rate":      -0.1,     # |a_t - a_{t-1}|^2 (-0.01 let knee targets jitter,
                                   # bouncing the wheels off the floor)
     "joint_torque":     -2.5e-5,  # sum tau^2 (N m), legs + wheels
@@ -252,7 +255,14 @@ REWARD_WEIGHTS = {
 REWARD_PHASES = {
     "collision": "risen",
     "rise_progress": "rising",
+    "joint_acc": "risen",        # rising from the fold is explosive by nature
 }
+# Terms whose weight grows with the curriculum: (scale at the first stage,
+# scale at the last), linear in the stage index. joint_acc starts low so hip
+# yaw can still help balance early on, and damps that motion by the end.
+REWARD_CURRICULUM = {"joint_acc": (0.2, 1.0)}
+JOINT_ACC_CAP = 3e4              # per-step cap on the joint_acc term: impacts (falls,
+                                 # pushes) spike it far above any steady motion
 TRACKING_SCALE = 16.0            # tracking kernel exp(-TRACKING_SCALE * err^2), i.e. a
                                  # 0.25 m/s (rad/s) width. At 4.0 a 0.15 m/s error still
                                  # earned 91% of the reward, against a 0.1 pass limit.
@@ -266,9 +276,15 @@ TRACKING_REL = 0.05              # ... widened at speed: sigma^2 = 1/TRACKING_SC
 GAMMA = 0.99
 LAMBDA = 0.95
 CLIP_EPS = 0.2
-POLICY_LR = 5e-4
+# Action std follows a fixed schedule (not learned): linear from the first to
+# the second value over the third (iterations of this run), then held. Learned,
+# PPO pushed it to its cap and the policy learned to balance only with noise.
+STD_SCHEDULE = (0.25, 0.05, 500)
+TARGET_KL = 0.02             # stop an update's policy epochs once the policy moved this far
+POLICY_LR = 2e-4             # 5e-4 swung the policy between standing and falling
 VALUE_LR = 0.001
-ENTROPY_COEF = 0.01
+ENTROPY_COEF = 0.0           # nothing in the reward pushes the std down, so any
+                             # bonus held it at the cap (MAX_STD bounds exploration)
 SYMMETRY_COEF = 0.5          # weight of the left-right mirror loss on the policy mean
 EPOCHS = 5
 MINIBATCH = 1024

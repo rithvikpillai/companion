@@ -29,6 +29,7 @@ from globals import (
     HEIGHT_TERMINATION,
     LEG_ACTION_SCALE,
     FOLD_FLOOR_BODIES,
+    JOINT_ACC_CAP,
     LEG_FLOOR_BODIES,
     LEG_JOINTS,
     LEG_KD,
@@ -306,6 +307,7 @@ class RobotModel:
         self.hard_starts = False      # tilted starts, HARD_START_POSE_PROBS (curriculum)
         self.reset_pose_probs = {"stand": 1.0}  # training reset mix (curriculum)
         self.pushes_enabled = False   # random pushes once risen (curriculum)
+        self.reward_scale = {}        # term -> weight multiplier (curriculum)
         self.rise_depth = RISE_DEPTH_START  # how deep mid starts go (curriculum)
 
         # Stepping metrics (since risen)
@@ -790,8 +792,8 @@ class RobotModel:
         if name == "base_height":
             return abs(self.target_height - float(d.qpos[2]))
         if name == "joint_acc":
-            return (np.sum(d.qacc[self.leg_dof] ** 2)
-                    + np.sum(d.qacc[self.wheel_dof] ** 2))
+            # Legs only: the wheels must accelerate hard to balance and drive
+            return min(float(np.sum(d.qacc[self.leg_dof] ** 2)), JOINT_ACC_CAP)
         if name == "action_rate":
             return np.sum((action - prev_action) ** 2)
         if name == "joint_torque":
@@ -829,6 +831,7 @@ class RobotModel:
         for name, weight in REWARD_WEIGHTS.items():
             if weight == 0.0 or not self._term_active(name):
                 continue
+            weight *= self.reward_scale.get(name, 1.0)
             value = weight * self._reward_term(name, action, prev_action)
             if name in STEP_FREE_TERMS:
                 events += value
@@ -860,14 +863,16 @@ class PolicyNetwork(nn.Module):
     # 60-iteration check this reached 20 s stand episodes; -1.2 (0.30) was
     # still at ~1.9 s.
     INIT_LOG_STD = -1.2   # std 0.3: the wide leg action ranges make larger noise violent
-    MAX_STD = 0.5
+    MAX_STD = 0.25        # at 0.5 the policy learned to balance only with that noise
 
     def __init__(self):
         super().__init__()
         self.fc1 = nn.Linear(OBS_DIM, 64)
         self.fc2 = nn.Linear(64, 64)
         self.mu = nn.Linear(64, ACTION_DIM)
-        self.log_std = nn.Parameter(torch.full((ACTION_DIM,), self.INIT_LOG_STD))
+        # Not trained: set each iteration from globals.STD_SCHEDULE (set_std)
+        self.log_std = nn.Parameter(torch.full((ACTION_DIM,), self.INIT_LOG_STD),
+                                    requires_grad=False)
 
     def forward(self, obs):
         x = torch.tanh(self.fc1(obs))
@@ -881,6 +886,18 @@ class PolicyNetwork(nn.Module):
         """Action std, capped at MAX_STD: with flat rewards the entropy bonus
         otherwise grows it without bound (to 1.7 in 1000 iterations)."""
         return torch.exp(self.log_std.clamp(max=math.log(self.MAX_STD)))
+
+    @torch.no_grad()
+    def set_std(self, std):
+        """Set the action std (all actions), capped at MAX_STD."""
+        self.log_std.fill_(math.log(min(std, self.MAX_STD)))
+
+    @torch.no_grad()
+    def project_std(self):
+        """Clamp the parameter itself to the cap (after each optimizer step).
+        Clamping only in std() would zero its gradient above the cap and
+        freeze the std there."""
+        self.log_std.clamp_(max=math.log(self.MAX_STD))
 
     @torch.no_grad()
     def act(self, obs):
