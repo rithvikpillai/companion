@@ -101,7 +101,7 @@ Everything that differs between policies is one entry of `POLICIES` in [globals.
 | `scenarios` (§11) | rise | stand, drive, strafe, turn, drive_turn, omni |
 | `episode_seconds` | 10 | 20 |
 | `leg_action_scale` (hip pitch, roll, yaw, knee) | (1.1, 0.1, **0.3**, 1.8) | (1.1, 0.1, 1.65, 1.8) |
-| `reward_weights` (overrides, §7) | `stand_pose` −5, `handoff_bonus` +10 | `stand_pose` −2 |
+| `reward_weights` (overrides, §7) | `stand_pose` +4, `handoff_bonus` +10 | `stand_pose` +1.5 |
 | `reward_curriculum` | `joint_acc` 0.2 → 0.36 | `joint_acc` 0.36 → 1.0 |
 | `eval_seeds` | 42 – 47 (6) | 42 – 44 (3) |
 
@@ -132,7 +132,7 @@ The joint tolerances are what make this a *transition point* and not just "stand
 
 ### 3.3 How each side honours it
 
-- **rise-stand** must reach it. Its evaluation scenario requires reaching it within 5 s of the fold start (§11). The `stand_pose` reward pulls the stance toward `STAND_POSE` (it is 1 at the edge of the joint tolerances). `handoff_bonus` pays +10 once when a rise first reaches it. Training episodes continue after it, so the robot learns to stay there.
+- **rise-stand** must reach it. Its evaluation scenario requires reaching it within 5 s of the fold start (§11). The `stand_pose` reward pulls the stance toward `STAND_POSE` (1 there, 0.78 at the edge of the joint tolerances). `handoff_bonus` pays +10 once when a rise first reaches it. Training episodes continue after it, so the robot learns to stay there.
 - **stand-drive-turn** must handle any state in it. Every training and evaluation episode starts from a **handoff start** (§9.2): a state sampled uniformly within each limit above. It also keeps a light `stand_pose` term on a zero command, which brings the stance back toward the transition when it stops (useful for a later policy that would start from standing again).
 
 ### 3.4 The handoff (`chain.PolicyChain`)
@@ -389,7 +389,7 @@ Tracking kernel: $\exp(-e^2/\sigma^2)$ with $\sigma^2 = 1/16 + (0.05\,\lvert\tex
 | `rise_progress` (step-free) | height gained this step, counted only up to the target height and at most 0.2 m/s, ÷ target height | rising | +20.0 | (never rising) |
 | `rise_bonus` (step-free) | 1 on the step the robot first counts as risen | always (fires once) | +10.0 | (never rising) |
 | `handoff_bonus` (step-free) | 1 on the step a rise first reaches the stand transition (§3.2); not for standing starts | always (fires once) | **+10.0** | 0 |
-| `stand_pose` | mean over leg joints of $((q - q^{\text{stand}}) / \text{tol})^2$, 1 at the edge of the transition's joint tolerances | stand_cmd | **−5.0** | **−2.0** |
+| `stand_pose` | $\exp(-e^2/4)$, $e^2$ = mean over leg joints of $((q - q^{\text{stand}}) / \text{tol})^2$: 1 at the stand pose, 0.78 at the transition's joint tolerances, 0.1 at three times them (`STAND_POSE_KERNEL`) | stand_cmd | **+4.0** | **+1.5** |
 | `z_vel` | $v_z^2$ | always | −0.5 | −0.5 |
 | `ang_vel_xy` | $\omega_x^2 + \omega_y^2$ | always | −0.06 | −0.06 |
 | `orientation` | $g_x^2 + g_y^2$ (projected gravity) | always | −20 | −20 |
@@ -409,6 +409,7 @@ Phases (`REWARD_PHASES`): **always**; **risen** (after rising); **rising** (befo
 Some design notes:
 - Tracking is paid while rising too. The command is 0 then, so it rewards staying upright and still.
 - `orientation` is light (−20) because driving needs some lean. The extra `stand_upright` term makes it −80 on a zero command; −20 alone let the robot stand 7–10° tilted.
+- `stand_pose` is a bounded **reward**, not a penalty. As $-5e^2$ it reached −40/s in the first rise-stand runs, more than all the positive terms together, so the ≥ 0 clip zeroed every step once risen. Standing still was then worth nothing and the robot drove off at 5–9 m/s; and since sitting folded still paid about 13/s, it later learned to stay folded until the rise timeout. Under the clip, no penalty should be able to outweigh the positive terms (about 16.5/s).
 - `stand_pose` is lighter in stand-drive-turn so it doesn't fight balancing; it is only active on a zero command, so driving and strafing can use the full hip yaw.
 - Nothing penalizes lifting a wheel, so stepping can emerge if it helps. Evaluation counts stepping events (§11).
 
@@ -611,8 +612,8 @@ Each evaluation prints a block like this (rise-stand):
   train    410 episodes, mean length  6.40s
   scenarios  rise 6/6 (+0.0, +0.0, +0.0)
   recent   10.0s @ (+0.00, +0.00, +0.00)   ...
-  reward/s + lin_vel_tracking +6.586  ...  handoff_bonus +1.000  positive_clip +0.007
-           - z_vel -0.001  ...  stand_pose -0.210
+  reward/s + lin_vel_tracking +6.586  ...  stand_pose +3.120  handoff_bonus +1.000  positive_clip +0.007
+           - z_vel -0.001  ...  stand_still -0.013
   critic   explained variance +0.97   policy std 0.262
   noisy    survived 10.00s (eval 10.00s)   rise 4/6
   curriculum advanced to stage hold: stage 2/2 hold
@@ -681,7 +682,7 @@ Checkpoints are written to a temporary file and swapped in, so `play.py` never r
 
 | Policy | Runs | Outcome |
 |---|---|---|
-| rise-stand | first run started December 3 (`weights/rise-stand/`) | in progress |
+| rise-stand | `run_dec3_2.30pm`, `run_dec3_3.03pm`, with `stand_pose` as a penalty | Rose from the full fold in about 1.4 s by iteration 140, then drove off at 5–9 m/s; by iteration 200 it stayed folded until the rise timeout. Cause: the unbounded `stand_pose` penalty swamped the ≥ 0 clip (§7.2). Now a bounded reward; not retrained yet |
 | stand-drive-turn | — | not trained yet; planned warm start from rise-stand |
 
 **Throughput:** about 6–12× real time on the CPU with 32 environments. Rising episodes are short early in training (under 1 s while the policy still falls), which costs resets. Running two trainings at once roughly halves each one's speed.

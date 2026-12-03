@@ -162,13 +162,21 @@ def test_handoff_bonus_fires_once_and_only_after_a_rise(standing):
     assert terms.get("handoff_bonus", 0.0) == 0.0    # once
 
 
-def test_stand_pose_term_is_one_at_the_transition_edge(standing):
+def test_stand_pose_term_is_a_bounded_reward(standing):
     import mujoco as mj
+    from globals import STAND_POSE_KERNEL
     zero = np.zeros(ACTION_DIM)
-    assert standing._reward_term("stand_pose", zero, zero) == pytest.approx(0.0, abs=1e-12)
-    standing.data.qpos[standing.leg_qpos] = standing.poses["stand"] + TOL
-    mj.mj_forward(standing.model, standing.data)
     assert standing._reward_term("stand_pose", zero, zero) == pytest.approx(1.0)
+    values = []
+    for k in (1.0, 2.0, 3.0, 10.0):      # k x the transition's joint tolerances
+        standing.data.qpos[standing.leg_qpos] = standing.poses["stand"] + k * TOL
+        mj.mj_forward(standing.model, standing.data)
+        values.append(standing._reward_term("stand_pose", zero, zero))
+    assert values[0] == pytest.approx(math.exp(-1.0 / STAND_POSE_KERNEL))
+    assert values == sorted(values, reverse=True) and 0.0 <= values[-1] < 1e-6
+    # Positive in every policy, so it can never swamp the >= 0 clip of the rate terms
+    for name in POLICIES:
+        assert policy_spec(name)["reward_weights"]["stand_pose"] > 0
 
 
 def test_apply_action_tracks_the_transition(standing):

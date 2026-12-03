@@ -262,9 +262,15 @@ REWARD_WEIGHTS = {
                                   # if the episode ends before rising (jumping up and
                                   # tipping over at the top used to keep it)
     "rise_bonus":       10.0,     # 1 on the step the robot first counts as risen
-    "stand_pose":        0.0,     # mean over leg joints of ((q - q_stand) / TRANSITION_JOINT_TOL)^2
-                                  # with a zero command: 1 at the transition's edge. Pulls
-                                  # the stance into the stand transition (set per policy)
+    "stand_pose":        0.0,     # exp(-e^2 / STAND_POSE_KERNEL), e^2 = mean over leg joints of
+                                  # ((q - q_stand) / TRANSITION_JOINT_TOL)^2, with a zero
+                                  # command: pulls the stance into the stand transition (set
+                                  # per policy). A bounded reward, not a penalty: as an
+                                  # unbounded penalty (-5 e^2) it reached -40/s, more than all
+                                  # the positive terms, so the >= 0 clip zeroed every step once
+                                  # risen. Standing still was then worth nothing (the robot
+                                  # drove off at 5-9 m/s), and staying folded paid more than
+                                  # rising (it learned to sit until the rise timeout).
     "handoff_bonus":     0.0,     # 1 on the step the robot first reaches the stand
                                   # transition after rising from a fold / mid start
 }
@@ -295,6 +301,8 @@ JOINT_ACC_CAP = 3e4              # per-step cap on the joint_acc term: impacts (
 TRACKING_SCALE = 16.0            # tracking kernel exp(-TRACKING_SCALE * err^2), i.e. a
                                  # 0.25 m/s (rad/s) width. At 4.0 a 0.15 m/s error still
                                  # earned 91% of the reward, against a 0.1 pass limit.
+STAND_POSE_KERNEL = 4.0          # stand_pose: 0.78 at the transition's joint tolerances,
+                                 # 0.37 at twice them, 0.1 at three times (still a pull)
 TRACKING_COARSE = 1.0            # m/s (rad/s): width of the coarse tracking kernels
 TRACKING_REL = 0.05              # ... widened at speed: sigma^2 = 1/TRACKING_SCALE
                                  # + (TRACKING_REL * |cmd|)^2
@@ -485,7 +493,7 @@ POLICIES = {
         # Hip yaw only +-0.3 rad: rising and standing don't steer, and the full
         # +-1.65 made exploration swing the wheels by ~0.5 rad
         "leg_action_scale": (1.1, 0.1, 0.3, 1.8),
-        "reward_weights": {"stand_pose": -5.0, "handoff_bonus": 10.0},
+        "reward_weights": {"stand_pose": 4.0, "handoff_bonus": 10.0},
         "reward_curriculum": {"joint_acc": (0.2, 0.36)},
         "eval_seeds": (42, 43, 44, 45, 46, 47),   # one cheap scenario: more seeds
     },
@@ -509,7 +517,7 @@ POLICIES = {
         "leg_action_scale": LEG_ACTION_SCALE,
         # stand_pose lighter than in rise-stand: with a zero command it brings
         # the stance back toward the transition without fighting the balance
-        "reward_weights": {"stand_pose": -2.0},
+        "reward_weights": {"stand_pose": 1.5},
         "reward_curriculum": {"joint_acc": (0.36, 1.0)},
         "eval_seeds": EVAL_SEEDS,
     },

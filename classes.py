@@ -69,6 +69,7 @@ from globals import (
     ROLLING_FRICTION_RATIO,
     SCENE_PATH,
     STAND_POSE,
+    STAND_POSE_KERNEL,
     STD_SCHEDULE,
     STEP_FREE_TERMS,
     STAND_TILT_MAX_DEG,
@@ -1005,7 +1006,7 @@ class RobotModel:
             return 1.0 if self._just_transitioned and self.rise_time is not None else 0.0
         if name == "stand_pose":
             err = (d.qpos[self.leg_qpos] - self.poses["stand"]) / self.transition_tol
-            return float(np.mean(err ** 2))
+            return math.exp(-float(np.mean(err ** 2)) / STAND_POSE_KERNEL)
         if name == "z_vel":
             return d.qvel[2] ** 2
         if name == "ang_vel_xy":  # free joint: body-frame angular velocity
