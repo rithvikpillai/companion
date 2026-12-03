@@ -131,9 +131,13 @@ def test_stand_pose_rests_on_wheels_only(robot):
             assert gap > 0.05, f"{name} is too close to the floor when standing"
 
 
-def test_action_is_a_residual_around_the_stand_pose(robot):
-    from globals import LEG_ACTION_SCALE
-    stand, scale = robot.poses["stand"], np.tile(LEG_ACTION_SCALE, 2)
+@pytest.mark.parametrize("policy", ["rise-stand", "stand-drive-turn"])
+def test_action_is_a_residual_around_the_stand_pose(robot, policy):
+    from classes import policy_spec
+    robot.use_policy(policy)
+    stand = robot.poses["stand"]
+    scale = np.tile(policy_spec(policy)["leg_action_scale"], 2)
+    np.testing.assert_allclose(robot.action_scale, scale)
     for a in (-1.0, -0.3, 0.0, 0.5, 1.0):
         np.testing.assert_allclose(robot.leg_targets(np.full(N_LEG, a)),
                                    np.clip(stand + a * scale, -robot.q_half, robot.q_half))
@@ -142,9 +146,13 @@ def test_action_is_a_residual_around_the_stand_pose(robot):
                                robot.leg_targets(np.ones(N_LEG)))  # clipped to [-1, 1]
     q = stand + 0.4 * scale
     np.testing.assert_allclose(robot.leg_targets(robot.leg_action_for_pose(q)), q)
-    # The fold is within reach, so the policy can rise from it
+    # The fold is within reach of both, so either can hold or leave it
     fold = robot.poses["fold"]
     np.testing.assert_allclose(robot.leg_targets(robot.leg_action_for_pose(fold)), fold)
+    # Every pose of the stand transition is within reach
+    from globals import TRANSITION_JOINT_TOL
+    edge = stand + np.tile(TRANSITION_JOINT_TOL, 2)
+    np.testing.assert_allclose(robot.leg_targets(robot.leg_action_for_pose(edge)), edge)
 
 
 def test_randomized_resets_start_just_above_floor(robot):
@@ -157,6 +165,9 @@ def test_randomized_resets_start_just_above_floor(robot):
         poses.add(robot.reset_pose)
         assert robot._lowest_point() == pytest.approx(START_CLEARANCE, abs=1e-6)
         assert robot.risen == (robot.reset_pose == "stand")
+        # prev_action at reset: the action whose leg targets hold the start pose
+        np.testing.assert_allclose(robot.leg_targets(robot.start_action[:N_LEG]),
+                                   robot.data.qpos[robot.leg_qpos], atol=1e-9)
     assert poses == set(robot.reset_pose_probs)
 
 

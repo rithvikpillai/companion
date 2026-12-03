@@ -1,8 +1,15 @@
-"""PPO training for the wheeled biped: rise from the fold, stand, drive.
+"""PPO training for one policy of the wheeled biped (globals.POLICIES).
 
-  python train.py [--iters N] [--load CKPT] [--seed S]   train headless
-  python train.py --view_train [--iters N] [--load CKPT]  train with live viewer
-  python train.py --view_result --load CKPT [--pose P]    replay a policy (P = fold|stand)
+  python train.py --policy P [--iters N] [--seed S]        train headless
+  python train.py --policy P --load CKPT                   resume a run of policy P
+  python train.py --policy P --init CKPT                   warm start P from another
+                                                           policy's weights
+  python train.py --policy P --view_train ...              train with live viewer
+  python train.py --view_result --load CKPT [--pose X]     replay a checkpoint
+                                                           (X = fold|stand|handoff)
+
+Policies: rise-stand (fold -> stand transition), stand-drive-turn (stand
+transition -> follow (vx, vy, w)). Runs go to weights/<policy>/run_<time>/.
 """
 import argparse
 import contextlib
@@ -20,12 +27,11 @@ import torch
 import torch.nn.functional as F
 
 from classes import (CommandSampler, PolicyNetwork, PushSchedule, RobotModel,
-                     RunningNorm, ValueNetwork, mirror_action, mirror_obs)
-from functions import RunLogger, load_checkpoint, save_checkpoint
+                     RunningNorm, ValueNetwork, mirror_action, mirror_obs, policy_spec)
+from functions import RunLogger, checkpoint_policy, load_checkpoint, save_checkpoint
 from globals import (
     ACTION_DIM,
     CMD_NARROW_AFTER,
-    CMD_STAGES,
     CMD_STAGE_STREAK,
     CMD_STEPS,
     CMD_V_MAX_LIMIT,
@@ -38,15 +44,10 @@ from globals import (
     STD_SCHEDULE,
     TARGET_KL,
     ENTROPY_COEF,
-    REWARD_CURRICULUM,
-    REWARD_WEIGHTS,
     SYMMETRY_COEF,
-    EPISODE_SECONDS,
     EPOCHS,
     EVAL_EVERY,
     EVAL_JOINT_NOISE,
-    EVAL_SCENARIOS,
-    EVAL_SEEDS,
     EVAL_V_ERR_REL,
     EVAL_VEL_NOISE,
     RISE_DEPTH_FAIL_RATE,
@@ -63,6 +64,7 @@ from globals import (
     OBS_CLIP,
     OBS_DIM,
     POLICY_LR,
+    POLICY_ORDER,
     PUSH_CURRICULUM_STEP,
     PUSH_FAIL_RATE,
     PUSH_MAX_FLOOR,
@@ -107,6 +109,7 @@ class FinishedEpisode:
     seconds: float
     rise_time: Optional[float]
     cmds: list = field(default_factory=list)  # (time, vx, vy, w) of each command
+    transition_time: Optional[float] = None   # s until the stand transition held
 
 
 @dataclass
@@ -120,6 +123,7 @@ class EpisodeStats:
     reward_terms: dict = field(default_factory=dict)  # summed weighted terms
     pose: str = "stand"       # reset pose
     rise_time: Optional[float] = None  # s until risen (fold resets that rose)
+    transition_time: Optional[float] = None  # s until the stand transition held
     mean_v_err: float = float("nan")   # mean |v_cmd_xy - v_xy| while risen
     mean_w_err: float = float("nan")   # mean |w_cmd - w_z| while risen
     step_events: int = 0               # wheel lift-offs >= STEP_MIN_AIR_TIME
@@ -142,35 +146,55 @@ class Agent:
     value_opt: torch.optim.Optimizer
     norm: RunningNorm
     metadata: dict = field(default_factory=dict)  # from the loaded checkpoint, if any
+    policy_name: str = POLICY_ORDER[0]            # which globals.POLICIES entry
 
     @classmethod
-    def create(cls, checkpoint_path=None):
-        """Fresh networks, or resume from a checkpoint. Old checkpoints only
-        hold the policy + norm; newer ones also restore critic and optimizers."""
+    def create(cls, policy_name=POLICY_ORDER[0], checkpoint_path=None, init_path=None):
+        """Fresh networks for policy `policy_name`; or resume a run of it
+        from checkpoint_path (networks, optimizers, normalizer, curriculum);
+        or warm start from init_path, a checkpoint of any policy (networks
+        and normalizer only: fresh optimizers and curriculum; the leg action
+        head is rescaled if the action scales differ)."""
+        if checkpoint_path is not None and init_path is not None:
+            raise ValueError("pass a checkpoint to resume or one to warm start from, not both")
+        policy_spec(policy_name)   # validates the name
         value_net = ValueNetwork().to(device)
-        extras = {}
+        extras, keys = {}, ("value", "policy_opt", "value_opt")
         if checkpoint_path is not None:
             print(f"Loading checkpoint from {checkpoint_path}...", flush=True)
-            policy, norm, extras = load_checkpoint(checkpoint_path, device)
+            policy, norm, extras = load_checkpoint(checkpoint_path, policy_name, device)
+        elif init_path is not None:
+            print(f"Warm start from {init_path}...", flush=True)
+            policy, norm, extras = load_checkpoint(init_path, policy_name, device,
+                                                   warm_start=True)
+            source = checkpoint_policy(extras)
+            src_scale = policy_spec(source)["leg_action_scale"]
+            dst_scale = policy_spec(policy_name)["leg_action_scale"]
+            if src_scale != dst_scale:
+                policy.rescale_leg_actions(src_scale, dst_scale)
+                print(f"  leg actions rescaled from {source} {src_scale} to {dst_scale}",
+                      flush=True)
+            keys = ("value",)
+            extras = {k: v for k, v in extras.items() if k != "metadata"}
         else:
             policy, norm = PolicyNetwork().to(device), RunningNorm()
         policy_opt = torch.optim.Adam(policy.parameters(), lr=POLICY_LR)
         value_opt = torch.optim.Adam(value_net.parameters(), lr=VALUE_LR)
 
-        for key, target in (("value", value_net), ("policy_opt", policy_opt),
-                            ("value_opt", value_opt)):
+        targets = {"value": value_net, "policy_opt": policy_opt, "value_opt": value_opt}
+        for key in keys:
             if key in extras:
-                target.load_state_dict(extras[key])
+                targets[key].load_state_dict(extras[key])
                 print(f"  restored {key}", flush=True)
         # Current config wins over learning rates stored in the checkpoint
         for opt, lr in ((policy_opt, POLICY_LR), (value_opt, VALUE_LR)):
             for group in opt.param_groups:
                 group["lr"] = lr
         return cls(policy, value_net, policy_opt, value_opt, norm,
-                   dict(extras.get("metadata", {})))
+                   dict(extras.get("metadata", {})), policy_name)
 
     def save(self, path, metadata):
-        save_checkpoint(path, self.policy, self.norm, metadata,
+        save_checkpoint(path, self.policy_name, self.policy, self.norm, metadata,
                         self.value_net, self.policy_opt, self.value_opt)
 
 
@@ -211,7 +235,7 @@ class VecCollector:
         self.ep_rngs[i] = np.random.default_rng(int(self.rng.integers(1 << 30)))
         self.robots[i].reset(self.ep_rngs[i], joint_noise=TRAIN_JOINT_NOISE,
                              vel_noise=TRAIN_VEL_NOISE)
-        self.prev_action[i] = 0.0
+        self.prev_action[i] = self.robots[i].start_action
         self.ep_return[i] = 0.0
         self.obs[i] = self._observe(i, self.prev_action[i])
 
@@ -266,7 +290,7 @@ class VecCollector:
                 if d or tr:
                     self.finished.append(FinishedEpisode(
                         robot.reset_pose, float(self.ep_return[i]), robot.time,
-                        robot.rise_time, list(robot.cmd_log)))
+                        robot.rise_time, list(robot.cmd_log), robot.transition_time))
                     self._start_episode(i)
                 else:
                     self.obs[i] = next_raw[i]
@@ -290,10 +314,15 @@ class VecCollector:
 
 
 def make_collector(agent, rng, robot=None, viewer=None, n_envs=N_ENVS):
-    """Training collector over n_envs environments sharing one
-    CommandSampler (so a curriculum widens all of them at once). `robot`, if
-    given, is used as environment 0 (the one a viewer shows)."""
-    robots = [robot or RobotModel()] + [RobotModel() for _ in range(n_envs - 1)]
+    """Training collector over n_envs environments of the agent's policy,
+    sharing one CommandSampler (so a curriculum widens all of them at once).
+    `robot`, if given, is used as environment 0 (the one a viewer shows)."""
+    name = agent.policy_name
+    robots = ([robot or RobotModel(policy=name)]
+              + [RobotModel(policy=name) for _ in range(n_envs - 1)])
+    for r in robots:
+        if r.policy_name != name:
+            r.use_policy(name)
     sampler, pushes = CommandSampler(), PushSchedule()
     for r in robots:
         r.command_sampler = sampler
@@ -376,10 +405,11 @@ _RANGE_ATTR = {"v": ("v_max", CMD_V_MAX_START, CMD_V_MAX_LIMIT),
 
 
 class CommandCurriculum:
-    """Staged curriculum over globals.CMD_STAGES (rise -> stand -> drive ->
-    lateral -> drive_turn -> push). It owns the shared CommandSampler's type
-    mix and ranges, and sets the training robots' reset mix and whether
-    pushes / hard starts are on.
+    """Staged curriculum over one policy's stages (globals.POLICIES
+    "stages"; e.g. rise -> hold for rise-stand, stand -> drive -> lateral ->
+    turn for stand-drive-turn). It owns the shared CommandSampler's type mix
+    and ranges, and sets the training robots' reset mix and whether pushes /
+    hard starts are on.
 
     Within a stage, a command range widens by CMD_STEPS after each evaluation
     in which all the stage's scenarios pass, and narrows after
@@ -388,8 +418,11 @@ class CommandCurriculum:
     CMD_STAGE_STREAK passes in a row move on to the next stage.
     """
 
-    def __init__(self, sampler, stage=0, robots=(), rise=None, push=None, eval_robots=()):
+    def __init__(self, sampler, policy, stage=0, robots=(), rise=None, push=None,
+                 eval_robots=()):
         self.sampler = sampler
+        self.policy = policy_spec(policy)
+        self.stages = self.policy["stages"]
         self.robots = list(robots)
         self.eval_robots = list(eval_robots)   # get the reward scales only
         self.rise = rise
@@ -400,7 +433,7 @@ class CommandCurriculum:
 
     @property
     def spec(self):
-        return CMD_STAGES[self.stage]
+        return self.stages[self.stage]
 
     @property
     def name(self):
@@ -408,9 +441,12 @@ class CommandCurriculum:
 
     @property
     def scenarios(self):
-        """Evaluation scenarios this stage is judged on (None = all)."""
+        """Evaluation scenarios this stage is judged on (None = all of the
+        policy's)."""
         names = self.spec["scenarios"]
-        return tuple(sc["name"] for sc in EVAL_SCENARIOS) if names is None else tuple(names)
+        if names is None:
+            return tuple(sc["name"] for sc in self.policy["scenarios"])
+        return tuple(names)
 
     @property
     def eval_names(self):
@@ -421,7 +457,7 @@ class CommandCurriculum:
 
     @property
     def is_last(self):
-        return self.stage == len(CMD_STAGES) - 1
+        return self.stage == len(self.stages) - 1
 
     def at_stage_limit(self):
         grow = self.spec["grow"]
@@ -446,23 +482,24 @@ class CommandCurriculum:
         """Enter a stage: its type mix and reset mix, pushes / hard starts,
         earlier stages' ranges at their limits, its own range at the start,
         later ones at 0."""
-        if not 0 <= stage < len(CMD_STAGES):
-            raise ValueError(f"no command stage {stage}")
+        if not 0 <= stage < len(self.stages):
+            raise ValueError(f"no stage {stage} in {self.policy['name']}")
         self.stage = stage
         self.fail_streak = 0
         self.pass_streak = 0
         s = self.sampler
         s.types = list(self.spec["types"])
         s.probs = [float(p) for p in self.spec["types"].values()]
-        grown_before = {CMD_STAGES[j]["grow"] for j in range(stage)}
+        grown_before = {self.stages[j]["grow"] for j in range(stage)}
         for key, (attr, start, limit) in _RANGE_ATTR.items():
             value = limit if key in grown_before else start if key == self.spec["grow"] else 0.0
             setattr(s, attr, value)
         for r in self.robots:
             r.reset_pose_probs = dict(self.spec.get("poses", {"stand": 1.0}))
             r.pushes_enabled = bool(self.spec.get("pushes", False))
-        frac = stage / max(1, len(CMD_STAGES) - 1)
-        scale = {name: lo + frac * (hi - lo) for name, (lo, hi) in REWARD_CURRICULUM.items()}
+        frac = stage / max(1, len(self.stages) - 1)
+        scale = {name: lo + frac * (hi - lo)
+                 for name, (lo, hi) in self.policy["reward_curriculum"].items()}
         for r in self.robots + self.eval_robots:
             r.reward_scale = dict(scale)
         if self.push is not None:
@@ -538,8 +575,10 @@ class CommandCurriculum:
 
     def describe(self):
         s = self.sampler
-        return (f"stage {self.stage + 1}/{len(CMD_STAGES)} {self.name}: "
-                f"vx +-{s.v_max:.1f} m/s, vy +-{s.vy_max:.2f} m/s, "
+        text = f"stage {self.stage + 1}/{len(self.stages)} {self.name}"
+        if not any(st["grow"] in _RANGE_ATTR for st in self.stages):
+            return text    # commands are always 0 (rise-stand)
+        return (f"{text}: vx +-{s.v_max:.1f} m/s, vy +-{s.vy_max:.2f} m/s, "
                 f"w +-{s.w_max:.2f} rad/s")
 
 
@@ -671,6 +710,8 @@ class EvalResult:
     success: bool             # every scenario passed on every seed
     rise_rate: float          # fraction of fold-start episodes that rose
     mean_rise_time: float     # s, over those that rose (nan if none)
+    transition_rate: float = float("nan")         # fraction of fold starts that reached
+    mean_transition_time: float = float("nan")    # ... the stand transition, and when
 
     def scenario_pass(self, *names):
         return all(self.scenarios[n]["all"] for n in names if n in self.scenarios)
@@ -685,20 +726,22 @@ def _capped(value, cap):
     return float(np.sign(value) * min(abs(value), cap))
 
 
-def scenario_specs(sampler, pushes, names=None):
-    """(scenario, seed, command, push magnitude) for every evaluation run
-    (only the scenarios in `names`, if given; e.g. the current curriculum
-    stage's). Commands and pushes are capped at the current curriculum
-    levels, so a scenario never tests beyond what training has reached; the
-    stopping rule additionally requires the curricula to be at their limits."""
+def scenario_specs(policy, sampler, pushes, names=None):
+    """(scenario, seed, command, push magnitude) for every evaluation run of
+    a policy: its scenarios (only those in `names`, if given; e.g. the
+    current curriculum stage's), once per seed. Commands and pushes are
+    capped at the current curriculum levels, so a scenario never tests beyond
+    what training has reached; the stopping rule additionally requires the
+    curricula to be at their limits."""
+    spec = policy_spec(policy)
     specs = []
-    for sc in EVAL_SCENARIOS:
+    for sc in spec["scenarios"]:
         if names is not None and sc["name"] not in names:
             continue
         caps = (sampler.v_max, sampler.vy_max, sampler.w_max)
         cmd = tuple(_capped(c, cap) for c, cap in zip(sc.get("cmd", (0.0, 0.0, 0.0)), caps))
         push = _capped(sc.get("push", 0.0), pushes.max_vel)
-        for seed in EVAL_SEEDS:
+        for seed in spec["eval_seeds"]:
             specs.append((sc, seed, cmd, push))
     return specs
 
@@ -714,12 +757,15 @@ def _settle_times(push_times, times, speeds, threshold):
     return out
 
 
-def scenario_passed(sc, ep):
-    """Whether one episode meets its scenario's pass conditions."""
-    if ep.terminated or ep.survived < EPISODE_SECONDS - 1e-6:
+def scenario_passed(sc, ep, episode_seconds):
+    """Whether one episode (of episode_seconds at most) meets its scenario's
+    pass conditions."""
+    if ep.terminated or ep.survived < episode_seconds - 1e-6:
         return False
-    if "rise_within" in sc and (ep.rise_time is None or ep.rise_time > sc["rise_within"]):
-        return False
+    for key, value in (("rise_within", ep.rise_time),
+                       ("transition_within", ep.transition_time)):
+        if key in sc and (value is None or value > sc[key]):
+            return False
     # Tracking limits are relaxed to EVAL_V_ERR_REL x the commanded speed
     v_mag, w_mag = float(np.hypot(ep.cmd[0], ep.cmd[1])), abs(ep.cmd[2])
     checks = (("max_speed", ep.mean_speed, 0.0), ("max_mean_tilt", ep.mean_tilt, 0.0),
@@ -747,7 +793,7 @@ def run_eval_batch(robots, agent, specs, noisy=False):
         robot.fixed_pushes = [(t, push) for t in sc.get("push_times", ())]  # [] = none
         robot.reset(rng, joint_noise=EVAL_JOINT_NOISE, vel_noise=EVAL_VEL_NOISE,
                     pose=sc["pose"])
-        states.append({"rng": rng, "prev": np.zeros(ACTION_DIM), "ret": 0.0,
+        states.append({"rng": rng, "prev": robot.start_action.copy(), "ret": 0.0,
                        "done": False, "terms": {}, "max_tilt": robot.tilt_deg(),
                        "max_drift": 0.0, "times": [], "speeds": [], "tilts": [],
                        "v_errs": [], "w_errs": []})
@@ -802,24 +848,29 @@ def run_eval_batch(robots, agent, specs, noisy=False):
             ret=st["ret"], steps=robot.step_count, survived=robot.time,
             terminated=st["done"], max_tilt=st["max_tilt"], max_drift=st["max_drift"],
             reward_terms=st["terms"], pose=sc["pose"], rise_time=robot.rise_time,
+            transition_time=robot.transition_time,
             mean_v_err=mean(st["v_errs"]), mean_w_err=mean(st["w_errs"]),
             step_events=robot.step_events, air_time=robot.air_time,
             scenario=sc["name"], seed=seed, cmd=cmd, push=push,
             mean_speed=mean(late), mean_tilt=mean(st["tilts"]),
             settle_times=_settle_times(robot.push_times, st["times"], st["speeds"],
                                        sc.get("settle_speed", 0.1)))
-        ep.passed = scenario_passed(sc, ep)
+        ep.passed = scenario_passed(sc, ep, robot.episode_steps * robot.control_dt)
         episodes.append(ep)
     return episodes
 
 
 def evaluate(robots, agent, sampler, pushes, names=None, noisy=False):
-    """Run the evaluation scenarios (all, or only those in `names`).
-    `robots` must hold at least len(EVAL_SCENARIOS) * len(EVAL_SEEDS)
-    RobotModels."""
-    specs = scenario_specs(sampler, pushes, names)
+    """Run the agent's policy's evaluation scenarios (all, or only those in
+    `names`). `robots` must hold at least make_eval_robots(policy) of them."""
+    specs = scenario_specs(agent.policy_name, sampler, pushes, names)
     if not specs:
-        raise ValueError(f"no evaluation scenarios match {names}")
+        raise ValueError(f"no {agent.policy_name} evaluation scenarios match {names}")
+    if len(robots) < len(specs):
+        raise ValueError(f"{len(specs)} evaluation runs need as many robots, got {len(robots)}")
+    for robot in robots[:len(specs)]:
+        if robot.policy_name != agent.policy_name:
+            robot.use_policy(agent.policy_name)
     episodes = run_eval_batch(robots[:len(specs)], agent, specs, noisy=noisy)
 
     scenarios = {}
@@ -832,6 +883,7 @@ def evaluate(robots, agent, sampler, pushes, names=None, noisy=False):
 
     folds = [ep for ep in episodes if ep.pose == "fold"]
     rise_times = [ep.rise_time for ep in folds if ep.rise_time is not None]
+    handoffs = [ep.transition_time for ep in folds if ep.transition_time is not None]
     total_steps = sum(ep.steps for ep in episodes)
     mean_return = float(np.mean([ep.ret for ep in episodes]))
     mean_len = total_steps / len(episodes)
@@ -849,11 +901,16 @@ def evaluate(robots, agent, sampler, pushes, names=None, noisy=False):
         success=all(s["all"] for s in scenarios.values()),
         rise_rate=len(rise_times) / len(folds) if folds else float("nan"),
         mean_rise_time=float(np.mean(rise_times)) if rise_times else float("nan"),
+        transition_rate=len(handoffs) / len(folds) if folds else float("nan"),
+        mean_transition_time=float(np.mean(handoffs)) if handoffs else float("nan"),
     )
 
 
-def make_eval_robots():
-    return [RobotModel() for _ in range(len(EVAL_SCENARIOS) * len(EVAL_SEEDS))]
+def make_eval_robots(policy):
+    """One RobotModel per evaluation run of a policy (scenarios x seeds)."""
+    spec = policy_spec(policy)
+    return [RobotModel(policy=policy)
+            for _ in range(len(spec["scenarios"]) * len(spec["eval_seeds"]))]
 
 
 class EvalTracker:
@@ -861,7 +918,7 @@ class EvalTracker:
 
     COLUMNS = ["It", "Eval", "Best", "Reward", "Survival", "Elapsed", "Delta",
                "SimSpeed", "TrainEpLen", "TrainEps", "RiseRate", "RiseTime",
-               "TrainRiseRate"]
+               "TrainRiseRate", "HandoffRate", "HandoffTime", "TrainHandoffRate"]
 
     def __init__(self, logger, robots):
         """robots: every RobotModel that steps physics (for SimSpeed)."""
@@ -887,19 +944,28 @@ class EvalTracker:
         train_len = (float(np.mean([ep.seconds for ep in train_episodes]))
                      if train_episodes else float("nan"))
         train_folds = [ep for ep in train_episodes if ep.pose in ("fold", "mid")]
-        train_rise = (sum(ep.rise_time is not None for ep in train_folds) / len(train_folds)
-                      if train_folds else float("nan"))
+
+        def rate(eps, attr):
+            return (sum(getattr(ep, attr) is not None for ep in eps) / len(eps)
+                    if eps else float("nan"))
+
+        train_rise = rate(train_folds, "rise_time")
+        train_handoff = rate(train_folds, "transition_time")
 
         log = self.logger.log
+        robot = self.robots[0]
+        episode_s = robot.episode_steps * robot.control_dt
         rising = any(ep.pose in ("fold", "mid") for ep in result.episodes) or train_folds
         log(f"\n=== Iter {it:4d}  |  {elapsed:7.1f}s elapsed (+{delta:4.1f}s, "
             f"sim {sim_speed:4.1f}x) " + "=" * 20)
         log(f"  eval     return {result.mean_return:8.2f} (best {best_return:.2f})   "
             f"reward/step {result.per_step_reward:+.4f}   "
-            f"survived {result.mean_survived:5.2f}s / {EPISODE_SECONDS:.0f}s")
+            f"survived {result.mean_survived:5.2f}s / {episode_s:.0f}s")
         if rising:
             log(f"           rise {result.rise_rate:4.0%} in {result.mean_rise_time:4.2f}s   "
-                f"(train {train_rise:4.0%})")
+                f"stand transition {result.transition_rate:4.0%} at "
+                f"{result.mean_transition_time:4.2f}s   "
+                f"(train {train_rise:4.0%} / {train_handoff:4.0%})")
         log(f"  train    {n_train} episodes, mean length {train_len:5.2f}s")
 
         cmd_of = {ep.scenario: ep.cmd for ep in result.episodes}
@@ -918,10 +984,11 @@ class EvalTracker:
         # values compare with the weights), split by the sign of its weight,
         # in REWARD_WEIGHTS order; terms not active this eval show 0.
         # positive_clip is what the >= 0 clip added back.
-        dt = self.robots[0].control_dt
+        dt = robot.control_dt
         terms = {n: v / dt for n, v in result.per_step_terms.items()}
         for label, sign in (("reward/s +", 1), ("         -", -1)):
-            names = [n for n, w in REWARD_WEIGHTS.items() if w != 0 and (w > 0) == (sign > 0)]
+            names = [n for n, w in robot.reward_weights.items()
+                     if w != 0 and (w > 0) == (sign > 0)]
             if sign > 0 and "positive_clip" in terms:
                 names.append("positive_clip")
             log(f"  {label} " + "  ".join(f"{n} {terms.get(n, 0.0):+.3f}" for n in names))
@@ -930,15 +997,16 @@ class EvalTracker:
         self.rows.append([it, result.mean_return, best_return, result.per_step_reward,
                           result.mean_survived, elapsed, delta, sim_speed,
                           train_len, n_train, result.rise_rate, result.mean_rise_time,
-                          train_rise])
+                          train_rise, result.transition_rate, result.mean_transition_time,
+                          train_handoff])
         with open(self.logger.path("debug.csv"), "w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
             writer.writerow(self.COLUMNS)
             writer.writerows(self.rows)
 
     SCENARIO_COLUMNS = ["It", "Scenario", "Seed", "Passed", "Survived", "RiseTime",
-                        "MeanSpeed", "MeanVErr", "MeanWErr", "MeanTilt", "MaxSettle",
-                        "StepEvents", "CmdV", "CmdVy", "CmdW", "Push"]
+                        "HandoffTime", "MeanSpeed", "MeanVErr", "MeanWErr", "MeanTilt",
+                        "MaxSettle", "StepEvents", "CmdV", "CmdVy", "CmdW", "Push"]
 
     def _write_scenarios(self, it, result):
         """Append one row per evaluation episode to eval_scenarios.csv."""
@@ -952,6 +1020,7 @@ class EvalTracker:
                 writer.writerow([
                     it, ep.scenario, ep.seed, int(ep.passed), round(ep.survived, 3),
                     "" if ep.rise_time is None else round(ep.rise_time, 3),
+                    "" if ep.transition_time is None else round(ep.transition_time, 3),
                     round(ep.mean_speed, 4), round(ep.mean_v_err, 4),
                     round(ep.mean_w_err, 4), round(ep.mean_tilt, 2),
                     round(max(ep.settle_times), 3) if ep.settle_times else "",
@@ -1009,20 +1078,26 @@ def open_viewer(robot):
         yield viewer
 
 
-def train(max_iters, checkpoint_path=None, seed=0, show_viewer=False):
-    """Train until success or max_iters. Returns 0 on success, else 1."""
+def train(policy, max_iters, checkpoint_path=None, init_path=None, seed=0,
+          show_viewer=False):
+    """Train one policy until success or max_iters: fresh, resumed from
+    checkpoint_path, or warm started from init_path. Returns 0 on success,
+    else 1."""
     torch.manual_seed(seed)
-    robot = RobotModel()
-    robot.reset(rng=None)
-    agent = Agent.create(checkpoint_path)
+    agent = Agent.create(policy, checkpoint_path, init_path)
     agent.policy.train()
+    robot = RobotModel(policy=policy)
+    robot.reset(rng=None)
     rng = np.random.default_rng(seed)
 
-    logger = RunLogger.create()
-    logger.log(f"training PPO{' with live view' if show_viewer else ''}: "
+    logger = RunLogger.create(policy)
+    source = (f", resumed from {checkpoint_path}" if checkpoint_path
+              else f", warm started from {init_path}" if init_path else "")
+    logger.log(f"training {policy} with PPO{' with live view' if show_viewer else ''}: "
                f"rollout={ROLLOUT_STEPS} steps over {N_ENVS} envs, "
-               f"episode={EPISODE_SECONDS:.1f}s, "
-               f"max {max_iters} iterations, device={device}, run dir {logger.run_dir}")
+               f"episode={robot.episode_steps * robot.control_dt:.1f}s, "
+               f"max {max_iters} iterations, device={device}, run dir {logger.run_dir}"
+               f"{source}")
 
     viewer_ctx = open_viewer(robot) if show_viewer else contextlib.nullcontext()
     with viewer_ctx as viewer:
@@ -1033,12 +1108,16 @@ def train(max_iters, checkpoint_path=None, seed=0, show_viewer=False):
 def _train_loop(collector, agent, logger, max_iters):
     # Separate models for evaluation, so eval resets don't clobber the
     # collector's in-progress training episodes.
-    eval_robots = make_eval_robots()
+    policy = agent.policy_name
+    eval_robots = make_eval_robots(policy)
     tracker = EvalTracker(logger, collector.robots + eval_robots)
     sampler, pushes = collector.command_sampler, collector.push_schedule
     push_curriculum = PushCurriculum(pushes, collector.robots)
-    rise_curriculum = RiseCurriculum(collector.robots)
-    curriculum = CommandCurriculum(sampler, robots=collector.robots,
+    # The rise depth only matters to policies that start from mid poses
+    stages = policy_spec(policy)["stages"]
+    rise_curriculum = (RiseCurriculum(collector.robots)
+                       if any("mid" in st.get("poses", {}) for st in stages) else None)
+    curriculum = CommandCurriculum(sampler, policy, robots=collector.robots,
                                    rise=rise_curriculum, push=push_curriculum,
                                    eval_robots=eval_robots)
     saved = agent.metadata.get("curriculum")
@@ -1115,9 +1194,10 @@ def _train_loop(collector, agent, logger, max_iters):
             if change:
                 logger.log(f"  curriculum {change}: {curriculum.describe()}")
             push_curriculum.update(result.survival_rate("push_stand", "push_drive"))
-            rise_curriculum.update(finished)
+            if rise_curriculum is not None:
+                rise_curriculum.update(finished)
             parts = [f"cmd {curriculum.describe()}"]
-            if "mid" in collector.robots[0].reset_pose_probs:
+            if rise_curriculum is not None and "mid" in collector.robots[0].reset_pose_probs:
                 parts.append(rise_curriculum.describe())
             if push_curriculum.enabled:
                 parts.append(push_curriculum.describe())
@@ -1128,9 +1208,9 @@ def _train_loop(collector, agent, logger, max_iters):
 
             streak = streak + 1 if (result.success and at_limits) else 0
             if streak >= SUCCESS_STREAK:
-                logger.log(f"SUCCESS at iteration {it}: every scenario passed "
-                           f"{SUCCESS_STREAK} evaluations in a row at full command "
-                           f"ranges and pushes >= {SUCCESS_MIN_PUSH} m/s.")
+                logger.log(f"SUCCESS at iteration {it}: every {policy} scenario passed "
+                           f"{SUCCESS_STREAK} evaluations in a row with the curriculum "
+                           f"at its limit ({curriculum.describe()}).")
                 logger.save_best(agent, it, best_return, success=True, extra=extra())
                 logger.save_weights(agent, it, best_return, success=True, extra=extra())
                 tracker.save_plots()
@@ -1146,16 +1226,20 @@ def _train_loop(collector, agent, logger, max_iters):
     return 1
 
 
-def view_result(checkpoint_path, pose="stand", cmd=None):
+def view_result(checkpoint_path, pose=None, cmd=None):
     """Replay a checkpoint's deterministic policy in real time from `pose`,
     following `cmd` = (vx, vy, w) once risen; cmd=None samples a random command
-    (full ranges) for each episode and every CMD_RESAMPLE_SECONDS."""
-    robot = RobotModel()
+    (full ranges) for each episode and every CMD_RESAMPLE_SECONDS. The
+    checkpoint names its policy. (play.py chains the policies.)"""
+    policy, norm, extras = load_checkpoint(checkpoint_path, device=device)
+    policy.eval()
+    robot = RobotModel(policy=checkpoint_policy(extras))
     robot.fixed_cmd = cmd
     robot.command_sampler = CommandSampler(CMD_V_MAX_LIMIT, CMD_W_MAX_LIMIT, CMD_VY_MAX_LIMIT)
     rng = np.random.default_rng()
-    policy, norm, _ = load_checkpoint(checkpoint_path, device)
-    policy.eval()
+    if pose is None:
+        pose = "fold" if robot.policy_name == "rise-stand" else "stand"
+    print(f"replaying {robot.policy_name} from {checkpoint_path}", flush=True)
 
     with open_viewer(robot) as viewer:
         episode = 0
@@ -1167,7 +1251,8 @@ def view_result(checkpoint_path, pose="stand", cmd=None):
                 robot.cmd_log = robot.cmd_log[-1:]
             print(f"=== Episode {episode}: cmd vx={robot.cmd[0]:+.2f}, "
                   f"vy={robot.cmd[1]:+.2f} m/s, w={robot.cmd[2]:+.2f} rad/s ===", flush=True)
-            prev_action = np.zeros(ACTION_DIM)
+            prev_action = robot.start_action.copy()
+            reported = False
 
             for step in range(robot.episode_steps):
                 if not viewer.is_running():
@@ -1186,6 +1271,10 @@ def view_result(checkpoint_path, pose="stand", cmd=None):
                           f"vy={robot.cmd[1]:+.2f}, w={robot.cmd[2]:+.2f}", flush=True)
                 prev_action = action
                 viewer.sync()
+                if robot.transition_time is not None and not reported:
+                    reported = True
+                    print(f"  t={robot.time:4.1f}s  stand transition reached "
+                          f"(handoff point)", flush=True)
 
                 sim_time = robot.time
                 if step % int(round(0.5 / robot.control_dt)) == 0:
@@ -1206,13 +1295,20 @@ def main():
                         help="replay the trained policy in the MuJoCo viewer")
     parser.add_argument("--view_train", action="store_true",
                         help="watch training live in the MuJoCo viewer")
+    parser.add_argument("--policy", choices=POLICY_ORDER, default=None,
+                        help="the policy to train (required for training)")
     parser.add_argument("--iters", type=int, default=200,
                         help="maximum PPO iterations (default 200)")
     parser.add_argument("--load", type=str, default=None,
-                        help="path to an existing .pt checkpoint to resume from")
+                        help="a checkpoint of the same policy to resume (or to replay "
+                             "with --view_result)")
+    parser.add_argument("--init", type=str, default=None,
+                        help="warm start: a checkpoint of any policy whose networks and "
+                             "normalizer start this run (fresh optimizers and curriculum)")
     parser.add_argument("--seed", type=int, default=0, help="random seed (default 0)")
-    parser.add_argument("--pose", choices=["fold", "stand"], default="stand",
-                        help="start pose for --view_result (default stand)")
+    parser.add_argument("--pose", choices=["fold", "stand", "handoff"], default=None,
+                        help="start pose for --view_result (default: fold for rise-stand, "
+                             "stand otherwise)")
     parser.add_argument("--cmd", type=float, nargs=3, default=None,
                         metavar=("VX", "VY", "W"),
                         help="command for --view_result once risen: forward and "
@@ -1224,7 +1320,12 @@ def main():
             parser.error("--view_result requires --load <checkpoint_path>")
         view_result(args.load, args.pose, tuple(args.cmd) if args.cmd else None)
         return 0
-    return train(args.iters, args.load, args.seed, show_viewer=args.view_train)
+    if args.policy is None:
+        parser.error(f"--policy is required for training: one of {', '.join(POLICY_ORDER)}")
+    if args.load and args.init:
+        parser.error("--load resumes a run, --init warm starts a new one: pass one of them")
+    return train(args.policy, args.iters, args.load, args.init, args.seed,
+                 show_viewer=args.view_train)
 
 
 if __name__ == "__main__":

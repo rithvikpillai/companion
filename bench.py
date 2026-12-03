@@ -1,6 +1,6 @@
 """Throughput benchmark for rollout collection and the PPO update.
 
-  python bench.py [--batches 3]
+  python bench.py [--batches 3] [--policy rise-stand]
 
 Reports policy steps per second, simulated seconds per wall-clock second
 (SimSpeed), and the time for one PPO update. Uses an untrained policy, so
@@ -13,17 +13,18 @@ import numpy as np
 import torch
 
 import train
-from globals import ROLLOUT_STEPS
+from globals import POLICY_ORDER, ROLLOUT_STEPS
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--batches", type=int, default=3)
+    parser.add_argument("--policy", choices=POLICY_ORDER, default=POLICY_ORDER[0])
     args = parser.parse_args()
 
     torch.manual_seed(0)
-    agent = train.Agent.create()
+    agent = train.Agent.create(args.policy)
     collector = train.make_collector(agent, np.random.default_rng(0))
     collector.collect()  # warm-up
 

@@ -8,8 +8,8 @@ import time
 import numpy as np
 import torch
 
-from classes import PolicyNetwork, RunningNorm
-from globals import (CMD_OBS_SYMLOG, DECIMATION, LEG_ACTION_SCALE, OBS_FIXED_SCALE,
+from classes import PolicyNetwork, RunningNorm, policy_spec
+from globals import (CMD_OBS_SYMLOG, DECIMATION, OBS_FIXED_SCALE, POLICIES,
                      POLICY_HIDDEN, VALUE_HIDDEN, OBS_LAYOUT, SCENE_PATH,
                      STAND_POSE,
                      WEIGHTS_DIR)
@@ -40,24 +40,34 @@ def _console_safe(text):
 # Checkpoints
 # ---------------------------------------------------------------------------
 
-ACTION_MAPPING = ("leg=stand" + repr(tuple(STAND_POSE)) + "+a*scale" + repr(tuple(LEG_ACTION_SCALE))
-                  + ",wheel=a*tau_max")
+def action_mapping(policy):
+    """The leg / wheel action mapping of a policy, as a string."""
+    scale = policy_spec(policy)["leg_action_scale"]
+    return ("leg=stand" + repr(tuple(STAND_POSE)) + "+a*scale" + repr(tuple(scale))
+            + ",wheel=a*tau_max")
+
+
+# Fingerprint entries that may differ between the source and the target of a
+# warm start (train.py --init): the network shapes and inputs still match.
+WARM_START_EXEMPT = ("policy", "action_mapping")
 
 
 class IncompatibleCheckpoint(ValueError):
     """The checkpoint was trained with a different model/observation/action
-    definition than the current code."""
+    definition than the current code, or for a different policy."""
 
 
-def model_fingerprint(scene_path=SCENE_PATH):
-    """What a policy depends on: the observation layout, the action mapping
-    and control rate, and the robot model (hash of scene.xml with line
-    endings normalized, so a CRLF checkout matches an LF one)."""
+def model_fingerprint(policy, scene_path=SCENE_PATH):
+    """What a policy depends on: which policy it is, the observation layout,
+    its action mapping and control rate, the network sizes, and the robot
+    model (hash of scene.xml with line endings normalized, so a CRLF checkout
+    matches an LF one)."""
     with open(scene_path, "rb") as f:
         scene = f.read().replace(b"\r\n", b"\n")
     return {
+        "policy": policy,
         "obs_layout": [[name, size] for name, size, _ in OBS_LAYOUT],
-        "action_mapping": ACTION_MAPPING,
+        "action_mapping": action_mapping(policy),
         "decimation": DECIMATION,
         "obs_fixed_scale": {k: list(v) for k, v in OBS_FIXED_SCALE.items()},
         "cmd_obs_symlog": CMD_OBS_SYMLOG,
@@ -65,7 +75,13 @@ def model_fingerprint(scene_path=SCENE_PATH):
         "scene_sha256": hashlib.sha256(scene).hexdigest()[:16],
     }
 
-def save_checkpoint(path, policy, norm, metadata, value_net=None,
+
+def checkpoint_policy(data):
+    """The policy name a loaded checkpoint dict was trained as (None if it
+    predates multi-policy training)."""
+    return (data.get("fingerprint") or {}).get("policy")
+
+def save_checkpoint(path, policy_name, policy, norm, metadata, value_net=None,
                     policy_opt=None, value_opt=None):
     data = {
         "policy": policy.state_dict(),
@@ -73,7 +89,7 @@ def save_checkpoint(path, policy, norm, metadata, value_net=None,
         "obs_m2": norm.m2.tolist(),
         "obs_count": float(norm.count),
         "metadata": dict(metadata),
-        "fingerprint": model_fingerprint(),
+        "fingerprint": model_fingerprint(policy_name),
     }
     if value_net is not None:
         data["value"] = value_net.state_dict()
@@ -95,26 +111,40 @@ def save_checkpoint(path, policy, norm, metadata, value_net=None,
             time.sleep(0.1)
 
 
-def load_checkpoint(path, device="cpu"):
+def load_checkpoint(path, policy=None, device="cpu", warm_start=False):
     """Load a checkpoint.
 
     Returns (policy, norm, extras) where extras is the raw dict, so callers can
-    restore the optional "value", "policy_opt" and "value_opt" entries.
+    restore the optional "value", "policy_opt" and "value_opt" entries, and
+    read the policy name (checkpoint_policy).
     Raises IncompatibleCheckpoint if it was trained for a different
-    observation layout, action mapping, control rate or robot model.
+    observation layout, action mapping, control rate or robot model, or as
+    another policy than `policy` (None accepts any). warm_start=True accepts
+    any policy and action mapping (WARM_START_EXEMPT): only the network
+    shapes and inputs must match.
     """
     data = torch.load(path, map_location=device, weights_only=True)
-    expected = model_fingerprint()
     found = data.get("fingerprint")
-    if found != expected:
-        if found is None:
-            why = "it has no model fingerprint (saved by older code)"
-        else:
-            diff = [k for k in expected if found.get(k) != expected[k]]
-            why = "these differ from the current code: " + ", ".join(diff)
-        raise IncompatibleCheckpoint(
+    name = checkpoint_policy(data)
+
+    def incompatible(why):
+        return IncompatibleCheckpoint(
             f"{path} can't be used with the current robot/policy definition: "
             f"{why}. Train a new policy instead.")
+
+    if found is None:
+        raise incompatible("it has no model fingerprint (saved by older code)")
+    if name is None:
+        raise incompatible("it names no policy (saved by the single-policy trainer)")
+    if name not in POLICIES:
+        raise incompatible(f"it is for policy {name!r}, which no longer exists")
+    if policy is not None and name != policy and not warm_start:
+        raise IncompatibleCheckpoint(f"{path} is a {name!r} checkpoint, not {policy!r}")
+    expected = model_fingerprint(name)
+    exempt = WARM_START_EXEMPT if warm_start else ()
+    diff = [k for k in expected if k not in exempt and found.get(k) != expected[k]]
+    if diff:
+        raise incompatible("these differ from the current code: " + ", ".join(diff))
     policy = PolicyNetwork().to(device)
     policy.load_state_dict(data["policy"])
     norm = RunningNorm()
@@ -136,9 +166,10 @@ class RunLogger:
         self.lines = []
 
     @classmethod
-    def create(cls, root=WEIGHTS_DIR):
-        """Create weights/run_<timestamp>[_N]/ (never reuses an existing dir)."""
-        base = os.path.join(root, f"run_{_timestamp()}")
+    def create(cls, policy, root=WEIGHTS_DIR):
+        """Create weights/<policy>/run_<timestamp>[_N]/ (never reuses an
+        existing dir)."""
+        base = os.path.join(root, policy, f"run_{_timestamp()}")
         run_dir, n = base, 2
         while os.path.exists(run_dir):
             run_dir, n = f"{base}_{n}", n + 1

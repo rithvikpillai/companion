@@ -23,10 +23,13 @@ from globals import (
     DECIMATION,
     DRIFT_TERMINATION,
     EPISODE_SECONDS,
+    EVAL_SCENARIOS,
+    EVAL_SEEDS,
     FALL_HEIGHT,
     FOLD_POSE,
     FOLD_TILT_MAX_DEG,
     FRICTION_RANGE,
+    HANDOFF_JOINT_ASYM,
     HARD_START_POSE_PROBS,
     HEIGHT_TERMINATION,
     LEG_ACTION_SCALE,
@@ -41,7 +44,9 @@ from globals import (
     OBS_CLIP,
     OBS_DIM,
     OBS_FIXED_SCALE,
+    POLICIES,
     POLICY_HIDDEN,
+    POLICY_ORDER,
     VALUE_HIDDEN,
     OBS_LAYOUT,
     ONLY_POSITIVE_REWARDS,
@@ -75,12 +80,65 @@ from globals import (
     TRACKING_COARSE,
     TRACKING_REL,
     TRACKING_SCALE,
+    TRANSITION_HOLD_S,
+    TRANSITION_JOINT_TOL,
+    TRANSITION_MAX_JOINT_VEL,
+    TRANSITION_MAX_SPEED,
+    TRANSITION_MAX_TILT_DEG,
+    TRANSITION_MAX_TILT_RATE,
+    TRANSITION_MAX_YAW_RATE,
     WHEEL_BODIES,
     WHEEL_GEOMS,
     WHEEL_JOINTS,
 )
 
 _DOWN = np.array([0.0, 0.0, -1.0])
+# Start poses in which the robot stands (risen at once); others rise first
+STANDING_POSES = ("stand", "handoff")
+
+
+# ---------------------------------------------------------------------------
+# Policies (globals.POLICIES)
+# ---------------------------------------------------------------------------
+
+def policy_spec(name):
+    """globals.POLICIES[name] with every default filled in: stages,
+    scenarios (EVAL_SCENARIOS entries, in that order), episode_seconds,
+    leg_action_scale, reward_weights (all terms), reward_curriculum,
+    eval_seeds. Raises KeyError for an unknown policy."""
+    if name not in POLICIES:
+        raise KeyError(f"unknown policy {name!r}; choose from {', '.join(POLICY_ORDER)}")
+    raw = POLICIES[name]
+    names = tuple(raw["scenarios"])
+    scenarios = [sc for sc in EVAL_SCENARIOS if sc["name"] in names]
+    missing = set(names) - {sc["name"] for sc in scenarios}
+    if missing:
+        raise KeyError(f"policy {name!r}: no evaluation scenario {sorted(missing)}")
+    unknown = set(raw.get("reward_weights", {})) - set(REWARD_WEIGHTS)
+    if unknown:
+        raise KeyError(f"policy {name!r}: unknown reward terms {sorted(unknown)}")
+    return {
+        "name": name,
+        "stages": list(raw["stages"]),
+        "scenarios": scenarios,
+        "episode_seconds": float(raw.get("episode_seconds", EPISODE_SECONDS)),
+        "leg_action_scale": tuple(raw.get("leg_action_scale", LEG_ACTION_SCALE)),
+        "reward_weights": {**REWARD_WEIGHTS, **raw.get("reward_weights", {})},
+        "reward_curriculum": dict(raw.get("reward_curriculum", {})),
+        "eval_seeds": tuple(raw.get("eval_seeds", EVAL_SEEDS)),
+    }
+
+
+def convert_action(action, from_scale, to_scale):
+    """Re-express an action for another leg action scale: the same leg joint
+    targets (clipped to [-1, 1]), the same wheel torques. Used at a handoff,
+    so the next policy sees the previous action in its own units."""
+    a = np.array(action, dtype=np.float64)
+    n_leg = len(LEG_JOINTS)
+    ratio = np.tile(np.asarray(from_scale, dtype=np.float64)
+                    / np.asarray(to_scale, dtype=np.float64), 2)
+    a[:n_leg] = np.clip(a[:n_leg] * ratio, -1.0, 1.0)
+    return a
 
 
 def _obs_noise_slices():
@@ -236,14 +294,17 @@ class RobotModel:
 
     Time: `dt` is the physics step, `control_dt` the policy step, `time` the
     simulated seconds since reset, `step_count` policy steps since reset.
+
+    `policy` (a globals.POLICIES name) sets the reward weights, the episode
+    length and the leg action scale; use_policy() switches it (a chain
+    handing over to the next policy).
     """
 
-    def __init__(self, path=SCENE_PATH):
+    def __init__(self, path=SCENE_PATH, policy=POLICY_ORDER[0]):
         m = self.model = mj.MjModel.from_xml_path(path)
         self.data = mj.MjData(m)
         self.dt = float(m.opt.timestep)
         self.control_dt = self.dt * DECIMATION
-        self.episode_steps = int(round(EPISODE_SECONDS / self.control_dt))
 
         def body(n):
             return _name_id(m, mj.mjtObj.mjOBJ_BODY, n)
@@ -283,8 +344,8 @@ class RobotModel:
         # Rising: per-joint target rate limits (RISE_DURATION_S)
         self._rise_rate = np.maximum(np.abs(self.poses["stand"] - self.poses["fold"])
                                      / RISE_DURATION_S, RISE_MIN_RATE)
-        # Leg action a in [-1, 1] -> target stand + a * action_scale (globals)
-        self.action_scale = np.tile(np.asarray(LEG_ACTION_SCALE, dtype=np.float64), 2)
+        # Stand transition: per leg joint tolerance around the stand pose
+        self.transition_tol = np.tile(np.asarray(TRANSITION_JOINT_TOL, dtype=np.float64), 2)
 
         # Actuators, found by the joint they drive (not by ctrl order).
         # Torque limits come from each actuator's ctrlrange in scene.xml.
@@ -375,12 +436,35 @@ class RobotModel:
         self._acc_xy_prev = np.zeros(2)
         self._support_err_prev = 0.0   # COM-to-support-line distance at step start
 
+        # Stand transition (globals.TRANSITION_*), updated every policy step
+        self._transition_held = 0.0    # s the transition conditions have held
+        self.transition_time = None    # s from reset until first reached (and held)
+        self._just_transitioned = False
+        # The action whose leg targets hold the start pose (prev_action at reset)
+        self.start_action = np.zeros(ACTION_DIM)
+
+        self.use_policy(policy)
+
+    def use_policy(self, name):
+        """Act for policy `name`: its reward weights, episode length and leg
+        action scale. Resets the curriculum reward scales."""
+        self.spec = policy_spec(name)
+        self.policy_name = name
+        self.reward_weights = self.spec["reward_weights"]
+        self.episode_steps = int(round(self.spec["episode_seconds"] / self.control_dt))
+        # Leg action a in [-1, 1] -> target stand + a * action_scale
+        self.leg_action_scale = self.spec["leg_action_scale"]
+        self.action_scale = np.tile(np.asarray(self.leg_action_scale, dtype=np.float64), 2)
+        self.reward_scale = {}
+
     # ---- episode lifecycle -------------------------------------------------
 
     def reset(self, rng=None, joint_noise=0.0, vel_noise=0.0, pose=None):
-        """Reset to a pose resting on the floor: "fold", "stand", or "mid"
+        """Reset to a pose resting on the floor: "fold", "stand", "mid"
         (partway from stand toward fold, at most rise_depth of the way; half
-        the time exactly at rise_depth, else U(rise_depth/2, rise_depth)).
+        the time exactly at rise_depth, else U(rise_depth/2, rise_depth)), or
+        "handoff" (with an rng: a state sampled anywhere in the stand
+        transition, see _handoff_joints / _handoff_velocities; else the stand).
 
         pose=None samples from reset_pose_probs (HARD_START_POSE_PROBS when
         hard_starts is on) when an rng is given, else uses "stand". With an
@@ -414,18 +498,25 @@ class RobotModel:
             if rng is not None and rng.random() >= 0.5:
                 depth = rng.uniform(0.5 * depth, depth)
             q = self.poses["stand"] + depth * (self.poses["fold"] - self.poses["stand"])
+        elif pose == "handoff":
+            q = self.poses["stand"] + (self._handoff_joints(rng) if rng is not None else 0.0)
         else:
             q = self.poses[pose].copy()
-        if rng is not None:
+        if rng is not None and pose != "handoff":
             q += rng.uniform(-joint_noise, joint_noise, size=len(q))
         d.qpos[self.leg_qpos] = np.where(self.q_limited,
                                          np.clip(q, -self.q_half, self.q_half), q)
-        if rng is not None and self.hard_starts:
+        if rng is not None and pose == "handoff":
+            pitch = math.radians(rng.uniform(-TRANSITION_MAX_TILT_DEG, TRANSITION_MAX_TILT_DEG))
+            d.qpos[3:7] = [math.cos(pitch / 2), 0.0, math.sin(pitch / 2), 0.0]
+        elif rng is not None and self.hard_starts:
             max_tilt = STAND_TILT_MAX_DEG if pose == "stand" else FOLD_TILT_MAX_DEG
             d.qpos[3:7] = _random_tilt_quat(rng, max_tilt)
         self._place_on_floor(START_CLEARANCE)
         if rng is not None and vel_noise:
             d.qvel[:] += vel_noise * rng.standard_normal(m.nv)
+        if rng is not None and pose == "handoff":
+            self._handoff_velocities(rng)
         if rng is not None and self.hard_starts and pose == "stand":
             speed, heading = rng.uniform(0, STAND_VEL_MAX), rng.uniform(0, 2 * math.pi)
             d.qvel[0] += speed * math.cos(heading)
@@ -448,14 +539,20 @@ class RobotModel:
         self._leg_floor_any = self._leg_floor
         self._self_contacts_max = self._self_contacts
         self.reset_pose = pose
-        self.risen = pose == "stand"
+        self.risen = pose in STANDING_POSES
         self.rise_time = None
         self._lifted_time = 0.0
         self._just_risen = False
         self._h_prev = float(d.qpos[2])
         self._rise_gain = 0.0
         self._leg_target = d.qpos[self.leg_qpos].copy()   # targets start at the pose
+        self.start_action = np.zeros(ACTION_DIM)
+        self.start_action[:len(LEG_JOINTS)] = np.clip(
+            (self._leg_target - self.poses["stand"]) / self.action_scale, -1.0, 1.0)
         self._slewing = not self.risen
+        self._transition_held = 0.0
+        self.transition_time = None
+        self._just_transitioned = False
         self.cmd = np.zeros(3)
         self.cmd_log = []
         self._pd_tau_max[:] = 0.0
@@ -469,6 +566,68 @@ class RobotModel:
         if self.risen:
             self._new_command(rng)
             self.next_push_time = self._next_push(rng)
+
+    def _handoff_joints(self, rng):
+        """Leg joint offsets from the stand pose for a handoff start: a
+        shared offset U(+-tol) for both legs plus a per-leg part of up to
+        HANDOFF_JOINT_ASYM x tol, clipped to the tolerance."""
+        tol = np.asarray(TRANSITION_JOINT_TOL, dtype=np.float64)
+        shared = np.tile(rng.uniform(-tol, tol), 2)
+        own = rng.uniform(-1.0, 1.0, size=2 * len(tol)) * HANDOFF_JOINT_ASYM * self.transition_tol
+        return np.clip(shared + own, -self.transition_tol, self.transition_tol)
+
+    def _handoff_velocities(self, rng):
+        """Base and leg joint velocities for a handoff start, each uniform
+        within its stand-transition limit (wheel velocities keep the reset
+        noise)."""
+        d = self.data
+        speed, heading = rng.uniform(0.0, TRANSITION_MAX_SPEED), rng.uniform(0, 2 * math.pi)
+        d.qvel[0:3] = [speed * math.cos(heading), speed * math.sin(heading), 0.0]
+        rate, axis = rng.uniform(0.0, TRANSITION_MAX_TILT_RATE), rng.uniform(0, 2 * math.pi)
+        d.qvel[3:5] = [rate * math.cos(axis), rate * math.sin(axis)]
+        d.qvel[5] = rng.uniform(-TRANSITION_MAX_YAW_RATE, TRANSITION_MAX_YAW_RATE)
+        d.qvel[self.leg_dof] = rng.uniform(-TRANSITION_MAX_JOINT_VEL, TRANSITION_MAX_JOINT_VEL,
+                                           size=len(self.leg_dof))
+
+    def at_stand_transition(self):
+        """Whether the robot is in the stand transition right now
+        (globals.TRANSITION_*; it must also hold for TRANSITION_HOLD_S, see
+        transition_ready). Uses the last contact scan."""
+        d = self.data
+        if not self.risen or self._slewing or self._body_floor or self._leg_floor:
+            return False
+        # Both wheels down: off the ground for less than STEP_MIN_AIR_TIME
+        # (tracked once risen), so contact chatter doesn't reset the hold
+        if np.any(self._wheel_air >= STEP_MIN_AIR_TIME - 1e-9):
+            return False
+        if self.tilt_deg() > TRANSITION_MAX_TILT_DEG:
+            return False
+        if float(np.linalg.norm(d.qvel[0:2])) > TRANSITION_MAX_SPEED:
+            return False
+        w = d.qvel[3:6]   # free joint: body-frame angular velocity
+        if math.hypot(w[0], w[1]) > TRANSITION_MAX_TILT_RATE:
+            return False
+        if abs(float((self._base_rot() @ w)[2])) > TRANSITION_MAX_YAW_RATE:
+            return False
+        if np.any(np.abs(d.qpos[self.leg_qpos] - self.poses["stand"])
+                  > self.transition_tol + 1e-9):
+            return False
+        return bool(np.all(np.abs(d.qvel[self.leg_dof]) <= TRANSITION_MAX_JOINT_VEL))
+
+    @property
+    def transition_ready(self):
+        """In the stand transition, continuously for TRANSITION_HOLD_S: the
+        next policy can take over."""
+        return self._transition_held >= TRANSITION_HOLD_S - 1e-9
+
+    def _update_transition(self):
+        """Per policy step: how long the stand transition has held, and the
+        first time it held for TRANSITION_HOLD_S."""
+        self._transition_held = (self._transition_held + self.control_dt
+                                 if self.at_stand_transition() else 0.0)
+        self._just_transitioned = self.transition_ready and self.transition_time is None
+        if self._just_transitioned:
+            self.transition_time = self.time
 
     def _lowest_point(self):
         """Signed distance from the floor to the lowest robot geom (m).
@@ -576,6 +735,7 @@ class RobotModel:
         elif self.time >= self.next_cmd_time:
             self._new_command(rng)
         self._apply_pushes(rng)
+        self._update_transition()
 
         self.last_step_time = t0
         self.step_count += 1
@@ -841,6 +1001,11 @@ class RobotModel:
             return max(0.0, abs(float(d.qvel[2])) - RISE_MAX_VZ) ** 2
         if name == "rise_bonus":
             return 1.0 if self._just_risen else 0.0
+        if name == "handoff_bonus":   # reached by rising (not from a standing start)
+            return 1.0 if self._just_transitioned and self.rise_time is not None else 0.0
+        if name == "stand_pose":
+            err = (d.qpos[self.leg_qpos] - self.poses["stand"]) / self.transition_tol
+            return float(np.mean(err ** 2))
         if name == "z_vel":
             return d.qvel[2] ** 2
         if name == "ang_vel_xy":  # free joint: body-frame angular velocity
@@ -882,12 +1047,13 @@ class RobotModel:
         Returns (total, terms) where terms maps term name -> weighted value;
         a clip shows up as the extra term "positive_clip", so the terms always
         add up to the total. Terms with weight 0, or outside their phase
-        (REWARD_PHASES), are skipped.
+        (REWARD_PHASES), are skipped. The weights are the policy's
+        (reward_weights, see use_policy).
         """
         total = 0.0
         events = 0.0   # STEP_FREE_TERMS: added after the clip
         terms = {}
-        for name, weight in REWARD_WEIGHTS.items():
+        for name, weight in self.reward_weights.items():
             if weight == 0.0 or not self._term_active(name):
                 continue
             weight *= self.reward_scale.get(name, 1.0)
@@ -980,6 +1146,19 @@ class PolicyNetwork(nn.Module):
         Clamping only in std() would zero its gradient above the cap and
         freeze the std there."""
         self.log_std.clamp_(max=math.log(self.MAX_STD))
+
+    @torch.no_grad()
+    def rescale_leg_actions(self, from_scale, to_scale):
+        """Warm start across leg action scales (per leg joint, globals
+        "leg_action_scale"): scale the mean head's leg outputs by
+        from / to, so the leg joint targets stay about the same (exact for
+        small actions, where tanh is linear)."""
+        ratio = torch.as_tensor(np.tile(np.asarray(from_scale, dtype=np.float64)
+                                        / np.asarray(to_scale, dtype=np.float64), 2),
+                                dtype=self.mu.weight.dtype)
+        n_leg = len(ratio)
+        self.mu.weight[:n_leg] *= ratio.unsqueeze(1)
+        self.mu.bias[:n_leg] *= ratio
 
     @torch.no_grad()
     def act(self, obs):

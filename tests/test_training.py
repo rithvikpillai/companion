@@ -149,11 +149,11 @@ def test_fingerprint_tracks_stand_pose(monkeypatch):
     import importlib
     import functions
     import globals as g
-    before = functions.model_fingerprint()["action_mapping"]
+    before = functions.model_fingerprint("rise-stand")["action_mapping"]
     monkeypatch.setattr(g, "STAND_POSE", (-0.4, 0.0, 0.0, 1.0))
     try:
         importlib.reload(functions)
-        assert functions.model_fingerprint()["action_mapping"] != before
+        assert functions.model_fingerprint("rise-stand")["action_mapping"] != before
     finally:
         monkeypatch.undo()
         importlib.reload(functions)
@@ -310,8 +310,7 @@ def test_settle_times():
 
 
 def _ep(**kw):
-    from globals import EPISODE_SECONDS
-    base = dict(ret=0.0, steps=1, survived=EPISODE_SECONDS, terminated=False,
+    base = dict(ret=0.0, steps=1, survived=10.0, terminated=False,
                 max_tilt=1.0, max_drift=0.0)
     base.update(kw)
     return train.EpisodeStats(**base)
@@ -319,82 +318,119 @@ def _ep(**kw):
 
 def test_scenario_pass_rules():
     sc = {"rise_within": 3.0, "max_v_err": 0.1, "settle_within": 2.0}
-    assert train.scenario_passed(sc, _ep(rise_time=2.0, mean_v_err=0.05, settle_times=[1.0]))
-    assert not train.scenario_passed(sc, _ep(rise_time=None, mean_v_err=0.05))
-    assert not train.scenario_passed(sc, _ep(rise_time=4.0, mean_v_err=0.05))
-    assert not train.scenario_passed(sc, _ep(rise_time=2.0, mean_v_err=float("nan")))
-    assert not train.scenario_passed(sc, _ep(rise_time=2.0, mean_v_err=0.05,
-                                             settle_times=[float("inf")]))
-    assert not train.scenario_passed({}, _ep(terminated=True))
+
+    def ok(ep):
+        return train.scenario_passed(sc, ep, 10.0)
+
+    assert ok(_ep(rise_time=2.0, mean_v_err=0.05, settle_times=[1.0]))
+    assert not ok(_ep(rise_time=None, mean_v_err=0.05))
+    assert not ok(_ep(rise_time=4.0, mean_v_err=0.05))
+    assert not ok(_ep(rise_time=2.0, mean_v_err=float("nan")))
+    assert not ok(_ep(rise_time=2.0, mean_v_err=0.05, settle_times=[float("inf")]))
+    assert not train.scenario_passed({}, _ep(terminated=True), 10.0)
+    assert not train.scenario_passed({}, _ep(survived=9.0), 10.0)     # must last the episode
+    handoff = {"transition_within": 5.0}
+    assert train.scenario_passed(handoff, _ep(transition_time=4.0), 10.0)
+    assert not train.scenario_passed(handoff, _ep(transition_time=None), 10.0)
+    assert not train.scenario_passed(handoff, _ep(transition_time=6.0), 10.0)
 
 
 def test_scenario_targets_capped_at_curriculum():
-    from classes import CommandSampler, PushSchedule
-    from globals import EVAL_SCENARIOS, EVAL_SEEDS
+    from classes import CommandSampler, PushSchedule, policy_spec
     from globals import CMD_V_MAX_LIMIT, CMD_VY_MAX_LIMIT, CMD_W_MAX_LIMIT
-    specs = train.scenario_specs(CommandSampler(0.3, 0.2, 0.1), PushSchedule(0.4))
-    assert len(specs) == len(EVAL_SCENARIOS) * len(EVAL_SEEDS)
+    spec = policy_spec("stand-drive-turn")
+    specs = train.scenario_specs("stand-drive-turn", CommandSampler(0.3, 0.2, 0.1),
+                                 PushSchedule(0.4))
+    assert len(specs) == len(spec["scenarios"]) * len(spec["eval_seeds"])
     for sc, _seed, cmd, push in specs:
         assert np.all(np.abs(cmd) <= [0.3, 0.1, 0.2]) and push <= 0.4
+        assert sc["pose"] == "handoff"     # from anywhere in the stand transition
     by_name = {sc["name"]: (cmd, push) for sc, _s, cmd, push in specs}
     assert by_name["drive"][0] == (0.3, 0.0, 0.0)
     assert by_name["strafe"][0] == (0.0, 0.1, 0.0)
     assert by_name["omni"][0] == (0.3, 0.1, 0.2)
-    assert by_name["push_stand"][1] == 0.4
     full = train.scenario_specs(
+        "stand-drive-turn",
         CommandSampler(CMD_V_MAX_LIMIT, CMD_W_MAX_LIMIT, CMD_VY_MAX_LIMIT), PushSchedule(2.5))
     full = {sc["name"]: cmd for sc, _s, cmd, _p in full}
     assert full["drive"] == (CMD_V_MAX_LIMIT, 0.0, 0.0)
     assert full["omni"] == (CMD_V_MAX_LIMIT, CMD_VY_MAX_LIMIT, CMD_W_MAX_LIMIT)
+    rise = train.scenario_specs("rise-stand", CommandSampler(), PushSchedule())
+    assert {sc["name"] for sc, *_ in rise} == {"rise"}
+    assert len(rise) == len(policy_spec("rise-stand")["eval_seeds"])
+    assert all(cmd == (0.0, 0.0, 0.0) and sc["pose"] == "fold" for sc, _s, cmd, _p in rise)
 
 
-def test_evaluate_runs_every_scenario(agent):
-    from classes import CommandSampler, PushSchedule
-    from globals import EVAL_SCENARIOS, EVAL_SEEDS
-    result = train.evaluate(train.make_eval_robots(), agent,
+@pytest.mark.parametrize("policy", ["rise-stand", "stand-drive-turn"])
+def test_evaluate_runs_every_scenario(policy):
+    from classes import CommandSampler, PushSchedule, policy_spec
+    spec = policy_spec(policy)
+    torch.manual_seed(0)
+    agent = train.Agent.create(policy)
+    result = train.evaluate(train.make_eval_robots(policy), agent,
                             CommandSampler(), PushSchedule())
-    assert set(result.scenarios) == {sc["name"] for sc in EVAL_SCENARIOS}
-    assert all(s["total"] == len(EVAL_SEEDS) for s in result.scenarios.values())
-    assert len(result.episodes) == len(EVAL_SCENARIOS) * len(EVAL_SEEDS)
+    assert set(result.scenarios) == {sc["name"] for sc in spec["scenarios"]}
+    assert all(s["total"] == len(spec["eval_seeds"]) for s in result.scenarios.values())
+    assert len(result.episodes) == len(spec["scenarios"]) * len(spec["eval_seeds"])
     folds = [ep for ep in result.episodes if ep.pose == "fold"]
-    assert {ep.scenario for ep in folds} == {"rise"}
+    assert {ep.scenario for ep in folds} == ({"rise"} if policy == "rise-stand" else set())
 
 
 # ---------------------------------------------------------------------------
-# Staged command curriculum: stand -> drive -> drive_turn
+# Staged curricula, one per policy
 # ---------------------------------------------------------------------------
 
-def _stage_names():
-    from globals import CMD_STAGES
-    return [s["name"] for s in CMD_STAGES]
+def _stage_names(policy):
+    from classes import policy_spec
+    return [s["name"] for s in policy_spec(policy)["stages"]]
 
 
-def test_command_curriculum_walks_the_stages():
+def _advance(cur, name):
+    from globals import CMD_STAGE_STREAK
+    for _ in range(CMD_STAGE_STREAK - 1):
+        cur.update(True)
+    assert cur.update(True).startswith("advanced") and cur.name == name
+
+
+def test_rise_stand_curriculum_walks_its_stages():
     from classes import CommandSampler, PushSchedule, RobotModel
-    from globals import (CMD_STAGE_STREAK, CMD_STEPS, CMD_V_MAX_LIMIT, CMD_V_MAX_START,
-                         CMD_VY_MAX_LIMIT, CMD_VY_MAX_START, CMD_W_MAX_LIMIT,
-                         CMD_W_MAX_START, SUCCESS_MIN_PUSH)
-    robots = [RobotModel()]
+    robots = [RobotModel(policy="rise-stand")]
     s, pushes = CommandSampler(), PushSchedule()
     rise = train.RiseCurriculum(robots)
-    push = train.PushCurriculum(pushes, robots)
-    cur = train.CommandCurriculum(s, robots=robots, rise=rise, push=push)
-    assert _stage_names() == ["rise", "stand", "drive", "lateral", "drive_turn", "push"]
+    cur = train.CommandCurriculum(s, "rise-stand", robots=robots, rise=rise,
+                                  push=train.PushCurriculum(pushes, robots))
+    assert _stage_names("rise-stand") == ["rise", "hold"]
     rng = np.random.default_rng(0)
-
-    def advance(name):
-        for _ in range(CMD_STAGE_STREAK - 1):
-            cur.update(True)
-        assert cur.update(True).startswith("advanced") and cur.name == name
-
     # Rise: zero commands, mostly mid starts; waits for the rise depth
     assert cur.name == "rise" and not np.any([s.sample(rng) for _ in range(50)])
     assert "mid" in robots[0].reset_pose_probs and not robots[0].pushes_enabled
+    assert cur.scenarios == ("rise",)
     for _ in range(5):
         assert cur.update(True) == "" and cur.name == "rise"
+    assert not cur.complete
     robots[0].rise_depth = 1.0
-    advance("stand")
-    advance("drive")
+    _advance(cur, "hold")
+    assert cur.is_last and cur.complete
+    assert not np.any([s.sample(rng) for _ in range(50)])   # never a command
+    assert cur.update(True) == "" and cur.name == "hold"     # nowhere further
+    assert cur.state()["rise_depth"] == 1.0
+    assert robots[0].reward_scale["joint_acc"] == pytest.approx(0.36)
+
+
+def test_stand_drive_turn_curriculum_walks_its_stages():
+    from classes import CommandSampler, PushSchedule, RobotModel
+    from globals import (CMD_STEPS, CMD_V_MAX_LIMIT, CMD_V_MAX_START, CMD_VY_MAX_LIMIT,
+                         CMD_VY_MAX_START, CMD_W_MAX_LIMIT, CMD_W_MAX_START)
+    robots = [RobotModel(policy="stand-drive-turn")]
+    s, pushes = CommandSampler(), PushSchedule()
+    push = train.PushCurriculum(pushes, robots)
+    cur = train.CommandCurriculum(s, "stand-drive-turn", robots=robots, push=push)
+    assert _stage_names("stand-drive-turn") == ["stand", "drive", "lateral", "turn"]
+    rng = np.random.default_rng(0)
+    # Stand: zero commands, handoff starts only (no rising at all)
+    assert cur.name == "stand" and not np.any([s.sample(rng) for _ in range(50)])
+    assert robots[0].reset_pose_probs == {"handoff": 1.0}
+    _advance(cur, "drive")
     # Drive: v starts at its start range, vy and w stay 0
     assert s.v_max == pytest.approx(CMD_V_MAX_START) and s.vy_max == 0.0 and s.w_max == 0.0
     cmds = np.array([s.sample(rng) for _ in range(200)])
@@ -405,35 +441,28 @@ def test_command_curriculum_walks_the_stages():
         widened += 1
     assert s.v_max == pytest.approx(CMD_V_MAX_LIMIT)
     assert widened == int(np.ceil((CMD_V_MAX_LIMIT - CMD_V_MAX_START) / CMD_STEPS["v"]))
-    advance("lateral")
+    _advance(cur, "lateral")
     # Lateral: v stays at its limit, vy starts
     assert s.v_max == pytest.approx(CMD_V_MAX_LIMIT) and s.vy_max == pytest.approx(CMD_VY_MAX_START)
     cmds = np.array([s.sample(rng) for _ in range(200)])
     assert np.any(cmds[:, 1] != 0.0) and np.all(cmds[:, 2] == 0.0)
     while not cur.at_stage_limit():
         cur.update(True)
-    advance("drive_turn")
+    _advance(cur, "turn")
     assert s.vy_max == pytest.approx(CMD_VY_MAX_LIMIT) and s.w_max == pytest.approx(CMD_W_MAX_START)
+    assert set(cur.scenarios) == {"stand", "drive", "strafe", "turn", "drive_turn", "omni"}
+    assert not cur.complete
     while not cur.at_stage_limit():
         cur.update(True)
-    assert not push.enabled
-    advance("push")
-    # Push: pushes on; complete once pushes reach SUCCESS_MIN_PUSH
-    assert push.enabled and robots[0].pushes_enabled and not cur.complete
-    assert set(cur.scenarios) == {sc["name"] for sc in train.EVAL_SCENARIOS}
-    while pushes.max_vel < SUCCESS_MIN_PUSH - 1e-9:
-        push.update(1.0)
-    assert robots[0].hard_starts
-    assert cur.complete and cur.is_last
+    assert cur.complete and cur.is_last and not push.enabled
     assert s.w_max == pytest.approx(CMD_W_MAX_LIMIT)
-    assert cur.update(True) == "" and cur.name == "push"  # nowhere further
-    state = cur.state()
-    assert state["rise_depth"] == 1.0 and state["push_max"] == pytest.approx(pushes.max_vel)
+    assert cur.update(True) == "" and cur.name == "turn"     # nowhere further
+    assert robots[0].reward_scale["joint_acc"] == pytest.approx(1.0)
 
 
 def test_command_curriculum_needs_consecutive_passes_at_the_limit():
     from classes import CommandSampler
-    cur = train.CommandCurriculum(CommandSampler(), stage=1)   # stand
+    cur = train.CommandCurriculum(CommandSampler(), "stand-drive-turn", stage=0)   # stand
     cur.update(True)
     cur.update(False)            # breaks the streak
     cur.update(True)
@@ -442,16 +471,15 @@ def test_command_curriculum_needs_consecutive_passes_at_the_limit():
     assert cur.name == "drive"
 
 
-def test_command_curriculum_narrows_after_two_failures_not_below_start():
+def test_command_curriculum_narrows_after_failures_not_below_start():
     from classes import CommandSampler
-    from globals import CMD_STEPS, CMD_V_MAX_START
+    from globals import CMD_NARROW_AFTER, CMD_STEPS, CMD_V_MAX_START
     s = CommandSampler()
-    cur = train.CommandCurriculum(s, stage=2)   # drive
+    cur = train.CommandCurriculum(s, "stand-drive-turn", stage=1)   # drive
     step = CMD_STEPS["v"]
     cur.update(True)
     cur.update(True)
     assert s.v_max == pytest.approx(CMD_V_MAX_START + 2 * step)
-    from globals import CMD_NARROW_AFTER
     for _ in range(CMD_NARROW_AFTER - 1):
         assert cur.update(False) == ""
     assert cur.update(False) == "narrowed"
@@ -460,33 +488,36 @@ def test_command_curriculum_narrows_after_two_failures_not_below_start():
         cur.update(False)
     assert s.v_max == pytest.approx(CMD_V_MAX_START)
     assert cur.name == "drive"   # never demoted to an earlier stage
-    stand = train.CommandCurriculum(CommandSampler(), stage=1)
+    stand = train.CommandCurriculum(CommandSampler(), "stand-drive-turn", stage=0)
     assert stand.update(False) == "" and stand.update(False) == ""
 
 
 def test_command_curriculum_state_roundtrip():
     from classes import CommandSampler
-    a = train.CommandCurriculum(CommandSampler(), stage=2)
+    a = train.CommandCurriculum(CommandSampler(), "stand-drive-turn", stage=1)
     a.update(True)
-    b = train.CommandCurriculum(CommandSampler())
+    b = train.CommandCurriculum(CommandSampler(), "stand-drive-turn")
     b.restore(a.state())
     assert b.state() == a.state() and b.name == "drive"
     assert b.sampler.types == a.sampler.types and b.sampler.probs == a.sampler.probs
 
 
-def test_evaluation_runs_only_the_stage_scenarios(agent):
-    from classes import CommandSampler, PushSchedule
-    from globals import EVAL_SEEDS
-    specs = train.scenario_specs(CommandSampler(), PushSchedule(), names=("stand",))
-    assert {sc["name"] for sc, *_ in specs} == {"stand"} and len(specs) == len(EVAL_SEEDS)
-    cur = train.CommandCurriculum(CommandSampler(), stage=2)
-    result = train.evaluate(train.make_eval_robots(), agent, cur.sampler,
-                            PushSchedule(), names=cur.eval_names)
-    assert set(result.scenarios) == {"rise", "stand", "drive"}
-    assert cur.scenarios == ("stand", "drive")   # rise is monitored, not gating
+def test_evaluation_runs_only_the_stage_scenarios():
+    from classes import CommandSampler, PushSchedule, policy_spec
+    torch.manual_seed(0)
+    agent = train.Agent.create("stand-drive-turn")
+    seeds = policy_spec("stand-drive-turn")["eval_seeds"]
+    specs = train.scenario_specs("stand-drive-turn", CommandSampler(), PushSchedule(),
+                                 names=("stand",))
+    assert {sc["name"] for sc, *_ in specs} == {"stand"} and len(specs) == len(seeds)
+    cur = train.CommandCurriculum(CommandSampler(), "stand-drive-turn", stage=1)
+    robots = train.make_eval_robots("stand-drive-turn")
+    result = train.evaluate(robots, agent, cur.sampler, PushSchedule(), names=cur.eval_names)
+    assert set(result.scenarios) == {"stand", "drive"} == set(cur.scenarios)
     with pytest.raises(ValueError):
-        train.evaluate(train.make_eval_robots(), agent, cur.sampler, PushSchedule(),
-                       names=("nope",))
+        train.evaluate(robots, agent, cur.sampler, PushSchedule(), names=("nope",))
+    with pytest.raises(ValueError):      # a scenario of another policy
+        train.evaluate(robots, agent, cur.sampler, PushSchedule(), names=("rise",))
 
 
 def test_commands_use_a_fixed_scale_not_running_stats():

@@ -2,13 +2,18 @@
 
 Constants only: nothing in this module is mutated at runtime. Per-run state
 (run directory, log lines) lives in `functions.RunLogger`.
+
+The robot is controlled by several policies, each trained on its own and
+chained at stable transition points (see POLICIES at the end of the file):
+
+    fold --[rise-stand]--> stand transition --[stand-drive-turn]--> driving
 """
 
 # ---------------------------------------------------------------------------
 # Task definition
 # ---------------------------------------------------------------------------
 SCENE_PATH = "scene.xml"
-WEIGHTS_DIR = "weights"
+WEIGHTS_DIR = "weights"          # runs go to WEIGHTS_DIR/<policy>/run_<time>/
 
 import math
 
@@ -64,7 +69,7 @@ EVAL_JOINT_NOISE = 0.05
 EVAL_VEL_NOISE = 0.2
 
 # Episode
-EPISODE_SECONDS = 20         # episode time limit (s)
+EPISODE_SECONDS = 20         # default episode time limit (s); POLICIES can override it
 # Terminal penalties are in return units: per-step rewards are weight * control_dt
 # (see REWARD_WEIGHTS), so a full second of perfect tracking earns ~sum(weights).
 FALL_PENALTY = 2.0           # terminal penalty for a crash (contact, tilt, height, drift)
@@ -116,7 +121,7 @@ FOLD_FLOOR_BODIES = ["left_thigh", "right_thigh", "left_shin", "right_shin"]
 # hip yaw reaches +-94 deg, so the wheels can be steered sideways for lateral
 # driving. Hip roll gets only +-0.1 rad: at +-0.25 the policy rolled both hips
 # inward while driving, hitting the hip yaw motors on the torso and falling.
-LEG_ACTION_SCALE = (1.1, 0.1, 1.65, 1.8)
+LEG_ACTION_SCALE = (1.1, 0.1, 1.65, 1.8)   # default; POLICIES can override it
 LEG_KP = 40.0
 LEG_KD = 2.0
 # Torque limits are read from each actuator's ctrlrange in scene.xml.
@@ -150,10 +155,12 @@ CMD_VY_MAX_LIMIT = 3.0
 CMD_W_MAX_LIMIT = 4.0
 CMD_STEPS = {"v": 0.5, "vy": 0.25, "w": 0.25}   # range change per evaluation
 
-# Curriculum, in stages (train.CommandCurriculum). Each stage sets the
-# training reset mix ("poses"), command mix ("types", over the CMD_TYPE_PROBS
-# kinds), whether random pushes and hard starts are on, and the evaluation
-# scenarios that must pass (None = all). "grow" is what the stage widens:
+# Curriculum stages are set per policy (POLICIES "stages", run by
+# train.CommandCurriculum). Each stage sets the training reset mix ("poses"),
+# command mix ("types", over the CMD_TYPE_PROBS kinds), whether random pushes
+# and hard starts are on, and the evaluation scenarios that must pass
+# ("scenarios", None = all of the policy's; "monitor" ones are run and logged
+# but don't gate). "grow" is what the stage widens:
 #   - "v" / "vy" / "w": a command range. It starts at CMD_*_MAX_START; ranges
 #     grown by earlier stages stay at their limits, ranges not grown yet are 0.
 #     It widens by CMD_STEPS after each evaluation in which all the stage's
@@ -163,33 +170,6 @@ CMD_STEPS = {"v": 0.5, "vy": 0.25, "w": 0.25}   # range change per evaluation
 #   - "push": the push strength (PushCurriculum), up to SUCCESS_MIN_PUSH;
 #   - once it is at its limit (None = nothing to grow), the next stage starts
 #     after CMD_STAGE_STREAK passing evaluations in a row.
-# Each stage keeps some stand commands and mid starts so earlier skills
-# aren't forgotten. From the drive stage on, rising is practised and evaluated
-# ("monitor": logged) but doesn't gate the command ranges, so a flaky rise
-# doesn't block driving progress; the final stage checks everything again.
-_KEEP_RISING = {"mid": 0.2, "stand": 0.8}   # keep practising the rise (not gated, below)
-CMD_STAGES = [
-    {"name": "rise", "grow": "rise", "poses": {"mid": 0.6, "stand": 0.4},
-     "types": {"stand": 1.0},
-     "scenarios": ("rise", "stand")},
-    {"name": "stand", "grow": None, "poses": {"mid": 0.5, "stand": 0.5},
-     "types": {"stand": 1.0},
-     "scenarios": ("rise", "stand")},
-    {"name": "drive", "grow": "v", "poses": _KEEP_RISING,
-     "types": {"stand": 0.25, "straight": 0.75},
-     "scenarios": ("stand", "drive"), "monitor": ("rise",)},
-    {"name": "lateral", "grow": "vy", "poses": _KEEP_RISING,
-     "types": {"stand": 0.2, "straight": 0.3, "lateral": 0.5},
-     "scenarios": ("stand", "drive", "strafe"), "monitor": ("rise",)},
-    {"name": "drive_turn", "grow": "w", "poses": _KEEP_RISING,
-     "types": CMD_TYPE_PROBS,
-     "scenarios": ("stand", "drive", "strafe", "turn", "drive_turn", "omni"),
-     "monitor": ("rise",)},
-    {"name": "push", "grow": "push", "poses": _KEEP_RISING,
-     "pushes": True, "hard_starts": True,
-     "types": CMD_TYPE_PROBS,
-     "scenarios": None},
-]
 CMD_STAGE_STREAK = 2             # passes in a row at a stage's limit to move on
 CMD_NARROW_AFTER = 3             # failures in a row that narrow a command range (at 2,
                                  # drive flip-flopped between +-0.3 and +-0.8 m/s)
@@ -242,7 +222,8 @@ OBS_DIM = sum(size for _, size, _ in OBS_LAYOUT)
 # ---------------------------------------------------------------------------
 ONLY_POSITIVE_REWARDS = True     # clip the rate terms' sum at >= 0 each step, so
                                  # staying alive never costs reward
-STEP_FREE_TERMS = frozenset({"com_support", "rise_progress", "rise_bonus"})
+STEP_FREE_TERMS = frozenset({"com_support", "rise_progress", "rise_bonus", "handoff_bonus"})
+# Defaults for every policy; POLICIES "reward_weights" override single terms.
 REWARD_WEIGHTS = {
     "lin_vel_tracking":  7.5,     # exp(-|v_cmd_xy - v_xy|^2 / sigma^2), heading frame
     "ang_vel_tracking":  4.0,     # exp(-(w_cmd - w_z)^2 / sigma^2), same kernel
@@ -281,6 +262,11 @@ REWARD_WEIGHTS = {
                                   # if the episode ends before rising (jumping up and
                                   # tipping over at the top used to keep it)
     "rise_bonus":       10.0,     # 1 on the step the robot first counts as risen
+    "stand_pose":        0.0,     # mean over leg joints of ((q - q_stand) / TRANSITION_JOINT_TOL)^2
+                                  # with a zero command: 1 at the transition's edge. Pulls
+                                  # the stance into the stand transition (set per policy)
+    "handoff_bonus":     0.0,     # 1 on the step the robot first reaches the stand
+                                  # transition after rising from a fold / mid start
 }
 
 # When each term applies (default "always"):
@@ -298,11 +284,12 @@ REWARD_PHASES = {
     "joint_acc": "risen",        # rising from the fold is explosive by nature
     "stand_still": "stand_cmd",
     "stand_upright": "zero_cmd",  # rising too (the rise needs it to stay upright)
+    "stand_pose": "stand_cmd",
 }
 # Terms whose weight grows with the curriculum: (scale at the first stage,
-# scale at the last), linear in the stage index. joint_acc starts low so hip
-# yaw can still help balance early on, and damps that motion by the end.
-REWARD_CURRICULUM = {"joint_acc": (0.2, 1.0)}
+# scale at the last), linear in the stage index; set per policy (POLICIES
+# "reward_curriculum"). joint_acc starts low so hip yaw can still help balance
+# early on, and damps that motion by the end.
 JOINT_ACC_CAP = 3e4              # per-step cap on the joint_acc term: impacts (falls,
                                  # pushes) spike it far above any steady motion
 TRACKING_SCALE = 16.0            # tracking kernel exp(-TRACKING_SCALE * err^2), i.e. a
@@ -353,16 +340,21 @@ N_ENVS = 32                  # environments stepped together (ROLLOUT_STEPS / N_
 MAX_GRAD_NORM = 0.5
 
 # Evaluation / saving
-EVAL_SEEDS = (42, 43, 44)    # every scenario runs once per seed
+EVAL_SEEDS = (42, 43, 44)    # every scenario runs once per seed (POLICIES can override)
 EVAL_EVERY = 10              # evaluate every N iterations
 
-# Evaluation scenarios. Every episode must also survive the full episode.
+# Evaluation scenarios, shared by all policies: each policy lists the ones it
+# is judged on (POLICIES "scenarios"). Every episode must also survive the
+# full episode.
 # "cmd" (vx, vy, w) and "push" are targets, capped at the current curriculum
 # levels (so early evaluations test what training has reached). Command
 # targets are the range limits, so after the cap each evaluation tests the
 # edge of the range currently being trained. Each stage runs only its own
-# scenarios (CMD_STAGES). Pass conditions:
+# scenarios (POLICIES "stages"). "handoff" starts are sampled anywhere in the
+# stand transition (see below), where the rise-stand policy hands over.
+# Pass conditions:
 #   rise_within    rise from the fold within this many seconds
+#   transition_within  reach (and hold) the stand transition within this many s
 #   max_speed      mean horizontal speed (m/s) once settled
 #   max_mean_tilt  mean tilt (deg) once risen
 #   max_v_err      mean |v_cmd_xy - v_xy| (m/s) once settled, relaxed to
@@ -373,20 +365,24 @@ EVAL_EVERY = 10              # evaluate every N iterations
 _PUSHES = (5.0, 10.0, 15.0)
 _V, _VY, _W = CMD_V_MAX_LIMIT, CMD_VY_MAX_LIMIT, CMD_W_MAX_LIMIT
 EVAL_SCENARIOS = [
-    {"name": "stand", "pose": "stand", "cmd": (0.0, 0.0, 0.0),
-     "max_speed": 0.05, "max_mean_tilt": 5.0},
+    # rise-stand: from the full fold, rise, then reach the stand transition (the
+    # handoff to stand-drive-turn) and keep standing still
     {"name": "rise", "pose": "fold", "cmd": (0.0, 0.0, 0.0),
-     "rise_within": 4.0, "max_speed": 0.05},
+     "rise_within": 4.0, "transition_within": 5.0, "max_speed": 0.05},
+    # stand-drive-turn: from anywhere in the stand transition
+    {"name": "stand", "pose": "handoff", "cmd": (0.0, 0.0, 0.0),
+     "max_speed": 0.05, "max_mean_tilt": 5.0},
     # max_w_err: driving straight must stay straight (without it, drive passed
     # while yawing at 0.2-0.4 rad/s)
-    {"name": "drive", "pose": "stand", "cmd": (_V, 0.0, 0.0), "max_v_err": 0.15,
+    {"name": "drive", "pose": "handoff", "cmd": (_V, 0.0, 0.0), "max_v_err": 0.15,
      "max_w_err": 0.15},
-    {"name": "strafe", "pose": "stand", "cmd": (0.0, _VY, 0.0), "max_v_err": 0.1},
-    {"name": "turn", "pose": "stand", "cmd": (0.0, 0.0, _W), "max_w_err": 0.1},
-    {"name": "drive_turn", "pose": "stand", "cmd": (_V, 0.0, _W),
+    {"name": "strafe", "pose": "handoff", "cmd": (0.0, _VY, 0.0), "max_v_err": 0.1},
+    {"name": "turn", "pose": "handoff", "cmd": (0.0, 0.0, _W), "max_w_err": 0.1},
+    {"name": "drive_turn", "pose": "handoff", "cmd": (_V, 0.0, _W),
      "max_v_err": 0.1, "max_w_err": 0.1},
-    {"name": "omni", "pose": "stand", "cmd": (_V, _VY, _W),
+    {"name": "omni", "pose": "handoff", "cmd": (_V, _VY, _W),
      "max_v_err": 0.15, "max_w_err": 0.15},
+    # Pushes: not used by any policy yet (a later stage or policy)
     {"name": "push_stand", "pose": "stand", "cmd": (0.0, 0.0, 0.0), "push": 1.5,
      "push_times": _PUSHES, "settle_speed": 0.1, "settle_within": 2.0},
     {"name": "push_drive", "pose": "stand", "cmd": (2.0, 0.0, 0.0), "push": 1.5,
@@ -429,3 +425,93 @@ STAND_VEL_MAX = 0.5            # random initial horizontal base speed for stand 
 # Stepping metric: a wheel counts as having stepped when it stays off the
 # ground (normalized force < CONTACT_FORCE_THRESHOLD) for at least this long.
 STEP_MIN_AIR_TIME = 0.05       # s
+
+# ---------------------------------------------------------------------------
+# Stand transition: the stable state where rise-stand hands over to
+# stand-drive-turn
+# ---------------------------------------------------------------------------
+# A box in state space that both policies agree on. rise-stand is trained and
+# judged on reaching it (and holding it for TRANSITION_HOLD_S); stand-drive-turn
+# is trained and judged from "handoff" starts sampled anywhere inside it. So
+# the handoff works by construction, without training the policies together.
+# The robot is at the transition when, all at once:
+#   - it has risen, both wheels are down, nothing else touches the floor, and
+#     the rise rate limit is released (the policy has full control);
+#   - tilt <= TRANSITION_MAX_TILT_DEG;
+#   - horizontal speed <= TRANSITION_MAX_SPEED, |yaw rate| <= TRANSITION_MAX_YAW_RATE,
+#     |roll / pitch rate| <= TRANSITION_MAX_TILT_RATE;
+#   - every leg joint is within TRANSITION_JOINT_TOL of STAND_POSE and moving
+#     slower than TRANSITION_MAX_JOINT_VEL.
+TRANSITION_HOLD_S = 0.5          # s the conditions must hold continuously
+TRANSITION_MAX_TILT_DEG = 5.0
+TRANSITION_MAX_SPEED = 0.1       # m/s
+TRANSITION_MAX_YAW_RATE = 0.2    # rad/s
+TRANSITION_MAX_TILT_RATE = 0.3   # rad/s, |(w_x, w_y)| in the base frame
+TRANSITION_JOINT_TOL = (0.15, 0.05, 0.1, 0.15)   # rad per leg joint (hip pitch, roll,
+                                                 # yaw, knee) around STAND_POSE
+TRANSITION_MAX_JOINT_VEL = 1.0   # rad/s, every leg joint
+# Handoff starts (stand-drive-turn training and evaluation) sample every
+# quantity above uniformly within its limit. The joint offset is shared by
+# both legs plus a per-leg part of up to this fraction of the tolerance (a
+# large left/right difference would leave one wheel in the air), and the tilt
+# is pitch only (a roll would lift a wheel).
+HANDOFF_JOINT_ASYM = 0.25
+
+# ---------------------------------------------------------------------------
+# Policies, in chain order. Each is trained on its own:
+#   python train.py --policy <name>
+# Per policy:
+#   stages             curriculum stages (CMD_STAGES format above)
+#   scenarios          EVAL_SCENARIOS names it is judged on
+#   episode_seconds    episode time limit
+#   leg_action_scale   leg action -> joint target scale (see LEG_ACTION_SCALE)
+#   reward_weights     overrides of single REWARD_WEIGHTS terms
+#   reward_curriculum  REWARD_CURRICULUM-style weight ramps over its stages
+#   eval_seeds         seeds every scenario runs with
+# ---------------------------------------------------------------------------
+POLICIES = {
+    # Rise from the fold and stand still in the stand transition. Mid starts
+    # deepen to the full fold (RiseCurriculum); stand starts teach balancing.
+    "rise-stand": {
+        "stages": [
+            {"name": "rise", "grow": "rise", "poses": {"mid": 0.6, "stand": 0.4},
+             "types": {"stand": 1.0}, "scenarios": ("rise",)},
+            {"name": "hold", "grow": None, "poses": {"mid": 0.8, "stand": 0.2},
+             "types": {"stand": 1.0}, "scenarios": ("rise",)},
+        ],
+        "scenarios": ("rise",),
+        # Rise (~1.5-2 s) + reaching the transition + several seconds standing
+        "episode_seconds": 10.0,
+        # Hip yaw only +-0.3 rad: rising and standing don't steer, and the full
+        # +-1.65 made exploration swing the wheels by ~0.5 rad
+        "leg_action_scale": (1.1, 0.1, 0.3, 1.8),
+        "reward_weights": {"stand_pose": -5.0, "handoff_bonus": 10.0},
+        "reward_curriculum": {"joint_acc": (0.2, 0.36)},
+        "eval_seeds": (42, 43, 44, 45, 46, 47),   # one cheap scenario: more seeds
+    },
+    # From anywhere in the stand transition: stand, drive forward / backward,
+    # strafe, turn and combine them, following (vx, vy, w).
+    "stand-drive-turn": {
+        "stages": [
+            {"name": "stand", "grow": None, "poses": {"handoff": 1.0},
+             "types": {"stand": 1.0}, "scenarios": ("stand",)},
+            {"name": "drive", "grow": "v", "poses": {"handoff": 1.0},
+             "types": {"stand": 0.25, "straight": 0.75},
+             "scenarios": ("stand", "drive")},
+            {"name": "lateral", "grow": "vy", "poses": {"handoff": 1.0},
+             "types": {"stand": 0.2, "straight": 0.3, "lateral": 0.5},
+             "scenarios": ("stand", "drive", "strafe")},
+            {"name": "turn", "grow": "w", "poses": {"handoff": 1.0},
+             "types": CMD_TYPE_PROBS, "scenarios": None},
+        ],
+        "scenarios": ("stand", "drive", "strafe", "turn", "drive_turn", "omni"),
+        "episode_seconds": 20.0,
+        "leg_action_scale": LEG_ACTION_SCALE,
+        # stand_pose lighter than in rise-stand: with a zero command it brings
+        # the stance back toward the transition without fighting the balance
+        "reward_weights": {"stand_pose": -2.0},
+        "reward_curriculum": {"joint_acc": (0.36, 1.0)},
+        "eval_seeds": EVAL_SEEDS,
+    },
+}
+POLICY_ORDER = tuple(POLICIES)   # chain order

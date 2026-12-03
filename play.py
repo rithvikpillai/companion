@@ -1,9 +1,15 @@
-"""Drive a trained policy around the MuJoCo viewer with the keyboard.
+"""Drive the chained policies around the MuJoCo viewer with the keyboard.
 
-  python play.py                       newest weights/run_*/training_current_best.pt
-  python play.py --load weights\\run_...\\t1000_....pt
+The robot starts folded; rise-stand gets it up, and once it has held the
+stand transition, stand-drive-turn takes over and follows the keys
+(chain.PolicyChain).
+
+  python play.py                       newest best checkpoint of each policy
+  python play.py --rise CKPT --drive CKPT
+  python play.py --drive none          rise-stand only (rise and stand)
+  python play.py --rise none           stand-drive-turn only (from the stand)
   python play.py --full_range          allow commands beyond the trained ranges
-  python play.py --pose fold           start (and reset) from the fold
+  python play.py --pose stand          start (and reset) standing
   python play.py --debug_keys          print every key code the viewer passes on
 
 Keys (in the viewer window):
@@ -18,13 +24,13 @@ Held keys ramp the command toward +/- (speed cap x trained range) at a fixed
 acceleration, and releasing them ramps it back to 0. Holding keys needs
 Windows (keys are polled with GetAsyncKeyState while the viewer has focus);
 elsewhere each tap steps the command by 10% of the range instead.
-Commands are clamped to the ranges the checkpoint was trained on (its saved
-curriculum), or to the full ranges for checkpoints without one. The camera
-follows the robot; Ctrl + right-drag on the robot pushes it. When the robot
-falls, it is reset after a short pause.
+Commands are clamped to the ranges the stand-drive-turn checkpoint was
+trained on (its saved curriculum), or to the full ranges for checkpoints
+without one. Until the handoff the command is 0. The camera follows the
+robot; Ctrl + right-drag on the robot pushes it. When the robot falls, it is
+reset after a short pause.
 """
 import argparse
-import glob
 import os
 import sys
 import threading
@@ -33,12 +39,11 @@ import time
 import mujoco
 import mujoco.viewer
 import numpy as np
-import torch
 
+from chain import (DRIVE, RISE, PolicyChain, find_latest_checkpoint, load_policy,
+                   trained_ranges)
 from classes import RobotModel
-from functions import BEST_CHECKPOINT_NAME, IncompatibleCheckpoint, load_checkpoint
-from globals import (ACTION_DIM, CMD_V_MAX_LIMIT, CMD_VY_MAX_LIMIT, CMD_W_MAX_LIMIT,
-                     WEIGHTS_DIR)
+from globals import CMD_V_MAX_LIMIT, CMD_VY_MAX_LIMIT, CMD_W_MAX_LIMIT, WEIGHTS_DIR
 
 # GLFW key codes, as passed to the viewer's key_callback
 KEY_RIGHT, KEY_LEFT, KEY_DOWN, KEY_UP = 262, 263, 264, 265
@@ -171,59 +176,20 @@ class Teleop:
             return requested
 
 
-def find_latest_checkpoint(root=WEIGHTS_DIR, compatible_only=True):
-    """Newest run's best checkpoint (by modification time) that the current
-    code can load, or None."""
-    def mtime(path):
-        try:
-            return os.path.getmtime(path)
-        except OSError:          # removed since the glob
-            return -1.0
-
-    paths = sorted(glob.glob(os.path.join(root, "run_*", BEST_CHECKPOINT_NAME)),
-                   key=mtime, reverse=True)
-    for path in paths:
-        if not compatible_only:
-            return path
-        try:
-            load_checkpoint(path)
-            return path
-        except IncompatibleCheckpoint as err:
-            why = str(err).split("definition: ", 1)[-1]
-            print(f"  skipping {path}: {why}", flush=True)
-        except Exception as err:  # truncated, corrupt or vanished file
-            print(f"  skipping {path}: unreadable ({type(err).__name__})", flush=True)
-    return None
-
-
-def trained_ranges(metadata):
-    """(v_max, vy_max, w_max) the checkpoint was trained on: its saved
-    curriculum state, else the full ranges."""
-    cur = metadata.get("curriculum")
-    if not cur:
-        return CMD_V_MAX_LIMIT, CMD_VY_MAX_LIMIT, CMD_W_MAX_LIMIT
-    return float(cur["v_max"]), float(cur.get("vy_max", 0.0)), float(cur["w_max"])
-
-
-def policy_step(robot, policy, norm, prev_action, cmd):
-    """One control step with command cmd = (vx, vy, w): deterministic action
-    from the frozen normalizer. Returns the action taken."""
-    robot.fixed_cmd = cmd            # also used if the robot resamples its command
-    # As in training, the command is held at 0 until the robot has risen and settled
-    robot.cmd = np.asarray(cmd, dtype=np.float64) if robot.cmds_on else np.zeros(3)
-    obs = norm.normalize(robot.observe(prev_action))
-    with torch.no_grad():
-        action = policy.act(torch.from_numpy(obs).float().unsqueeze(0)).squeeze(0).numpy()
-    robot.apply_action(action, rng=None)
-    return action
-
-
-def _status(robot, cmd, ranges, cap, last_key):
+def _status(chain, cmd, ranges, cap, last_key):
+    robot = chain.robot
     v_fwd, v_lat, wz = robot.heading_velocity()
-    labels = "\n".join(["", "vx", "vy", "w", "height", "tilt", "speed cap",
+    if chain.active == DRIVE:
+        mode = DRIVE if chain.handoff_time is None else f"{DRIVE} (handoff {chain.handoff_time:.1f}s)"
+    elif chain.drive is None:
+        mode = f"{RISE} (no drive policy)"
+    else:
+        mode = f"{RISE}: commands start at the handoff"
+    labels = "\n".join(["policy", "", "vx", "vy", "w", "height", "tilt", "speed cap",
                         "trained to", "last key", "", "W/S", "A/D", "Left/Right",
                         "Up/Down", "Space", "Delete"])
     values = "\n".join([
+        mode,
         "command  /  actual",
         f"{cmd[0]:+6.2f}  /  {v_fwd:+6.2f} m/s",
         f"{cmd[1]:+6.2f}  /  {v_lat:+6.2f} m/s",
@@ -235,26 +201,37 @@ def _status(robot, cmd, ranges, cap, last_key):
     return labels, values
 
 
-def play(checkpoint, full_range=False, debug_keys=False, pose="stand"):
-    policy, norm, extras = load_checkpoint(checkpoint)
-    policy.eval()
-    metadata = extras.get("metadata", {})
-    ranges = ((CMD_V_MAX_LIMIT, CMD_VY_MAX_LIMIT, CMD_W_MAX_LIMIT) if full_range
-              else trained_ranges(metadata))
+def _describe(policy):
+    if policy is None:
+        return "(none)"
+    meta = policy.metadata
+    stage = (meta.get("curriculum") or {}).get("stage")
+    return (f"{policy.path} (iteration {meta.get('iteration')}, curriculum stage "
+            f"{'?' if stage is None else stage + 1})")
+
+
+def play(rise=None, drive=None, full_range=False, debug_keys=False, pose=None):
+    """rise / drive: chain.LoadedPolicy or None (at least one)."""
+    chain = PolicyChain(RobotModel(policy=RISE if rise is not None else DRIVE), rise, drive)
+    if pose is None:
+        pose = "fold" if rise is not None else "stand"
+    if full_range:
+        ranges = (CMD_V_MAX_LIMIT, CMD_VY_MAX_LIMIT, CMD_W_MAX_LIMIT)
+    else:
+        ranges = trained_ranges(drive.metadata) if drive is not None else (0.0, 0.0, 0.0)
     key_state = windows_key_state()
     teleop = Teleop(*ranges, key_state=key_state, verbose=True, debug_keys=debug_keys)
-    robot = RobotModel()
-    robot.reset(rng=None, pose=pose)
-    stage = (metadata.get("curriculum") or {}).get("stage")
-    print(f"playing {checkpoint} (iteration {metadata.get('iteration')}, curriculum "
-          f"stage {'?' if stage is None else stage + 1})\n  commands clamped to "
+    chain.reset(pose=pose)
+    robot = chain.robot
+    print(f"rise-stand:       {_describe(rise)}\nstand-drive-turn: {_describe(drive)}\n"
+          f"  commands clamped to "
           f"vx +-{ranges[0]:.1f}, vy +-{ranges[1]:.1f} m/s, w +-{ranges[2]:.1f} rad/s"
           f"{'' if key_state else '  (tap mode: hold-to-drive needs Windows)'}"
           f"\n{__doc__.split('Keys', 1)[1].split('Held keys', 1)[0]}", flush=True)
     if not any(ranges):
-        print("  NOTE: this checkpoint was only trained to stand still, so the drive keys\n"
-              "  can't change the command. Train further, or pass --full_range to try anyway.",
-              flush=True)
+        print("  NOTE: no drive ranges (no stand-drive-turn policy, or one only trained to\n"
+              "  stand), so the drive keys can't change the command. Pass --full_range to\n"
+              "  try anyway.", flush=True)
 
     with mujoco.viewer.launch_passive(robot.model, robot.data,
                                       key_callback=teleop.on_key,
@@ -266,28 +243,31 @@ def play(checkpoint, full_range=False, debug_keys=False, pose="stand"):
         # restore them every frame (best effort for the render flags).
         opt_flags = viewer.opt.flags.copy()
         scn_flags = viewer.user_scn.flags.copy() if viewer.user_scn is not None else None
-        prev = np.zeros(ACTION_DIM)
         fell_at = None
         while viewer.is_running():
             start = time.perf_counter()
             if teleop.take_reset_request():
                 with viewer.lock():
-                    robot.reset(rng=None, pose=pose)
-                prev[:], fell_at = 0.0, None
+                    chain.reset(pose=pose)
+                fell_at = None
             teleop.update(robot.control_dt)
             cmd = teleop.command
             if fell_at is None:
+                was = chain.active
                 with viewer.lock():
-                    prev = policy_step(robot, policy, norm, prev, cmd)
+                    chain.step(cmd)
+                if chain.active != was:
+                    print(f"  t={robot.time:.1f}s  stand transition held: "
+                          f"{was} -> {chain.active}", flush=True)
                 if robot.terminated():
                     fell_at = time.perf_counter()
-                    print(f"  fell at t={robot.time:.1f}s (cmd "
+                    print(f"  fell at t={robot.time:.1f}s under {chain.active} (cmd "
                           f"{', '.join(f'{c:+.2f}' for c in cmd)}); resetting", flush=True)
             elif time.perf_counter() - fell_at >= RESET_PAUSE_S:
                 with viewer.lock():
-                    robot.reset(rng=None, pose=pose)
-                prev[:], fell_at = 0.0, None
-            labels, values = _status(robot, cmd, ranges, teleop.cap, teleop.last_event)
+                    chain.reset(pose=pose)
+                fell_at = None
+            labels, values = _status(chain, cmd, ranges, teleop.cap, teleop.last_event)
             viewer.set_texts((mujoco.mjtFontScale.mjFONTSCALE_150,
                               mujoco.mjtGridPos.mjGRID_TOPLEFT, labels, values))
             with viewer.lock():
@@ -301,21 +281,34 @@ def play(checkpoint, full_range=False, debug_keys=False, pose="stand"):
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--load", default=None,
-                        help="checkpoint to play (default: newest run's best)")
+    parser.add_argument("--rise", default=None,
+                        help="rise-stand checkpoint (default: newest run's best; 'none' to skip)")
+    parser.add_argument("--drive", default=None,
+                        help="stand-drive-turn checkpoint (default: newest run's best; "
+                             "'none' to skip)")
     parser.add_argument("--full_range", action="store_true",
                         help="allow commands up to the full ranges, beyond what the "
                              "checkpoint was trained on")
-    parser.add_argument("--pose", choices=["stand", "fold"], default="stand",
-                        help="start / reset pose (default stand)")
+    parser.add_argument("--pose", choices=["stand", "fold"], default=None,
+                        help="start / reset pose (default: fold with rise-stand, else stand)")
     parser.add_argument("--debug_keys", action="store_true",
                         help="print the code of every key the viewer passes on")
     args = parser.parse_args()
-    checkpoint = args.load or find_latest_checkpoint()
-    if checkpoint is None:
-        parser.error(f"no checkpoint the current code can load under {WEIGHTS_DIR}/run_*/; "
-                     "train one, or pass --load")
-    play(checkpoint, full_range=args.full_range, debug_keys=args.debug_keys, pose=args.pose)
+
+    def pick(arg, name):
+        if arg == "none":
+            return None
+        path = arg or find_latest_checkpoint(name)
+        return load_policy(path, name) if path else None
+
+    rise, drive = pick(args.rise, RISE), pick(args.drive, DRIVE)
+    if rise is None and drive is None:
+        parser.error(f"no checkpoint the current code can load under "
+                     f"{os.path.join(WEIGHTS_DIR, '<policy>', 'run_*')}; train one, or "
+                     "pass --rise / --drive")
+    if args.pose == "fold" and rise is None:
+        parser.error("--pose fold needs a rise-stand checkpoint")
+    play(rise, drive, full_range=args.full_range, debug_keys=args.debug_keys, pose=args.pose)
     return 0
 
 
