@@ -24,6 +24,7 @@ from classes import (CommandSampler, PolicyNetwork, PushSchedule, RobotModel,
 from functions import RunLogger, load_checkpoint, save_checkpoint
 from globals import (
     ACTION_DIM,
+    CMD_NARROW_AFTER,
     CMD_STAGES,
     CMD_STAGE_STREAK,
     CMD_STEPS,
@@ -78,7 +79,7 @@ from globals import (
 )
 
 # CPU on purpose: rollouts run one small batch (N_ENVS observations) per
-# step, so a GPU only adds host<->device copies, and the 64-unit MLPs are too
+# step, so a GPU only adds host<->device copies, and the (256, 128) MLPs are too
 # small to benefit from it in the update either.
 device = torch.device("cpu")
 
@@ -381,8 +382,8 @@ class CommandCurriculum:
     pushes / hard starts are on.
 
     Within a stage, a command range widens by CMD_STEPS after each evaluation
-    in which all the stage's scenarios pass, and narrows after two failures
-    in a row (not below its start); the rise and push stages instead wait for
+    in which all the stage's scenarios pass, and narrows after
+    CMD_NARROW_AFTER failures in a row (not below its start); the rise and push stages instead wait for
     RiseCurriculum / PushCurriculum to reach their limits. Once at the limit,
     CMD_STAGE_STREAK passes in a row move on to the next stage.
     """
@@ -410,6 +411,13 @@ class CommandCurriculum:
         """Evaluation scenarios this stage is judged on (None = all)."""
         names = self.spec["scenarios"]
         return tuple(sc["name"] for sc in EVAL_SCENARIOS) if names is None else tuple(names)
+
+    @property
+    def eval_names(self):
+        """Scenarios to run: the gating ones plus the stage's "monitor" ones
+        (logged, not gating)."""
+        extra = tuple(n for n in self.spec.get("monitor", ()) if n not in self.scenarios)
+        return self.scenarios + extra
 
     @property
     def is_last(self):
@@ -498,7 +506,7 @@ class CommandCurriculum:
         if not passed:
             self.pass_streak = 0
             self.fail_streak += 1
-            if self.fail_streak >= 2 and self.spec["grow"] in _RANGE_ATTR:
+            if self.fail_streak >= CMD_NARROW_AFTER and self.spec["grow"] in _RANGE_ATTR:
                 self.fail_streak = 0
                 before = self.level()
                 self._step(-1)
@@ -772,8 +780,8 @@ def run_eval_batch(robots, agent, specs, noisy=False):
                 st["speeds"].append(float(np.linalg.norm(robot.data.qvel[0:2])))
                 st["tilts"].append(robot.tilt_deg())
                 # Tracking is judged once the command has had time to take effect
-                cmd_start = robot.rise_time or 0.0
-                if robot.time - cmd_start >= TRACK_SETTLE_S:
+                cmd_start = robot.cmd_start_time
+                if cmd_start is not None and robot.time - cmd_start >= TRACK_SETTLE_S:
                     v_err, w_err = robot.tracking_errors()
                     st["v_errs"].append(v_err)
                     st["w_errs"].append(w_err)
@@ -788,7 +796,8 @@ def run_eval_batch(robots, agent, specs, noisy=False):
     for robot, st, (sc, seed, cmd, push) in zip(robots, states, specs):
         mean = (lambda xs: float(np.mean(xs)) if xs else float("nan"))
         late = [s for t, s in zip(st["times"], st["speeds"])
-                if t - (robot.rise_time or 0.0) >= TRACK_SETTLE_S]
+                if robot.cmd_start_time is not None
+                and t - robot.cmd_start_time >= TRACK_SETTLE_S]
         ep = EpisodeStats(
             ret=st["ret"], steps=robot.step_count, survived=robot.time,
             terminated=st["done"], max_tilt=st["max_tilt"], max_drift=st["max_drift"],
@@ -1053,8 +1062,13 @@ def _train_loop(collector, agent, logger, max_iters):
         return {"curriculum": curriculum.state()}
 
     std_start, std_end, std_iters = STD_SCHEDULE
+    # Iteration the current stage began. A resumed run starts at the std floor:
+    # restarting at the high std made trained policies drift to a cautious
+    # crouch and drive slower; the high std is for learning a new stage.
+    stage_start = -std_iters if saved else 0
     for it in range(max_iters):
-        agent.policy.set_std(std_start + (std_end - std_start) * min(1.0, it / std_iters))
+        frac = min(1.0, (it - stage_start) / std_iters)
+        agent.policy.set_std(std_start + (std_end - std_start) * frac)
         batch = collector.collect()
         if batch is None:
             logger.log(f"viewer closed at iteration {it}")
@@ -1066,7 +1080,7 @@ def _train_loop(collector, agent, logger, max_iters):
             at_limits = curriculum.complete
             # Only the current stage's scenarios (all of them in the last stage)
             result = evaluate(eval_robots, agent, sampler, pushes,
-                              names=curriculum.scenarios)
+                              names=curriculum.eval_names)
             stage_passed = result.scenario_pass(*curriculum.scenarios)
             passed_frac = (sum(s["all"] for s in result.scenarios.values())
                            / len(result.scenarios))
@@ -1086,7 +1100,7 @@ def _train_loop(collector, agent, logger, max_iters):
             # observation noise): a gap to the eval above means the policy
             # relies on the exploration noise.
             noisy = evaluate(eval_robots, agent, sampler, pushes,
-                             names=curriculum.scenarios, noisy=True)
+                             names=curriculum.eval_names, noisy=True)
             logger.log(f"  noisy    survived {noisy.mean_survived:5.2f}s (eval "
                        f"{result.mean_survived:5.2f}s)   " + "   ".join(
                            f"{name} {sc['passed']}/{sc['total']}"
@@ -1094,7 +1108,10 @@ def _train_loop(collector, agent, logger, max_iters):
 
             # Curricula: the command stage advances or its range widens when
             # the stage's scenarios pass; pushes strengthen with push survival.
+            stage_before = curriculum.stage
             change = curriculum.update(result.scenario_pass(*curriculum.scenarios))
+            if curriculum.stage != stage_before:
+                stage_start = it + 1   # restart the std schedule for the new stage
             if change:
                 logger.log(f"  curriculum {change}: {curriculum.describe()}")
             push_curriculum.update(result.survival_rate("push_stand", "push_drive"))

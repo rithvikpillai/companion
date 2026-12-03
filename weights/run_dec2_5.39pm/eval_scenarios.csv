@@ -1,0 +1,13 @@
+It,Scenario,Seed,Passed,Survived,RiseTime,MeanSpeed,MeanVErr,MeanWErr,MeanTilt,MaxSettle,StepEvents,CmdV,CmdVy,CmdW,Push
+0,stand,42,0,0.63,,nan,nan,nan,26.53,,1,0.0,0.0,0.0,0.0
+0,stand,43,0,0.52,,nan,nan,nan,34.68,,1,0.0,0.0,0.0,0.0
+0,stand,44,0,0.6,,nan,nan,nan,18.35,,1,0.0,0.0,0.0,0.0
+0,rise,42,0,0.6,,nan,nan,nan,nan,,0,0.0,0.0,0.0,0.0
+0,rise,43,0,0.5,,nan,nan,nan,nan,,0,0.0,0.0,0.0,0.0
+0,rise,44,0,0.51,,nan,nan,nan,nan,,0,0.0,0.0,0.0,0.0
+10,stand,42,0,0.74,,nan,nan,nan,26.8,,0,0.0,0.0,0.0,0.0
+10,stand,43,0,0.53,,nan,nan,nan,34.75,,1,0.0,0.0,0.0,0.0
+10,stand,44,0,0.64,,nan,nan,nan,17.7,,1,0.0,0.0,0.0,0.0
+10,rise,42,0,0.45,,nan,nan,nan,nan,,0,0.0,0.0,0.0,0.0
+10,rise,43,0,0.66,,nan,nan,nan,nan,,0,0.0,0.0,0.0,0.0
+10,rise,44,0,0.54,,nan,nan,nan,nan,,0,0.0,0.0,0.0,0.0

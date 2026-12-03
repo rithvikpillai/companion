@@ -209,8 +209,8 @@ def policy_step(robot, policy, norm, prev_action, cmd):
     """One control step with command cmd = (vx, vy, w): deterministic action
     from the frozen normalizer. Returns the action taken."""
     robot.fixed_cmd = cmd            # also used if the robot resamples its command
-    # As in training, the command is held at 0 until the robot has risen
-    robot.cmd = np.asarray(cmd, dtype=np.float64) if robot.risen else np.zeros(3)
+    # As in training, the command is held at 0 until the robot has risen and settled
+    robot.cmd = np.asarray(cmd, dtype=np.float64) if robot.cmds_on else np.zeros(3)
     obs = norm.normalize(robot.observe(prev_action))
     with torch.no_grad():
         action = policy.act(torch.from_numpy(obs).float().unsqueeze(0)).squeeze(0).numpy()

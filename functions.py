@@ -9,7 +9,8 @@ import numpy as np
 import torch
 
 from classes import PolicyNetwork, RunningNorm
-from globals import (DECIMATION, LEG_ACTION_SCALE, OBS_FIXED_SCALE, OBS_LAYOUT, SCENE_PATH,
+from globals import (CMD_OBS_SYMLOG, DECIMATION, LEG_ACTION_SCALE, OBS_FIXED_SCALE,
+                     POLICY_HIDDEN, VALUE_HIDDEN, OBS_LAYOUT, SCENE_PATH,
                      STAND_POSE,
                      WEIGHTS_DIR)
 
@@ -59,6 +60,8 @@ def model_fingerprint(scene_path=SCENE_PATH):
         "action_mapping": ACTION_MAPPING,
         "decimation": DECIMATION,
         "obs_fixed_scale": {k: list(v) for k, v in OBS_FIXED_SCALE.items()},
+        "cmd_obs_symlog": CMD_OBS_SYMLOG,
+        "hidden": [list(POLICY_HIDDEN), list(VALUE_HIDDEN)],
         "scene_sha256": hashlib.sha256(scene).hexdigest()[:16],
     }
 

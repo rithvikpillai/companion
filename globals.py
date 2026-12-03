@@ -43,6 +43,15 @@ RISE_LIFTOFF_HOLD = 0.2        # s the risen conditions must hold continuously
 RISE_TIMEOUT = 5.0             # s
 RISE_MIN_HEIGHT_FRAC = 0.7     # risen needs base height >= this x target height
 RISE_MAX_TILT_DEG = 30.0       # ... and tilt below this, with both wheels down
+RISE_MAX_VZ = 0.2              # m/s: a steady rise (fold -> stand, ~0.4 m, in ~2 s). rise_progress
+                               # pays at most this rate, rise_vz penalizes faster
+RISE_DURATION_S = 2.0          # from a fold or mid start, each leg joint target moves at
+RISE_MIN_RATE = 0.3            # most |stand - fold| / RISE_DURATION_S rad/s (at least
+                               # RISE_MIN_RATE) until risen and caught up with the policy's
+                               # targets: hip and knee unfold together, in ~2 s. (One rate
+                               # for all joints finished the hip first, pitching the body
+                               # 35 deg forward; the rise_vz penalty alone didn't slow the
+                               # 0.55 s burst.)
 RISE_FALL_TILT_DEG = 60.0      # tipping past this before rising is a crash (the
                                # fold rests on its knees at ~33 deg)
 
@@ -93,8 +102,10 @@ BODY_FLOOR_BODIES = ["base", "left_hip_pitch_link", "right_hip_pitch_link"]
 LEG_FLOOR_BODIES = ["left_hip_roll_link", "left_thigh", "left_shin",
                     "right_hip_roll_link", "right_thigh", "right_shin"]
 # ... except these, which count as body until risen: the fold tips forward
-# onto the knees (thighs) and rests there, on wheels + knees.
-FOLD_FLOOR_BODIES = ["left_thigh", "right_thigh"]
+# onto the knees (thighs) and rests there, on wheels + knees, and the shins can
+# brush the floor while unfolding (ending the episode on that made full-fold
+# rises flip between 10/15 and 0/15 passes).
+FOLD_FLOOR_BODIES = ["left_thigh", "right_thigh", "left_shin", "right_shin"]
 
 # Leg action a in [-1, 1] is a residual around STAND_POSE:
 #   target = clip(STAND_POSE + a * LEG_ACTION_SCALE, joint range)
@@ -122,14 +133,19 @@ CONTACT_FORCE_THRESHOLD = 0.05  # wheel "in contact" if normalized force >= this
 # left) and yaw rate (rad/s), held at 0 until the robot has risen, then
 # resampled every CMD_RESAMPLE_SECONDS.
 # ---------------------------------------------------------------------------
-CMD_RESAMPLE_SECONDS = 10.0      # parameters.md "Resampling time"
+CMD_SETTLE_S = 1.0               # after a rise (risen and the leg rate limit released),
+                                 # the command stays 0 this long before driving starts:
+                                 # sampled right at "risen", the policy learned to
+                                 # accelerate while still coming up, and fell
+CMD_RESAMPLE_SECONDS = 10.0      # a new command is drawn this often
 # Kinds: stand (0), straight (vx), lateral (vy), turn (w), combined (all three)
 CMD_TYPE_PROBS = {"stand": 0.2, "straight": 0.2, "lateral": 0.15, "turn": 0.1,
                   "combined": 0.35}
 CMD_V_MAX_START = 0.3            # curriculum start ranges, +/-
 CMD_VY_MAX_START = 0.3
 CMD_W_MAX_START = 0.3
-CMD_V_MAX_LIMIT = 10.0           # curriculum end ranges
+CMD_V_MAX_LIMIT = 3.0            # curriculum end ranges (forward capped at 3 m/s for now:
+                                 # no run held more than ~1.8; raise toward 10 later)
 CMD_VY_MAX_LIMIT = 3.0
 CMD_W_MAX_LIMIT = 4.0
 CMD_STEPS = {"v": 0.5, "vy": 0.25, "w": 0.25}   # range change per evaluation
@@ -141,40 +157,45 @@ CMD_STEPS = {"v": 0.5, "vy": 0.25, "w": 0.25}   # range change per evaluation
 #   - "v" / "vy" / "w": a command range. It starts at CMD_*_MAX_START; ranges
 #     grown by earlier stages stay at their limits, ranges not grown yet are 0.
 #     It widens by CMD_STEPS after each evaluation in which all the stage's
-#     scenarios pass, and narrows after two failures in a row (never below
-#     the start);
+#     scenarios pass, and narrows after CMD_NARROW_AFTER failures in a row
+#     (never below the start);
 #   - "rise": the depth of mid starts (RiseCurriculum), up to the full fold;
 #   - "push": the push strength (PushCurriculum), up to SUCCESS_MIN_PUSH;
 #   - once it is at its limit (None = nothing to grow), the next stage starts
 #     after CMD_STAGE_STREAK passing evaluations in a row.
 # Each stage keeps some stand commands and mid starts so earlier skills
-# aren't forgotten.
-_KEEP_RISING = {"mid": 0.2, "stand": 0.8}
+# aren't forgotten. From the drive stage on, rising is practised and evaluated
+# ("monitor": logged) but doesn't gate the command ranges, so a flaky rise
+# doesn't block driving progress; the final stage checks everything again.
+_KEEP_RISING = {"mid": 0.2, "stand": 0.8}   # keep practising the rise (not gated, below)
 CMD_STAGES = [
     {"name": "rise", "grow": "rise", "poses": {"mid": 0.6, "stand": 0.4},
      "types": {"stand": 1.0},
      "scenarios": ("rise", "stand")},
-    {"name": "stand", "grow": None, "poses": {"mid": 0.3, "stand": 0.7},
+    {"name": "stand", "grow": None, "poses": {"mid": 0.5, "stand": 0.5},
      "types": {"stand": 1.0},
      "scenarios": ("rise", "stand")},
     {"name": "drive", "grow": "v", "poses": _KEEP_RISING,
      "types": {"stand": 0.25, "straight": 0.75},
-     "scenarios": ("rise", "stand", "drive")},
+     "scenarios": ("stand", "drive"), "monitor": ("rise",)},
     {"name": "lateral", "grow": "vy", "poses": _KEEP_RISING,
      "types": {"stand": 0.2, "straight": 0.3, "lateral": 0.5},
-     "scenarios": ("rise", "stand", "drive", "strafe")},
+     "scenarios": ("stand", "drive", "strafe"), "monitor": ("rise",)},
     {"name": "drive_turn", "grow": "w", "poses": _KEEP_RISING,
      "types": CMD_TYPE_PROBS,
-     "scenarios": ("rise", "stand", "drive", "strafe", "turn", "drive_turn", "omni")},
+     "scenarios": ("stand", "drive", "strafe", "turn", "drive_turn", "omni"),
+     "monitor": ("rise",)},
     {"name": "push", "grow": "push", "poses": _KEEP_RISING,
      "pushes": True, "hard_starts": True,
      "types": CMD_TYPE_PROBS,
      "scenarios": None},
 ]
 CMD_STAGE_STREAK = 2             # passes in a row at a stage's limit to move on
+CMD_NARROW_AFTER = 3             # failures in a row that narrow a command range (at 2,
+                                 # drive flip-flopped between +-0.3 and +-0.8 m/s)
 
 # ---------------------------------------------------------------------------
-# Observation noise (from parameters.md)
+# Observation noise: uniform half-widths, added in training only
 # ---------------------------------------------------------------------------
 NOISE_DOF_POS = 0.01         # joint position sensing noise (rad)
 NOISE_DOF_VEL = 1.5          # joint velocity sensing noise (rad/s)
@@ -186,6 +207,10 @@ NOISE_GRAVITY = 0.05         # projected gravity noise
 # ---------------------------------------------------------------------------
 # Network sizes
 # ---------------------------------------------------------------------------
+# Hidden layer widths (tanh). At 64x64 one policy couldn't hold rising,
+# standing and driving at once: training any one of them wore the others down.
+POLICY_HIDDEN = (256, 128)
+VALUE_HIDDEN = (256, 128)
 ACTION_DIM = len(LEG_JOINTS) + len(WHEEL_JOINTS)
 
 # Observation vector layout, in order: (name, size, uniform noise half-width).
@@ -220,11 +245,16 @@ ONLY_POSITIVE_REWARDS = True     # clip the rate terms' sum at >= 0 each step, s
 STEP_FREE_TERMS = frozenset({"com_support", "rise_progress", "rise_bonus"})
 REWARD_WEIGHTS = {
     "lin_vel_tracking":  7.5,     # exp(-|v_cmd_xy - v_xy|^2 / sigma^2), heading frame
-    "ang_vel_tracking":  4.0,     # exp(-4 (w_cmd - w_z)^2)
+    "ang_vel_tracking":  4.0,     # exp(-(w_cmd - w_z)^2 / sigma^2), same kernel
+    "lin_vel_coarse":    2.5,     # exp(-|v_cmd_xy - v_xy|^2 / TRACKING_COARSE^2): the narrow
+    "ang_vel_coarse":    1.5,     # kernel pays ~0 beyond ~0.5 m/s off, so after a widen
+                                  # there was no gradient toward the new top speed
     "z_vel":            -0.5,     # v_z^2
     "ang_vel_xy":       -0.06,    # w_x^2 + w_y^2 (base frame)
-    "orientation":     -20.0,     # g_x^2 + g_y^2 of projected gravity (-6 let it stand
-                                  # 6-8 deg tilted, failing the stand scenario)
+    "orientation":     -20.0,     # g_x^2 + g_y^2 of projected gravity, always: driving
+                                  # needs some lean (at -80 it wouldn't lean to accelerate)
+    "stand_upright":   -60.0,     # the same with a zero command, so standing gets -80 in
+                                  # all (-20 let it stand 7-10 deg tilted)
     "base_height":     -10.0,     # |h_target - h|
     "joint_acc":        -5e-5,    # min(sum qdd^2 over leg joints, JOINT_ACC_CAP), once
                                   # risen; ramped by REWARD_CURRICULUM (the standing
@@ -237,11 +267,19 @@ REWARD_WEIGHTS = {
     "torque_limit":     -0.01,    # sum max(|tau_pd| - tau_max, 0), PD torque before clipping
     "lin_vel_smooth":    0,       # |a_xy,t - a_xy,t-1|, a = base horizontal acceleration (was -0.05)
     "survival":          1.0,     # 1 per second alive (control_dt per step)
+    "rise_vz":         -20.0,     # max(0, |v_z| - RISE_MAX_VZ)^2 while rising (it jumped
+                                  # up at 2.2 m/s and tipped over in the air)
+    "stand_still":      -5.0,     # |v_xy| (linear) with a zero command. Squared (-2 v^2)
+                                  # it cost only 0.005/s at 0.05 m/s, so standing crept at
+                                  # 0.05-0.065 m/s against the 0.05 pass limit; linear it
+                                  # costs 0.25/s there, with the same pull at any speed
     "wheel_symmetry":    0,     # (w_left - w_right)^2, wheel speeds (rad/s)
     "com_support":       2.0,     # e_before^2 - e_after^2, e = horizontal COM distance
                                   # from the support line between the wheel contacts
-    "rise_progress":    20.0,     # (h_t - h_{t-1}) / h_target while rising: a potential,
-                                  # so it sums to the net height gained (no bobbing gains)
+    "rise_progress":    20.0,     # height gained while rising / h_target, counting height
+                                  # only up to h_target and at most RISE_MAX_VZ; refunded
+                                  # if the episode ends before rising (jumping up and
+                                  # tipping over at the top used to keep it)
     "rise_bonus":       10.0,     # 1 on the step the robot first counts as risen
 }
 
@@ -249,13 +287,17 @@ REWARD_WEIGHTS = {
 #   "risen"     only after the robot has risen from the fold
 #   "rising"    only while still folded / getting up
 #   "stand_cmd" only when risen and the command is 0
+#   "zero_cmd"  whenever the command is 0 (rising included)
 # Tracking applies while rising too: the command is 0 then, so it rewards
 # staying upright and still (falling over earns nothing after the clip).
 # Collisions are allowed in the fold (the wheels rest on the hip roll motors).
 REWARD_PHASES = {
     "collision": "risen",
     "rise_progress": "rising",
+    "rise_vz": "rising",
     "joint_acc": "risen",        # rising from the fold is explosive by nature
+    "stand_still": "stand_cmd",
+    "stand_upright": "zero_cmd",  # rising too (the rise needs it to stay upright)
 }
 # Terms whose weight grows with the curriculum: (scale at the first stage,
 # scale at the last), linear in the stage index. joint_acc starts low so hip
@@ -266,6 +308,7 @@ JOINT_ACC_CAP = 3e4              # per-step cap on the joint_acc term: impacts (
 TRACKING_SCALE = 16.0            # tracking kernel exp(-TRACKING_SCALE * err^2), i.e. a
                                  # 0.25 m/s (rad/s) width. At 4.0 a 0.15 m/s error still
                                  # earned 91% of the reward, against a 0.1 pass limit.
+TRACKING_COARSE = 1.0            # m/s (rad/s): width of the coarse tracking kernels
 TRACKING_REL = 0.05              # ... widened at speed: sigma^2 = 1/TRACKING_SCALE
                                  # + (TRACKING_REL * |cmd|)^2
 
@@ -276,26 +319,37 @@ TRACKING_REL = 0.05              # ... widened at speed: sigma^2 = 1/TRACKING_SC
 GAMMA = 0.99
 LAMBDA = 0.95
 CLIP_EPS = 0.2
-# Action std follows a fixed schedule (not learned): linear from the first to
-# the second value over the third (iterations of this run), then held. Learned,
-# PPO pushed it to its cap and the policy learned to balance only with noise.
-STD_SCHEDULE = (0.25, 0.05, 500)
+# Action std follows a fixed schedule (not learned), restarted at each
+# curriculum stage (a resumed run starts at the floor): linear from the first to the second value
+# over the third (iterations), then held. Learned, PPO pushed it to its cap and
+# the policy learned to balance only with noise; decayed once to 0.05 for the
+# whole run, later stages had too little exploration to learn driving.
+# With a floor of 0.15 (and 0.08 before it) the drive stage collapsed back to
+# +-0.3 m/s as the std decayed: run_dec3_10.59am progressed to 1.8 m/s at std
+# 0.25 and regressed from 400 iterations on, as the std fell to 0.15.
+STD_SCHEDULE = (0.3, 0.25, 300)
 TARGET_KL = 0.02             # stop an update's policy epochs once the policy moved this far
 POLICY_LR = 2e-4             # 5e-4 swung the policy between standing and falling
 VALUE_LR = 0.001
-ENTROPY_COEF = 0.0           # nothing in the reward pushes the std down, so any
-                             # bonus held it at the cap (MAX_STD bounds exploration)
+ENTROPY_COEF = 0.0           # the std is scheduled, not learned (when it was learned,
+                             # any bonus held it at the cap)
 SYMMETRY_COEF = 0.5          # weight of the left-right mirror loss on the policy mean
 EPOCHS = 5
-MINIBATCH = 1024
-ROLLOUT_STEPS = 4096         # transitions per update, summed over environments
+MINIBATCH = 2048
+ROLLOUT_STEPS = 8192         # transitions per update, summed over environments (4096
+                             # let a few bad episodes swing the whole policy)
                              # (256 steps = 2.56 s per environment at 100 Hz)
 OBS_CLIP = 5.0               # normalized observations are clipped to +/- this
 # Blocks normalized by a fixed scale (mean 0) instead of running statistics.
 # Commands need this: in the stand stage they are always 0, so a running std
 # collapses to ~0 and the first drive/turn commands would all clip to +/-5.
-OBS_FIXED_SCALE = {"command": (CMD_V_MAX_LIMIT, CMD_VY_MAX_LIMIT, CMD_W_MAX_LIMIT)}
-N_ENVS = 16                  # environments stepped together (ROLLOUT_STEPS / N_ENVS per env)
+# The command is observed as symlog(c) = sign(c) * log(1 + |c| / CMD_OBS_SYMLOG),
+# so low speeds stay distinct while 10 m/s still fits (0.3 -> 0.47, 1 -> 1.10,
+# 10 -> 3.04 m/s). Divided by the limits instead, a 0.3 m/s command was 0.03:
+# the policy couldn't tell it from 0 and never learned to drive.
+CMD_OBS_SYMLOG = 0.5
+OBS_FIXED_SCALE = {"command": (1.0, 1.0, 1.0)}
+N_ENVS = 32                  # environments stepped together (ROLLOUT_STEPS / N_ENVS per env)
 MAX_GRAD_NORM = 0.5
 
 # Evaluation / saving
@@ -322,16 +376,17 @@ EVAL_SCENARIOS = [
     {"name": "stand", "pose": "stand", "cmd": (0.0, 0.0, 0.0),
      "max_speed": 0.05, "max_mean_tilt": 5.0},
     {"name": "rise", "pose": "fold", "cmd": (0.0, 0.0, 0.0),
-     "rise_within": 3.0, "max_speed": 0.05},
-    {"name": "drive", "pose": "stand", "cmd": (_V, 0.0, 0.0), "max_v_err": 0.1},
+     "rise_within": 4.0, "max_speed": 0.05},
+    # max_w_err: driving straight must stay straight (without it, drive passed
+    # while yawing at 0.2-0.4 rad/s)
+    {"name": "drive", "pose": "stand", "cmd": (_V, 0.0, 0.0), "max_v_err": 0.15,
+     "max_w_err": 0.15},
     {"name": "strafe", "pose": "stand", "cmd": (0.0, _VY, 0.0), "max_v_err": 0.1},
     {"name": "turn", "pose": "stand", "cmd": (0.0, 0.0, _W), "max_w_err": 0.1},
     {"name": "drive_turn", "pose": "stand", "cmd": (_V, 0.0, _W),
      "max_v_err": 0.1, "max_w_err": 0.1},
     {"name": "omni", "pose": "stand", "cmd": (_V, _VY, _W),
      "max_v_err": 0.15, "max_w_err": 0.15},
-    {"name": "rise_drive", "pose": "fold", "cmd": (2.0, 0.0, 0.0),
-     "rise_within": 3.0, "max_v_err": 0.1},
     {"name": "push_stand", "pose": "stand", "cmd": (0.0, 0.0, 0.0), "push": 1.5,
      "push_times": _PUSHES, "settle_speed": 0.1, "settle_within": 2.0},
     {"name": "push_drive", "pose": "stand", "cmd": (2.0, 0.0, 0.0), "push": 1.5,

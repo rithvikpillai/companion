@@ -11,7 +11,9 @@ from globals import (
     ADDED_MASS_RANGE,
     BASE_XY_RANGE,
     BODY_FLOOR_BODIES,
+    CMD_OBS_SYMLOG,
     CMD_RESAMPLE_SECONDS,
+    CMD_SETTLE_S,
     CMD_TYPE_PROBS,
     CMD_V_MAX_START,
     CMD_VY_MAX_START,
@@ -39,6 +41,8 @@ from globals import (
     OBS_CLIP,
     OBS_DIM,
     OBS_FIXED_SCALE,
+    POLICY_HIDDEN,
+    VALUE_HIDDEN,
     OBS_LAYOUT,
     ONLY_POSITIVE_REWARDS,
     PUSH_INTERVAL_RANGE,
@@ -47,6 +51,9 @@ from globals import (
     REWARD_PHASES,
     REWARD_WEIGHTS,
     RISE_FALL_TILT_DEG,
+    RISE_DURATION_S,
+    RISE_MIN_RATE,
+    RISE_MAX_VZ,
     RISE_LIFTOFF_HOLD,
     RISE_MAX_TILT_DEG,
     RISE_MIN_HEIGHT_FRAC,
@@ -57,6 +64,7 @@ from globals import (
     ROLLING_FRICTION_RATIO,
     SCENE_PATH,
     STAND_POSE,
+    STD_SCHEDULE,
     STEP_FREE_TERMS,
     STAND_TILT_MAX_DEG,
     STAND_VEL_MAX,
@@ -64,6 +72,7 @@ from globals import (
     STEP_MIN_AIR_TIME,
     TILT_TERMINATION,
     TORSIONAL_FRICTION_RATIO,
+    TRACKING_COARSE,
     TRACKING_REL,
     TRACKING_SCALE,
     WHEEL_BODIES,
@@ -271,6 +280,9 @@ class RobotModel:
         for name, q in self.poses.items():
             if np.any(np.abs(q) > self.q_half):
                 raise ValueError(f"{name} pose {q} is outside the joint ranges")
+        # Rising: per-joint target rate limits (RISE_DURATION_S)
+        self._rise_rate = np.maximum(np.abs(self.poses["stand"] - self.poses["fold"])
+                                     / RISE_DURATION_S, RISE_MIN_RATE)
         # Leg action a in [-1, 1] -> target stand + a * action_scale (globals)
         self.action_scale = np.tile(np.asarray(LEG_ACTION_SCALE, dtype=np.float64), 2)
 
@@ -350,7 +362,13 @@ class RobotModel:
         self._self_contacts_max = 0
 
         self._h_prev = 0.0            # base height at the start of the step
+        self._rise_gain = 0.0         # rise_progress paid this episode (refunded on failure)
+        self._leg_target = np.zeros(len(LEG_JOINTS))  # leg targets applied last step
+        self._slewing = False         # leg targets rate-limited (rising; RISE_DURATION_S)
         self._just_risen = False      # risen during the last policy step
+        self.cmds_on = True           # commands active (after the post-rise settle)
+        self.cmd_start_time = 0.0     # when they became active this episode
+        self._settle_until = None     # end of the post-rise settle (CMD_SETTLE_S)
         self._pd_tau_max = np.zeros(len(LEG_JOINTS))  # max |unclipped PD torque| last step
         self._v_xy_prev = np.zeros(2)  # base horizontal velocity at the start of the step
         self._acc_xy = np.zeros(2)     # base horizontal acceleration over the last step
@@ -435,6 +453,9 @@ class RobotModel:
         self._lifted_time = 0.0
         self._just_risen = False
         self._h_prev = float(d.qpos[2])
+        self._rise_gain = 0.0
+        self._leg_target = d.qpos[self.leg_qpos].copy()   # targets start at the pose
+        self._slewing = not self.risen
         self.cmd = np.zeros(3)
         self.cmd_log = []
         self._pd_tau_max[:] = 0.0
@@ -442,6 +463,9 @@ class RobotModel:
         self._acc_xy[:] = 0.0
         self._acc_xy_prev[:] = 0.0
         self._support_err_prev = self._support_error()
+        self.cmds_on = self.risen     # stand starts drive at once; rises settle first
+        self.cmd_start_time = 0.0 if self.risen else None
+        self._settle_until = None
         if self.risen:
             self._new_command(rng)
             self.next_push_time = self._next_push(rng)
@@ -491,6 +515,15 @@ class RobotModel:
         d = self.data
         n_leg = len(self.leg_qpos)
         targets = self.leg_targets(action[:n_leg])
+        if self._slewing:
+            # Rise steadily: targets move at most _rise_rate per joint from the last,
+            # until risen and caught up (so they don't jump when the limit ends)
+            step = self._rise_rate * self.control_dt
+            delta = targets - self._leg_target
+            if self.risen and np.all(np.abs(delta) <= step):
+                self._slewing = False
+            targets = self._leg_target + np.clip(delta, -step, step)
+        self._leg_target = targets
         wheel_tau = self.wheel_tau_max * np.clip(action[n_leg:], -1.0, 1.0)
         t0 = self.time
         was_risen = self.risen
@@ -531,7 +564,16 @@ class RobotModel:
         self._just_risen = self.risen and not was_risen
         if self._just_risen:
             self.next_push_time = self._next_push(rng)
-        if self._just_risen or (self.risen and self.time >= self.next_cmd_time):
+        if not self.cmds_on:
+            # Risen and the leg targets free: hold still CMD_SETTLE_S, then drive
+            if self.risen and not self._slewing:
+                if self._settle_until is None:
+                    self._settle_until = self.time + CMD_SETTLE_S
+                if self.time >= self._settle_until - 1e-9:
+                    self.cmds_on = True
+                    self.cmd_start_time = self.time
+                    self._new_command(rng)
+        elif self.time >= self.next_cmd_time:
             self._new_command(rng)
         self._apply_pushes(rng)
 
@@ -680,7 +722,7 @@ class RobotModel:
         d = self.data
         R = self._base_rot()
         return np.concatenate([
-            self.cmd,                # command
+            _symlog(self.cmd),       # command
             R.T @ _DOWN,             # gravity
             R.T @ d.qvel[0:3],       # lin_vel
             d.qvel[3:6],             # ang_vel
@@ -746,6 +788,8 @@ class RobotModel:
             return not self.risen
         if phase == "stand_cmd":
             return self.risen and not np.any(self.cmd)
+        if phase == "zero_cmd":
+            return not np.any(self.cmd)
         raise KeyError(f"unknown reward phase {phase!r} for {name!r}")
 
     def _support_error(self):
@@ -765,6 +809,13 @@ class RobotModel:
     def _reward_term(self, name, action, prev_action):
         """Unweighted value of one reward term (see globals.REWARD_WEIGHTS)."""
         d = self.data
+        if name in ("lin_vel_coarse", "ang_vel_coarse"):
+            v_fwd, v_lat, wz = self.heading_velocity()
+            if name == "lin_vel_coarse":
+                err2 = (self.cmd[0] - v_fwd) ** 2 + (self.cmd[1] - v_lat) ** 2
+            else:
+                err2 = (self.cmd[2] - wz) ** 2
+            return math.exp(-err2 / TRACKING_COARSE ** 2)
         if name in ("lin_vel_tracking", "ang_vel_tracking"):
             v_fwd, v_lat, wz = self.heading_velocity()
             if name == "lin_vel_tracking":  # heading frame
@@ -778,8 +829,16 @@ class RobotModel:
             return math.exp(-err2 / sigma2)
         if name == "survival":
             return 1.0
+        if name == "stand_upright":
+            return self._reward_term("orientation", action, prev_action)
+        if name == "stand_still":
+            return float(np.linalg.norm(d.qvel[0:2]))
         if name == "rise_progress":
-            return (float(d.qpos[2]) - self._h_prev) / self.target_height
+            ht = self.target_height
+            gain = min(float(d.qpos[2]), ht) - min(self._h_prev, ht)
+            return min(gain, RISE_MAX_VZ * self.control_dt) / ht
+        if name == "rise_vz":
+            return max(0.0, abs(float(d.qvel[2])) - RISE_MAX_VZ) ** 2
         if name == "rise_bonus":
             return 1.0 if self._just_risen else 0.0
         if name == "z_vel":
@@ -835,6 +894,8 @@ class RobotModel:
             value = weight * self._reward_term(name, action, prev_action)
             if name in STEP_FREE_TERMS:
                 events += value
+                if name == "rise_progress":
+                    self._rise_gain += value
             else:
                 value *= self.control_dt
                 total += value
@@ -842,12 +903,32 @@ class RobotModel:
         if ONLY_POSITIVE_REWARDS and total < 0.0:
             terms["positive_clip"] = -total   # so the terms add up to the reward
             total = 0.0
+        if self._rise_gain and not self.risen and self.terminated():
+            # Failed to rise (crash or timeout): take back the rise progress
+            terms["rise_refund"] = -self._rise_gain
+            events -= self._rise_gain
+            self._rise_gain = 0.0
         return float(total + events), terms
 
 
 # ---------------------------------------------------------------------------
 # Networks
 # ---------------------------------------------------------------------------
+
+def _symlog(c):
+    """Command encoding for the observation (globals.CMD_OBS_SYMLOG). Odd,
+    so the left-right mirror still just flips signs."""
+    return np.sign(c) * np.log1p(np.abs(c) / CMD_OBS_SYMLOG)
+
+
+def _mlp(n_in, hidden):
+    """tanh MLP trunk: n_in -> hidden[0] -> ... -> hidden[-1]."""
+    layers = []
+    for n_out in hidden:
+        layers += [nn.Linear(n_in, n_out), nn.Tanh()]
+        n_in = n_out
+    return nn.Sequential(*layers)
+
 
 def _tanh_squash(raw):
     """tanh(raw) and the log-det-Jacobian correction sum(log(1 - tanh^2))."""
@@ -859,32 +940,33 @@ def _tanh_squash(raw):
 class PolicyNetwork(nn.Module):
     """Tanh-squashed Gaussian policy over [-1, 1]^ACTION_DIM."""
 
-    # std ~= 0.61 (x LEG_ACTION_SCALE: ~0.3 rad on hip pitch / knee). In a
-    # 60-iteration check this reached 20 s stand episodes; -1.2 (0.30) was
-    # still at ~1.9 s.
+    # The std is not learned: training sets it every iteration from
+    # globals.STD_SCHEDULE (set_std), so INIT_LOG_STD only matters for a fresh
+    # policy used outside training (e.g. bench.py).
     INIT_LOG_STD = -1.2   # std 0.3: the wide leg action ranges make larger noise violent
-    MAX_STD = 0.25        # at 0.5 the policy learned to balance only with that noise
+    # Safety cap, at the schedule's highest value so the schedule always takes
+    # effect (a fixed 0.25 silently clipped its 0.3 start). Also bounds a
+    # checkpoint saved with a larger std. (A learned std was pushed to 0.5, and
+    # the policy learned to balance only with that noise.)
+    MAX_STD = max(STD_SCHEDULE[0], STD_SCHEDULE[1])
 
     def __init__(self):
         super().__init__()
-        self.fc1 = nn.Linear(OBS_DIM, 64)
-        self.fc2 = nn.Linear(64, 64)
-        self.mu = nn.Linear(64, ACTION_DIM)
+        self.body = _mlp(OBS_DIM, POLICY_HIDDEN)
+        self.mu = nn.Linear(POLICY_HIDDEN[-1], ACTION_DIM)
         # Not trained: set each iteration from globals.STD_SCHEDULE (set_std)
         self.log_std = nn.Parameter(torch.full((ACTION_DIM,), self.INIT_LOG_STD),
                                     requires_grad=False)
 
     def forward(self, obs):
-        x = torch.tanh(self.fc1(obs))
-        x = torch.tanh(self.fc2(x))
-        return self.mu(x)
+        return self.mu(self.body(obs))
 
     def _dist(self, obs):
         return torch.distributions.Normal(self.forward(obs), self.std())
 
     def std(self):
-        """Action std, capped at MAX_STD: with flat rewards the entropy bonus
-        otherwise grows it without bound (to 1.7 in 1000 iterations)."""
+        """Action std, capped at MAX_STD. (When the std was learned, the
+        entropy bonus grew it without bound: to 1.7 in 1000 iterations.)"""
         return torch.exp(self.log_std.clamp(max=math.log(self.MAX_STD)))
 
     @torch.no_grad()
@@ -927,14 +1009,11 @@ class ValueNetwork(nn.Module):
 
     def __init__(self):
         super().__init__()
-        self.fc1 = nn.Linear(OBS_DIM, 64)
-        self.fc2 = nn.Linear(64, 64)
-        self.out = nn.Linear(64, 1)
+        self.body = _mlp(OBS_DIM, VALUE_HIDDEN)
+        self.out = nn.Linear(VALUE_HIDDEN[-1], 1)
 
     def forward(self, obs):
-        x = torch.tanh(self.fc1(obs))
-        x = torch.tanh(self.fc2(x))
-        return self.out(x).squeeze(-1)
+        return self.out(self.body(obs)).squeeze(-1)
 
 
 def _fixed_obs_scale():

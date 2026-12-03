@@ -192,10 +192,13 @@ def test_command_zero_until_risen_then_sampled(robot):
     robot.risen = False          # pretend it started folded
     robot.cmd[:] = 0.0
     hold = np.r_[robot.leg_action_for_pose(robot.poses["stand"]), 0.0, 0.0]
-    while not robot.risen:
+    robot.cmds_on, robot.cmd_start_time = False, None
+    while not robot.cmds_on:
         assert not np.any(robot.cmd)
         assert not np.any(robot.observe(np.zeros(ACTION_DIM))[:3])  # command block
         robot.apply_action(hold, rng)
+    from globals import CMD_SETTLE_S
+    assert robot.cmd_start_time >= robot.rise_time + CMD_SETTLE_S - 1e-6  # settled first
     assert robot.cmd[0] != 0.0 and robot.cmd[1] == 0.0 and robot.cmd[2] == 0.0
 
 
@@ -251,8 +254,27 @@ def test_rise_terms(robot, monkeypatch):
         if robot.risen:
             assert "rise_progress" not in terms  # only before rising
     assert robot.risen and bonuses == 1
-    # A potential: the steps sum to the net height gained while rising
-    assert progress == pytest.approx(w * (h_last - h0) / robot.target_height, abs=1e-6)
+    # Without fast moves, the steps sum to the net height gained while rising,
+    # counting height only up to the target
+    ht = robot.target_height
+    assert progress == pytest.approx(w * (min(h_last, ht) - min(h0, ht)) / ht, abs=1e-6)
+
+
+def test_failed_rise_refunds_the_rise_progress(robot):
+    """Gaining height and then tipping over before rising keeps nothing."""
+    robot.reset(rng=None, pose="fold")
+    robot._h_prev = float(robot.data.qpos[2]) - 0.003   # pretend it just rose 3 mm
+    _, terms = robot.step_reward(np.zeros(ACTION_DIM), np.zeros(ACTION_DIM))
+    gained = terms["rise_progress"]
+    assert gained > 0 and "rise_refund" not in terms
+    robot.data.qpos[3:7] = [np.cos(0.7), np.sin(0.7), 0.0, 0.0]   # ~80 deg roll
+    import mujoco
+    mujoco.mj_forward(robot.model, robot.data)
+    robot._h_prev = float(robot.data.qpos[2])
+    total, terms = robot.step_reward(np.zeros(ACTION_DIM), np.zeros(ACTION_DIM))
+    assert robot.terminated()
+    assert terms["rise_refund"] == pytest.approx(-(gained + terms.get("rise_progress", 0.0)))
+    assert robot._rise_gain == 0.0
 
 
 def test_checkpoint_fingerprint_roundtrip_and_rejection(tmp_path, agent):
@@ -335,7 +357,7 @@ def test_evaluate_runs_every_scenario(agent):
     assert all(s["total"] == len(EVAL_SEEDS) for s in result.scenarios.values())
     assert len(result.episodes) == len(EVAL_SCENARIOS) * len(EVAL_SEEDS)
     folds = [ep for ep in result.episodes if ep.pose == "fold"]
-    assert all(ep.scenario in ("rise", "rise_drive") for ep in folds)
+    assert {ep.scenario for ep in folds} == {"rise"}
 
 
 # ---------------------------------------------------------------------------
@@ -429,7 +451,9 @@ def test_command_curriculum_narrows_after_two_failures_not_below_start():
     cur.update(True)
     cur.update(True)
     assert s.v_max == pytest.approx(CMD_V_MAX_START + 2 * step)
-    assert cur.update(False) == ""
+    from globals import CMD_NARROW_AFTER
+    for _ in range(CMD_NARROW_AFTER - 1):
+        assert cur.update(False) == ""
     assert cur.update(False) == "narrowed"
     assert s.v_max == pytest.approx(CMD_V_MAX_START + step)
     for _ in range(6):
@@ -457,8 +481,9 @@ def test_evaluation_runs_only_the_stage_scenarios(agent):
     assert {sc["name"] for sc, *_ in specs} == {"stand"} and len(specs) == len(EVAL_SEEDS)
     cur = train.CommandCurriculum(CommandSampler(), stage=2)
     result = train.evaluate(train.make_eval_robots(), agent, cur.sampler,
-                            PushSchedule(), names=cur.scenarios)
+                            PushSchedule(), names=cur.eval_names)
     assert set(result.scenarios) == {"rise", "stand", "drive"}
+    assert cur.scenarios == ("stand", "drive")   # rise is monitored, not gating
     with pytest.raises(ValueError):
         train.evaluate(train.make_eval_robots(), agent, cur.sampler, PushSchedule(),
                        names=("nope",))
@@ -466,9 +491,10 @@ def test_evaluation_runs_only_the_stage_scenarios(agent):
 
 def test_commands_use_a_fixed_scale_not_running_stats():
     """In the stand stage commands are always 0; a running std would collapse
-    and clip the first drive commands to +/-5. They are divided by the limits."""
-    from classes import RunningNorm
-    from globals import CMD_V_MAX_LIMIT, CMD_VY_MAX_LIMIT, CMD_W_MAX_LIMIT, OBS_CLIP
+    and clip the first drive commands to +/-5. They use a fixed scale of 1,
+    because observe() already encodes them with symlog."""
+    from classes import RobotModel, RunningNorm
+    from globals import CMD_OBS_SYMLOG, CMD_V_MAX_LIMIT, OBS_CLIP
     norm = RunningNorm()
     rng = np.random.default_rng(0)
     x = rng.normal(size=(500, OBS_DIM))
@@ -477,8 +503,12 @@ def test_commands_use_a_fixed_scale_not_running_stats():
     probe = x[0].copy()
     probe[0:3] = [0.3, 0.2, -0.5]
     out = norm.normalize(probe)
-    np.testing.assert_allclose(out[0:3], [0.3 / CMD_V_MAX_LIMIT, 0.2 / CMD_VY_MAX_LIMIT,
-                                          -0.5 / CMD_W_MAX_LIMIT])
+    np.testing.assert_allclose(out[0:3], [0.3, 0.2, -0.5])
+    robot = RobotModel()
+    robot.cmd = np.array([0.3, 0.0, -CMD_V_MAX_LIMIT])
+    np.testing.assert_allclose(robot.observe(np.zeros(ACTION_DIM))[0:3],
+                               [np.log1p(0.3 / CMD_OBS_SYMLOG), 0.0,
+                                -np.log1p(CMD_V_MAX_LIMIT / CMD_OBS_SYMLOG)])
     assert np.all(np.abs(out) <= OBS_CLIP)
     np.testing.assert_allclose(norm.center[0:2], 0.0)
     # Other blocks still use the running statistics
