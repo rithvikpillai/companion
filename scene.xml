@@ -26,6 +26,8 @@
   </actuator>
   <sensor>
     <gyro name="imu_gyro" site="imu"/>
+    <touch name="left_wheel_touch" site="left_wheel_touch"/>
+    <touch name="right_wheel_touch" site="right_wheel_touch"/>
   </sensor>
   <worldbody>
     <light pos="0 -1 2" dir="0 0 -1"/>
@@ -50,6 +52,7 @@
               <body name="left_wheel" pos="0 -0.06 -0.3">
                 <joint name="left_wheel" type="hinge" axis="0 1 0" damping="0.005"/>
                 <geom name="left_wheel_geom" type="cylinder" size="0.08 0.03" euler="1.57079632679 0 0" mass="0.3" contype="8" conaffinity="23" rgba="0.08 0.08 0.09 1"/>
+                <site name="left_wheel_touch" type="cylinder" size="0.085 0.035" euler="1.57079632679 0 0" rgba="0 0 0 0"/>
               </body>
             </body>
           </body>
@@ -71,6 +74,7 @@
               <body name="right_wheel" pos="0 0.06 -0.3">
                 <joint name="right_wheel" type="hinge" axis="0 1 0" damping="0.005"/>
                 <geom name="right_wheel_geom" type="cylinder" size="0.08 0.03" euler="1.57079632679 0 0" mass="0.3" contype="8" conaffinity="23" rgba="0.08 0.08 0.09 1"/>
+                <site name="right_wheel_touch" type="cylinder" size="0.085 0.035" euler="1.57079632679 0 0" rgba="0 0 0 0"/>
               </body>
             </body>
           </body>
