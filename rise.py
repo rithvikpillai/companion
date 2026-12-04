@@ -6,7 +6,6 @@
 import argparse
 import os
 import shutil
-import sys
 import time
 
 import mujoco as mj
@@ -337,7 +336,6 @@ def main():
     p.add_argument("--play", action="store_true")
     p.add_argument("--load", help="checkpoint to resume training / play (default rise.pt)")
     args = p.parse_args()
-    args.play |= getattr(sys, "frozen", False)   # rise.exe = rise.py --play
 
     path = os.path.join(HERE, "rise.pt")
     torch.set_num_threads(1)   # tiny batches: extra torch threads only cost time

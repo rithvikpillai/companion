@@ -8,7 +8,6 @@
 import argparse
 import ctypes
 import os
-import sys
 import time
 
 import mujoco as mj
@@ -392,7 +391,6 @@ def main():
     p.add_argument("--cmd", type=float, nargs=3, metavar=("VX", "VY", "W"))
     p.add_argument("--load", help="checkpoint to resume training / play (default drive.pt)")
     args = p.parse_args()
-    args.play |= getattr(sys, "frozen", False)   # drive.exe = drive.py --play
 
     path = os.path.join(HERE, "drive.pt")
     torch.set_num_threads(1)   # tiny batches: extra torch threads only cost time
