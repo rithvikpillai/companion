@@ -33,7 +33,7 @@ EP_STEPS = 2000                            # 20 s
 PLAY_STEPS = 2000                          # 20 s, --play only
 FALL_T, FALL_H = 300, 0.5                  # after 3 s, base below 50% stand height = fell
 
-BOX_ITER = 5000                             # start throwing boxes at this iter
+BOX_ITER = 500                             # start throwing boxes at this iter
 BOX_T0 = 200                               # first throw, policy steps (2 s)
 BOX_LIFE = 100                             # throw -> despawn, policy steps (fly, hit, fall)
 BOX_GAP = (100, 300)                       # despawn -> next throw, policy steps
@@ -345,7 +345,13 @@ def play(path):
     env = VecEnv(1, np.random.default_rng())
     env.boxes = True
     env.reset(0)
-    viewer = mujoco.viewer.launch_passive(env.m, env.view_d)
+    throw = [False]
+
+    def on_key(k):
+        if k == 32:                        # space: throw box
+            throw[0] = True
+
+    viewer = mujoco.viewer.launch_passive(env.m, env.view_d, key_callback=on_key)
     viewer.cam.type = mj.mjtCamera.mjCAMERA_TRACKING
     viewer.cam.trackbodyid = env.m.body("base").id
     viewer.cam.distance, viewer.cam.azimuth, viewer.cam.elevation = 5, 135, -35
@@ -355,6 +361,8 @@ def play(path):
             t0 = time.perf_counter()
             if env.view_d.time < env.S[0, 0] - 1e-6:   # viewer Reset button zeroed its time
                 env.reset(0)
+            env.throw_t[0] = env.t[0] if throw[0] else 1 << 30   # throw only on space
+            throw[0] = False
             with torch.no_grad():
                 a = agent.pi(norm(env.obs(), update=False)).numpy()
             _, fell, _ = env.step(a)
