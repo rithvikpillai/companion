@@ -5,6 +5,8 @@
 """
 import argparse
 import os
+import shutil
+import sys
 import time
 
 import mujoco as mj
@@ -23,16 +25,19 @@ WHEELS = ["left_wheel", "right_wheel"]
 FOLD = np.tile([-np.pi / 2, 0.0, 0.0, 2.7], 2)
 STAND = np.tile([-0.572, 0.0, 0.0, 1.0], 2)
 SCALE = np.tile([1.1, 0.1, 0.3, 1.8], 2)   # leg target = STAND + SCALE * action
+MIRROR = np.array([1.0, -1.0, -1.0, 1.0])  # right leg -> left: roll, yaw flip sign
 KP, KD, DECIMATION = 40.0, 2.0, 4          # 400 Hz physics, 100 Hz policy
 WHEEL_TAU = 8.0
 NOISE = 0.05                               # rad, uniform, on the fold joints
-EP_STEPS = 600                             # 6 s
+EP_STEPS = 2000                             # 20 s
 PLAY_STEPS = 2000                         # 20 s, --play only
 
 OBS_DIM, ACT_DIM = 38, 10
-N_ENVS, T = 32, 256                        # 8192 steps per update
+N_ENVS, T = 128, 64                        # 16384 steps per update
 GAMMA, LAM, CLIP, EPOCHS, MB, LR = 0.99, 0.95, 0.2, 5, 2048, 2e-4
 VIEW_EVERY = 1                             # viewer refresh, in policy steps
+UPDATE_THREADS = 4                         # torch threads in ppo_update (collect uses 1)
+SAVE_EVERY = 10                            # checkpoint every N iters, plus at exit
 STATE = mj.mjtState.mjSTATE_FULLPHYSICS    # [time, qpos, qvel] for this model
 
 
@@ -77,6 +82,8 @@ class VecEnv:
         self.S = np.zeros((n, mj.mj_stateSize(m, STATE)))
         self.t = np.zeros(n, dtype=int)
         self.prev = np.zeros((n, ACT_DIM))
+        self.joint_v = np.concatenate([self.leg_v, self.wheel_v])
+        self.prev_v = np.zeros((n, len(self.joint_v)))   # joint vel last policy step
         self.h_stand = self.place(STAND)[1 + 2]   # base z when standing
 
     def place(self, q):
@@ -94,7 +101,7 @@ class VecEnv:
 
     def reset(self, i, rng):
         self.S[i] = self.place(FOLD + rng.uniform(-NOISE, NOISE, len(FOLD)))
-        self.t[i], self.prev[i] = 0, 0.0
+        self.t[i], self.prev[i], self.prev_v[i] = 0, 0.0, 0.0
 
     def qpos_qvel(self):
         nq = self.m.nq
@@ -127,22 +134,34 @@ class VecEnv:
         R = quat_to_mat(qpos[:, 3:7])
         up = R[:, 2, 2]                                       # cos(tilt)
         yaw_rate = np.einsum("nj,nj->n", R[:, 2], qvel[:, 3:6])   # world z spin
+        yaw = np.arctan2(R[:, 1, 0], R[:, 0, 0])              # heading; reset always starts at 0
         height = np.minimum(qpos[:, 2] / self.h_stand, 1.0)
         pose = np.exp(-np.sum((qpos[:, self.leg_q] - STAND) ** 2, axis=1))
-        home = np.exp(-np.sum(qpos[:, 0:2] ** 2, axis=1) / 0.1)   # reset puts base at xy 0
         wheels = touch.mean(axis=1)                           # 0, 0.5 or 1
         wl, wr = qvel[:, self.wheel_v].T                      # same axis: equal = symmetric
+        v = qvel[:, self.joint_v]
+        acc = (v - self.prev_v) / (DECIMATION * self.m.opt.timestep)
+        lo, hi = self.m.actuator_forcerange[self.legs].T
+        leg_tau = np.clip(KP * (ctrl[:, 0, self.legs] - qpos[:, self.leg_q])
+                          - KD * qvel[:, self.leg_v], lo, hi)   # PD force, last physics step
+        tau = np.concatenate([leg_tau, ctrl[:, 0, self.wheels]], axis=1)
+        q = qpos[:, self.leg_q]
+        sym = np.sum((q[:, :4] - MIRROR * q[:, 4:]) ** 2, axis=1)   # left vs mirrored right
         reward = (
             height * up + 
-            0.5 * pose + 
-            0.3 * wheels +
-            0.3 * home +                                     # stay at start xy
+            0.5 * pose +
+            0.3 * wheels +                                   # wheels on floor (sim only)
             -0.1 * np.sum(qvel[:, 0:2] ** 2, axis=1) +       # don't roll away
             -0.05 * yaw_rate ** 2 +                          # don't spin (yaw)
+            -0.05 * yaw ** 2 +                               # yaw drift from start heading
+            -0.05 * np.sum(qpos[:, 0:2] ** 2, axis=1) +      # xy drift from start (reset at 0, 0)
             -0.01 * (wl - wr) ** 2 +                         # wheels spin together
-            -0.05 * np.sum((a - self.prev) ** 2, axis=1)     # smooth actions
-        )   
-        self.prev = a
+            -0.01 * np.sum((a - self.prev) ** 2, axis=1) +   # action rate
+            -2.5e-7 * np.sum(acc ** 2, axis=1) +             # joint acceleration
+            -2.5e-5 * np.sum(tau ** 2, axis=1) +             # joint torque
+            -0.5 * sym                                       # leg joint symmetry
+        )
+        self.prev, self.prev_v = a, v
         self.t += 1
         fell = up < 0.5                                       # tilted past 60 deg
         return reward, fell, self.t >= EP_STEPS
@@ -266,12 +285,16 @@ def ppo_update(agent, opt, batch):
     return v_loss.item()
 
 
-def play():
-    """Watch saved policy (mean action), one robot, real time. Resets on fall / PLAY_STEPS."""
-    ck = torch.load(os.path.join(HERE, "rise.pt"), weights_only=False)
-    agent, norm = Agent(), Norm()
+def load(path, agent, norm):
+    ck = torch.load(path, weights_only=False)
     agent.load_state_dict(ck["agent"])
-    norm.mean, norm.var = ck["mean"], ck["var"]
+    norm.mean, norm.var, norm.n = ck["mean"], ck["var"], ck.get("n", 1e6)
+
+
+def play(path):
+    """Watch saved policy (mean action), one robot, real time. Resets on fall / PLAY_STEPS."""
+    agent, norm = Agent(), Norm()
+    load(path, agent, norm)
     rng = np.random.default_rng()
     env = VecEnv(1)
     env.reset(0, rng)
@@ -288,6 +311,14 @@ def play():
             with torch.no_grad():
                 a = agent.pi(norm(env.obs(), update=False)).numpy()
             _, fell, _ = env.step(a)
+            if env.t[0] % 10 == 0:   # 10 Hz
+                qpos, qvel = env.qpos_qvel()
+                R = quat_to_mat(qpos[:, 3:7])[0]
+                w = R[2] @ qvel[0, 3:6]                            # world z spin
+                yaw = np.degrees(np.arctan2(R[1, 0], R[0, 0]))     # heading, deg
+                line = (f"x{qpos[0, 0]:+.2f} y{qpos[0, 1]:+.2f} vx{qvel[0, 0]:+.2f}"
+                        f" vy{qvel[0, 1]:+.2f} w{w:+.2f} yaw{yaw:+4.0f}")
+                print("\r" + line[:shutil.get_terminal_size().columns - 1], end="", flush=True)
             if fell[0] or env.t[0] >= PLAY_STEPS:
                 env.reset(0, rng)
             env.show(viewer)
@@ -304,11 +335,14 @@ def main():
     p.add_argument("--iters", type=int, default=800)
     p.add_argument("--view_train", action="store_true")
     p.add_argument("--play", action="store_true")
+    p.add_argument("--load", help="checkpoint to resume training / play (default rise.pt)")
     args = p.parse_args()
+    args.play |= getattr(sys, "frozen", False)   # rise.exe = rise.py --play
 
+    path = os.path.join(HERE, "rise.pt")
     torch.set_num_threads(1)   # tiny batches: extra torch threads only cost time
     if args.play:
-        return play()
+        return play(args.load or path)
     rng = np.random.default_rng(0)
     torch.manual_seed(0)
     env = VecEnv(N_ENVS)
@@ -316,6 +350,8 @@ def main():
         env.reset(i, rng)
     obs = env.obs()
     agent, norm = Agent(), Norm()
+    if args.load:
+        load(args.load, agent, norm)
     opt = torch.optim.Adam(agent.parameters(), lr=LR)
 
     viewer = None
@@ -325,7 +361,11 @@ def main():
         viewer.cam.trackbodyid = env.m.body("base").id
         viewer.cam.distance, viewer.cam.azimuth, viewer.cam.elevation = 5, 135, -35
 
-    path = os.path.join(HERE, "rise.pt")
+    def save():   # write then swap: Ctrl+C mid-save can't corrupt rise.pt
+        torch.save({"agent": agent.state_dict(), "mean": norm.mean, "var": norm.var,
+                    "n": norm.n}, path + ".tmp")
+        os.replace(path + ".tmp", path)
+
     try:
         for it in range(args.iters):
             t0 = time.time()
@@ -334,11 +374,11 @@ def main():
                 break
             batch, obs, s = out
             t1 = time.time()
+            torch.set_num_threads(UPDATE_THREADS)   # big minibatches: threads help here
             v_loss = ppo_update(agent, opt, batch)
-            # write then swap: Ctrl+C mid-save can't corrupt rise.pt
-            torch.save({"agent": agent.state_dict(), "mean": norm.mean, "var": norm.var},
-                       path + ".tmp")
-            os.replace(path + ".tmp", path)
+            torch.set_num_threads(1)
+            if it % SAVE_EVERY == 0:
+                save()
             t2 = time.time()
             ep = np.mean(s["ep_steps"]) * DECIMATION * env.m.opt.timestep if s["ep_steps"] else 0.0
             print(f"it {it:4d} | collect {t1 - t0:4.1f}s update {t2 - t1:4.1f}s"
@@ -349,6 +389,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        save()   # keep last iters too
         if viewer is not None:
             viewer.close()
         env.pool.close()
