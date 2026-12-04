@@ -109,5 +109,10 @@
         </body>
       </body>
     </body>
+    <!-- Disturbance box: size/mass set per episode in rise.py, parked far away until thrown. -->
+    <body name="box" pos="10 0 0.05">
+      <freejoint name="box"/>
+      <geom name="box" type="box" size="0.05 0.05 0.05" mass="1" contype="32" conaffinity="31" rgba="0.80 0.50 0.20 1"/>
+    </body>
   </worldbody>
 </mujoco>

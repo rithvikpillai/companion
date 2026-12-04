@@ -4,6 +4,7 @@
     python rise.py --play          # watch rise.pt
 """
 import argparse
+import copy
 import os
 import shutil
 import time
@@ -30,6 +31,17 @@ KP, KD, DECIMATION = 40.0, 2.0, 4          # 400 Hz physics, 100 Hz policy
 NOISE = 0.05                               # rad, uniform, on the fold joints
 EP_STEPS = 2000                            # 20 s
 PLAY_STEPS = 2000                          # 20 s, --play only
+FALL_T, FALL_H = 300, 0.5                  # after 3 s, base below 50% stand height = fell
+
+BOX_ITER = 5000                             # start throwing boxes at this iter
+BOX_T0 = 200                               # first throw, policy steps (2 s)
+BOX_LIFE = 100                             # throw -> despawn, policy steps (fly, hit, fall)
+BOX_GAP = (100, 300)                       # despawn -> next throw, policy steps
+BOX_MASS, BOX_SIDE = (1, 3), (0.1, 0.4)   # kg, m per side
+BOX_DIST, BOX_Z = (0.8, 1.5), (0.3, 1.0)  # throw start: m from base, m above floor
+BOX_FLY = (0.1, 0.5)                      # s, flight time to target (sets speed)
+BOX_AIM = 0.15                             # m, aim jitter around base
+BOX_PARK = (10.0, 0.0)                     # xy where box waits
 
 OBS_DIM, ACT_DIM = 46, 12
 N_ENVS, T = 128, 64                        # 8192 steps per update
@@ -53,7 +65,7 @@ def quat_to_mat(q):
 class VecEnv:
     """N robots, stepped together in C threads by mujoco.rollout."""
 
-    def __init__(self, n):
+    def __init__(self, n, rng):
         m = self.m = mj.MjModel.from_xml_path(os.path.join(HERE, "scene.xml"))
         self.act = [m.actuator(j + "_motor").id for j in JOINTS]
         # All motors -> PD servos: force = KP (ctrl - q) - KD qd, clipped to the
@@ -76,6 +88,15 @@ class VecEnv:
         nthread = os.cpu_count()
         self.datas = [mj.MjData(m) for _ in range(nthread)]
         self.pool = rollout.Rollout(nthread=nthread)
+        # One model per env: box size / mass differ. models[0] is self.m (viewer shows it).
+        self.models = [m] + [copy.deepcopy(m) for _ in range(n - 1)]
+        self.box_g, self.box_b = m.geom("box").id, m.body("box").id
+        self.box_q = 1 + m.joint("box").qposadr[0]           # index in state row
+        self.box_v = 1 + m.nq + m.joint("box").dofadr[0]
+        self.boxes = False                                   # throw on / off
+        self.throw_t = np.zeros(n, dtype=int)                # next throw, policy step
+        self.park_t = np.zeros(n, dtype=int)                 # next despawn, policy step
+        self.rng = rng
 
         self.n = n
         self.S = np.zeros((n, mj.mj_stateSize(m, STATE)))
@@ -92,16 +113,48 @@ class VecEnv:
         d.qpos[self.mirror_q] = q[GRIP]           # heel matches toe
         mj.mj_kinematics(m, d)
         low = min(mj.mj_geomDistance(m, d, g, self.floor, 2.0, None)
-                  for g in range(m.ngeom) if g != self.floor)
+                  for g in range(m.ngeom) if g not in (self.floor, self.box_g))
         d.qpos[2] += 0.002 - low
         s = np.zeros(self.S.shape[1])
         mj.mj_getState(m, d, s, STATE)
         return s
 
-    def reset(self, i, rng):
-        q = np.clip(FOLD + rng.uniform(-NOISE, NOISE, len(FOLD)), self.lo, self.hi)
+    def reset(self, i):
+        q = np.clip(FOLD + self.rng.uniform(-NOISE, NOISE, len(FOLD)), self.lo, self.hi)
         self.S[i] = self.place(q)
         self.t[i], self.prev[i], self.prev_v[i] = 0, 0.0, 0.0
+        self.park(i)
+        self.throw_t[i], self.park_t[i] = BOX_T0, -1
+
+    def park(self, i):
+        """Despawn: box rests far away."""
+        h = self.models[i].geom_size[self.box_g]
+        self.S[i, self.box_q:self.box_q + 7] = [*BOX_PARK, h[2] + 0.002, 1, 0, 0, 0]
+        self.S[i, self.box_v:self.box_v + 6] = 0.0
+
+    def throw(self, i):
+        """Spawn new random box for env i, ballistic shot that hits robot base."""
+        m, r = self.models[i], self.rng
+        h = r.uniform(*BOX_SIDE, 3) / 2                        # half sides
+        mass = r.uniform(*BOX_MASS)
+        m.geom_size[self.box_g] = h
+        m.geom_rbound[self.box_g] = np.linalg.norm(h)
+        m.geom_aabb[self.box_g, 3:] = h
+        m.body_mass[self.box_b] = mass
+        m.body_inertia[self.box_b] = mass / 3 * (h @ h - h ** 2)
+        mj.mj_setConst(m, self.d)                              # refresh mass-derived constants
+
+        base, base_v = self.S[i, 1:4], self.S[i, 1 + m.nq:4 + m.nq]
+        az, fly = r.uniform(0, 2 * np.pi), r.uniform(*BOX_FLY)
+        start = base + r.uniform(*BOX_DIST) * np.array([np.cos(az), np.sin(az), 0.0])
+        start[2] = r.uniform(*BOX_Z)
+        target = base + fly * base_v + r.uniform(-BOX_AIM, BOX_AIM, 3)   # lead moving robot
+        v = (target - start) / fly
+        v[2] -= 0.5 * m.opt.gravity[2] * fly                   # exact gravity arc
+        self.S[i, self.box_q:self.box_q + 7] = [*start, 1, 0, 0, 0]
+        self.S[i, self.box_v:self.box_v + 6] = [*v, 0, 0, 0]
+        self.park_t[i] = self.t[i] + BOX_LIFE
+        self.throw_t[i] = self.park_t[i] + r.integers(*BOX_GAP)
 
     def qpos_qvel(self):
         nq = self.m.nq
@@ -124,7 +177,12 @@ class VecEnv:
         a = np.clip(a, -1.0, 1.0)
         ctrl = np.zeros((self.n, 1, self.m.nu))
         ctrl[:, 0, self.act] = STAND + SCALE * a
-        states, sens = self.pool.rollout(self.m, self.datas, self.S, ctrl, nstep=DECIMATION)
+        if self.boxes:
+            for i in np.flatnonzero(self.t == self.park_t):
+                self.park(i)
+            for i in np.flatnonzero(self.t >= self.throw_t):
+                self.throw(i)
+        states, sens = self.pool.rollout(self.models, self.datas, self.S, ctrl, nstep=DECIMATION)
         self.S = states[:, -1].copy()
         qpos, qvel = self.qpos_qvel()
         R = quat_to_mat(qpos[:, 3:7])
@@ -152,7 +210,7 @@ class VecEnv:
         )
         self.prev, self.prev_v = a, v
         self.t += 1
-        fell = up < 0.5                                       # tilted past 60 deg
+        fell = (up < 0.5) | ((self.t > FALL_T) & (height < FALL_H))   # tilted past 60 deg, or collapsed
         return reward, fell, self.t >= EP_STEPS
 
     def show(self, viewer):
@@ -200,7 +258,7 @@ class Agent(nn.Module):
         return self.v(o).squeeze(-1)
 
 
-def collect(env, obs, agent, norm, rng, viewer):
+def collect(env, obs, agent, norm, viewer):
     """T steps in every env. Returns (batch, next obs), or None if the viewer closed."""
     o_buf = torch.zeros(T, N_ENVS, OBS_DIM)
     a_buf = torch.zeros(T, N_ENVS, ACT_DIM)
@@ -229,7 +287,7 @@ def collect(env, obs, agent, norm, rng, viewer):
         stats["timeouts"] += int(timeout.sum())
         stats["ep_steps"] += list(env.t[done])
         for i in np.flatnonzero(done):
-            env.reset(i, rng)
+            env.reset(i)
         if done.any():
             obs = env.obs()
         r_buf[t], d_buf[t] = torch.as_tensor(r), torch.as_tensor(done, dtype=torch.float32)
@@ -284,9 +342,9 @@ def play(path):
     """Watch saved policy (mean action), one robot, real time. Resets on fall / PLAY_STEPS."""
     agent, norm = Agent(), Norm()
     load(path, agent, norm)
-    rng = np.random.default_rng()
-    env = VecEnv(1)
-    env.reset(0, rng)
+    env = VecEnv(1, np.random.default_rng())
+    env.boxes = True
+    env.reset(0)
     viewer = mujoco.viewer.launch_passive(env.m, env.view_d)
     viewer.cam.type = mj.mjtCamera.mjCAMERA_TRACKING
     viewer.cam.trackbodyid = env.m.body("base").id
@@ -296,7 +354,7 @@ def play(path):
         while viewer.is_running():
             t0 = time.perf_counter()
             if env.view_d.time < env.S[0, 0] - 1e-6:   # viewer Reset button zeroed its time
-                env.reset(0, rng)
+                env.reset(0)
             with torch.no_grad():
                 a = agent.pi(norm(env.obs(), update=False)).numpy()
             _, fell, _ = env.step(a)
@@ -306,10 +364,11 @@ def play(path):
                 w = R[2] @ qvel[0, 3:6]                            # world z spin
                 yaw = np.degrees(np.arctan2(R[1, 0], R[0, 0]))     # heading, deg
                 line = (f"x{qpos[0, 0]:+.2f} y{qpos[0, 1]:+.2f} vx{qvel[0, 0]:+.2f}"
-                        f" vy{qvel[0, 1]:+.2f} w{w:+.2f} yaw{yaw:+4.0f}")
+                        f" vy{qvel[0, 1]:+.2f} w{w:+.2f} yaw{yaw:+4.0f}"
+                        f" up{R[2, 2]:+.2f} h{qpos[0, 2] / env.h_stand:.2f} t{env.t[0]}")
                 print("\r" + line[:shutil.get_terminal_size().columns - 1], end="", flush=True)
             if fell[0] or env.t[0] >= PLAY_STEPS:
-                env.reset(0, rng)
+                env.reset(0)
             env.show(viewer)
             time.sleep(max(0.0, dt - (time.perf_counter() - t0)))
     except KeyboardInterrupt:
@@ -331,11 +390,10 @@ def main():
     torch.set_num_threads(1)   # tiny batches: extra torch threads only cost time
     if args.play:
         return play(args.load or path)
-    rng = np.random.default_rng(0)
     torch.manual_seed(0)
-    env = VecEnv(N_ENVS)
+    env = VecEnv(N_ENVS, np.random.default_rng(0))
     for i in range(N_ENVS):
-        env.reset(i, rng)
+        env.reset(i)
     obs = env.obs()
     agent, norm = Agent(), Norm()
     if args.load:
@@ -357,7 +415,8 @@ def main():
     try:
         for it in range(args.iters):
             t0 = time.time()
-            out = collect(env, obs, agent, norm, rng, viewer)
+            env.boxes = it >= BOX_ITER
+            out = collect(env, obs, agent, norm, viewer)
             if out is None:
                 break
             batch, obs, s = out
