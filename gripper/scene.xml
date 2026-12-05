@@ -1,5 +1,6 @@
 <mujoco model="companion_biped_gripper">
-  <!-- Copied from wheeled/scene.xml: wheel swapped for 2DOF foot. ankle_pitch rotates whole foot at its center;
+  <!-- Copied from wheeled/scene.xml: wheel swapped for 2DOF foot. Robot scaled 1.563x (masses, torques same):
+       legs straight = torso bottom 36" (0.9144 m) up. ankle_pitch rotates whole foot at its center;
        foot_grip folds heel + toe down symmetrically about foot middle: 0 = flat/open, pi/2 = both halves point down. -->
   <compiler angle="radian"/>
   <option gravity="0 0 -9.81" timestep="0.0025" integrator="implicitfast"/>
@@ -42,66 +43,66 @@
   <worldbody>
     <light pos="0 -1 2" dir="0 0 -1"/>
     <geom name="floor" type="plane" size="4 4 0.1" contype="1" conaffinity="30" rgba="0.25 0.28 0.30 1"/>
-    <body name="base" pos="0 0 0.6700">
+    <body name="base" pos="0 0 1.0266">
       <freejoint/>
-      <geom name="torso" type="cylinder" size="0.09 0.12" euler="1.57079632679 0 0" mass="4.0" contype="2" conaffinity="29" rgba="0.22 0.26 0.30 1"/>
-      <site name="imu" pos="0 0 0" size="0.01" rgba="1 0 0 1"/>
-      <body name="left_hip_pitch_link" pos="0 0.12 -0.045">
+      <geom name="torso" type="cylinder" size="0.12 0.15" euler="1.57079632679 0 0" mass="4.0" contype="2" conaffinity="29" rgba="0.22 0.26 0.30 1"/>
+      <site name="imu" pos="0 0 0" size="0.0156" rgba="1 0 0 1"/>
+      <body name="left_hip_pitch_link" pos="0 0.15 -0.0496">
         <joint name="left_hip_pitch" type="hinge" axis="0 1 0" range="-2.9 2.9"/>
-        <geom name="left_hip_roll_motor" type="cylinder" size="0.05 0.05" pos="0 0.055 0" euler="0 1.57079632679 0" mass="0.25" contype="4" conaffinity="27" rgba="0.15 0.16 0.18 1"/>
-        <body name="left_hip_roll_link" pos="0 0.055 0">
+        <geom name="left_hip_roll_motor" type="cylinder" size="0.0782 0.0782" pos="0 0.086 0" euler="0 1.57079632679 0" mass="0.25" contype="4" conaffinity="27" rgba="0.15 0.16 0.18 1"/>
+        <body name="left_hip_roll_link" pos="0 0.086 0">
           <joint name="left_hip_roll" type="hinge" axis="1 0 0" range="-0.6 0.6"/>
-          <geom name="left_hip_yaw_motor" type="cylinder" size="0.04 0.03" pos="0 0 -0.09" mass="0.15" contype="4" conaffinity="27" rgba="0.12 0.14 0.16 1"/>
-          <body name="left_thigh" pos="0 0 -0.09">
+          <geom name="left_hip_yaw_motor" type="cylinder" size="0.0625 0.0469" pos="0 0 -0.1407" mass="0.15" contype="4" conaffinity="27" rgba="0.12 0.14 0.16 1"/>
+          <body name="left_thigh" pos="0 0 -0.1407">
             <joint name="left_hip_yaw" type="hinge" axis="0 0 1" range="-1.65 1.65"/>
-            <geom name="left_thigh_geom" type="box" size="0.03 0.025 0.09" pos="0 0 -0.12" mass="0.45" contype="4" conaffinity="27" rgba="0.42 0.57 0.80 1"/>
-            <geom name="left_knee_motor" type="cylinder" size="0.045 0.03" pos="0 0 -0.21" euler="1.57079632679 0 0" mass="0.15" contype="4" conaffinity="27" rgba="0.12 0.14 0.16 1"/>
-            <body name="left_shin" pos="0 0.055 -0.21">
+            <geom name="left_thigh_geom" type="box" size="0.0469 0.0391 0.1407" pos="0 0 -0.1876" mass="0.45" contype="4" conaffinity="27" rgba="0.42 0.57 0.80 1"/>
+            <geom name="left_knee_motor" type="cylinder" size="0.0703 0.0469" pos="0 0 -0.3282" euler="1.57079632679 0 0" mass="0.15" contype="4" conaffinity="27" rgba="0.12 0.14 0.16 1"/>
+            <body name="left_shin" pos="0 0.086 -0.3282">
               <joint name="left_knee" type="hinge" axis="0 1 0" range="-2.9 2.9"/>
-              <geom name="left_shin_geom" type="box" size="0.025 0.025 0.15" pos="0 0 -0.15" mass="0.5" contype="16" conaffinity="15" rgba="0.15 0.16 0.18 1"/>
-              <body name="left_foot" pos="0 -0.06 -0.3">
+              <geom name="left_shin_geom" type="box" size="0.0391 0.0391 0.2345" pos="0 0 -0.2345" mass="0.5" contype="16" conaffinity="15" rgba="0.15 0.16 0.18 1"/>
+              <body name="left_foot" pos="0 -0.0938 -0.4689">
                 <joint name="left_ankle_pitch" type="hinge" axis="0 1 0" range="-1.57 1.57"/>
-                <geom name="left_ankle_hub" type="cylinder" size="0.01 0.03" pos="0 0 -0.015" euler="1.57079632679 0 0" mass="0.05" contype="0" conaffinity="0" rgba="0.12 0.14 0.16 1"/>
-                <body name="left_heel" pos="0 0 -0.03">
+                <geom name="left_ankle_hub" type="cylinder" size="0.0156 0.0469" pos="0 0 -0.0234" euler="1.57079632679 0 0" mass="0.05" contype="0" conaffinity="0" rgba="0.12 0.14 0.16 1"/>
+                <body name="left_heel" pos="0 0 -0.0469">
                   <joint name="left_foot_grip_mirror" type="hinge" axis="0 -1 0" range="0 1.5708"/>
-                  <geom name="left_heel_geom" type="box" size="0.04 0.03 0.015" pos="-0.04 0 0.015" mass="0.125" contype="8" conaffinity="23" rgba="0.08 0.08 0.09 1"/>
-                  <site name="left_foot_touch" type="box" size="0.045 0.035 0.02" pos="-0.04 0 0.015" rgba="0 0 0 0"/>
+                  <geom name="left_heel_geom" type="box" size="0.0625 0.0469 0.0234" pos="-0.0625 0 0.0234" mass="0.125" contype="8" conaffinity="23" rgba="0.08 0.08 0.09 1"/>
+                  <site name="left_foot_touch" type="box" size="0.0703 0.0547 0.0313" pos="-0.0625 0 0.0234" rgba="0 0 0 0"/>
                 </body>
-                <body name="left_toe" pos="0 0 -0.03">
+                <body name="left_toe" pos="0 0 -0.0469">
                   <joint name="left_foot_grip" type="hinge" axis="0 1 0" range="0 1.5708"/>
-                  <geom name="left_toe_geom" type="box" size="0.04 0.03 0.015" pos="0.04 0 0.015" mass="0.125" contype="8" conaffinity="23" rgba="0.30 0.32 0.35 1"/>
-                  <site name="left_toe_touch" type="box" size="0.045 0.035 0.02" pos="0.04 0 0.015" rgba="0 0 0 0"/>
+                  <geom name="left_toe_geom" type="box" size="0.0625 0.0469 0.0234" pos="0.0625 0 0.0234" mass="0.125" contype="8" conaffinity="23" rgba="0.30 0.32 0.35 1"/>
+                  <site name="left_toe_touch" type="box" size="0.0703 0.0547 0.0313" pos="0.0625 0 0.0234" rgba="0 0 0 0"/>
                 </body>
               </body>
             </body>
           </body>
         </body>
       </body>
-      <body name="right_hip_pitch_link" pos="0 -0.12 -0.045">
+      <body name="right_hip_pitch_link" pos="0 -0.15 -0.0496">
         <joint name="right_hip_pitch" type="hinge" axis="0 1 0" range="-2.9 2.9"/>
-        <geom name="right_hip_roll_motor" type="cylinder" size="0.05 0.05" pos="0 -0.055 0" euler="0 1.57079632679 0" mass="0.25" contype="4" conaffinity="27" rgba="0.15 0.16 0.18 1"/>
-        <body name="right_hip_roll_link" pos="0 -0.055 0">
+        <geom name="right_hip_roll_motor" type="cylinder" size="0.0782 0.0782" pos="0 -0.086 0" euler="0 1.57079632679 0" mass="0.25" contype="4" conaffinity="27" rgba="0.15 0.16 0.18 1"/>
+        <body name="right_hip_roll_link" pos="0 -0.086 0">
           <joint name="right_hip_roll" type="hinge" axis="1 0 0" range="-0.6 0.6"/>
-          <geom name="right_hip_yaw_motor" type="cylinder" size="0.04 0.03" pos="0 0 -0.09" mass="0.15" contype="4" conaffinity="27" rgba="0.12 0.14 0.16 1"/>
-          <body name="right_thigh" pos="0 0 -0.09">
+          <geom name="right_hip_yaw_motor" type="cylinder" size="0.0625 0.0469" pos="0 0 -0.1407" mass="0.15" contype="4" conaffinity="27" rgba="0.12 0.14 0.16 1"/>
+          <body name="right_thigh" pos="0 0 -0.1407">
             <joint name="right_hip_yaw" type="hinge" axis="0 0 1" range="-1.65 1.65"/>
-            <geom name="right_thigh_geom" type="box" size="0.03 0.025 0.09" pos="0 0 -0.12" mass="0.45" contype="4" conaffinity="27" rgba="0.42 0.57 0.80 1"/>
-            <geom name="right_knee_motor" type="cylinder" size="0.045 0.03" pos="0 0 -0.21" euler="1.57079632679 0 0" mass="0.15" contype="4" conaffinity="27" rgba="0.12 0.14 0.16 1"/>
-            <body name="right_shin" pos="0 -0.055 -0.21">
+            <geom name="right_thigh_geom" type="box" size="0.0469 0.0391 0.1407" pos="0 0 -0.1876" mass="0.45" contype="4" conaffinity="27" rgba="0.42 0.57 0.80 1"/>
+            <geom name="right_knee_motor" type="cylinder" size="0.0703 0.0469" pos="0 0 -0.3282" euler="1.57079632679 0 0" mass="0.15" contype="4" conaffinity="27" rgba="0.12 0.14 0.16 1"/>
+            <body name="right_shin" pos="0 -0.086 -0.3282">
               <joint name="right_knee" type="hinge" axis="0 1 0" range="-2.9 2.9"/>
-              <geom name="right_shin_geom" type="box" size="0.025 0.025 0.15" pos="0 0 -0.15" mass="0.5" contype="16" conaffinity="15" rgba="0.15 0.16 0.18 1"/>
-              <body name="right_foot" pos="0 0.06 -0.3">
+              <geom name="right_shin_geom" type="box" size="0.0391 0.0391 0.2345" pos="0 0 -0.2345" mass="0.5" contype="16" conaffinity="15" rgba="0.15 0.16 0.18 1"/>
+              <body name="right_foot" pos="0 0.0938 -0.4689">
                 <joint name="right_ankle_pitch" type="hinge" axis="0 1 0" range="-1.57 1.57"/>
-                <geom name="right_ankle_hub" type="cylinder" size="0.01 0.03" pos="0 0 -0.015" euler="1.57079632679 0 0" mass="0.05" contype="0" conaffinity="0" rgba="0.12 0.14 0.16 1"/>
-                <body name="right_heel" pos="0 0 -0.03">
+                <geom name="right_ankle_hub" type="cylinder" size="0.0156 0.0469" pos="0 0 -0.0234" euler="1.57079632679 0 0" mass="0.05" contype="0" conaffinity="0" rgba="0.12 0.14 0.16 1"/>
+                <body name="right_heel" pos="0 0 -0.0469">
                   <joint name="right_foot_grip_mirror" type="hinge" axis="0 -1 0" range="0 1.5708"/>
-                  <geom name="right_heel_geom" type="box" size="0.04 0.03 0.015" pos="-0.04 0 0.015" mass="0.125" contype="8" conaffinity="23" rgba="0.08 0.08 0.09 1"/>
-                  <site name="right_foot_touch" type="box" size="0.045 0.035 0.02" pos="-0.04 0 0.015" rgba="0 0 0 0"/>
+                  <geom name="right_heel_geom" type="box" size="0.0625 0.0469 0.0234" pos="-0.0625 0 0.0234" mass="0.125" contype="8" conaffinity="23" rgba="0.08 0.08 0.09 1"/>
+                  <site name="right_foot_touch" type="box" size="0.0703 0.0547 0.0313" pos="-0.0625 0 0.0234" rgba="0 0 0 0"/>
                 </body>
-                <body name="right_toe" pos="0 0 -0.03">
+                <body name="right_toe" pos="0 0 -0.0469">
                   <joint name="right_foot_grip" type="hinge" axis="0 1 0" range="0 1.5708"/>
-                  <geom name="right_toe_geom" type="box" size="0.04 0.03 0.015" pos="0.04 0 0.015" mass="0.125" contype="8" conaffinity="23" rgba="0.30 0.32 0.35 1"/>
-                  <site name="right_toe_touch" type="box" size="0.045 0.035 0.02" pos="0.04 0 0.015" rgba="0 0 0 0"/>
+                  <geom name="right_toe_geom" type="box" size="0.0625 0.0469 0.0234" pos="0.0625 0 0.0234" mass="0.125" contype="8" conaffinity="23" rgba="0.30 0.32 0.35 1"/>
+                  <site name="right_toe_touch" type="box" size="0.0703 0.0547 0.0313" pos="0.0625 0 0.0234" rgba="0 0 0 0"/>
                 </body>
               </body>
             </body>
