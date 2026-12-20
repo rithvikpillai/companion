@@ -1,0 +1,74 @@
+<mujoco model="bicycle">
+  <!-- Hand-converted from robot.urdf (same links, joints, inertials) + floor, motors.
+       Meshes are visual only. Wheels collide with floor as cylinders. -->
+  <compiler angle="radian" meshdir="meshes"/>
+  <option gravity="0 0 -9.81" timestep="0.001" integrator="implicitfast"/>
+  <statistic center="0 0 0.3" extent="1.5"/>
+  <visual>
+    <global azimuth="135" elevation="-20" offwidth="1920" offheight="1080"/>
+    <headlight ambient="0.4 0.4 0.4" diffuse="0.8 0.8 0.8"/>
+  </visual>
+  <asset>
+    <mesh name="base_link" file="base_link.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="rear_wheel" file="rear_wheel.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="gyro_wheel" file="gyro_wheel.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="steering" file="steering.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="front_wheel" file="front_wheel.stl" scale="0.001 0.001 0.001"/>
+  </asset>
+  <default>
+    <geom type="mesh" contype="0" conaffinity="0" group="1" rgba="0.42 0.57 0.80 1"/>
+    <default class="tire">
+      <geom type="cylinder" size="0.311 0.016" euler="1.5708 0 0" contype="2" conaffinity="0"
+            group="3" friction="1.0 0.005 0.0001" rgba="0.1 0.1 0.1 0.3"/>
+    </default>
+  </default>
+
+  <worldbody>
+    <light pos="0 -1 3" dir="0 0 -1"/>
+    <geom name="floor" type="plane" size="50 50 0.1" contype="1" conaffinity="2" group="0" rgba="0.25 0.28 0.30 1"/>
+
+    <body name="base_link" pos="0 0 0.245">
+      <freejoint/>
+      <inertial pos="0.03 0 0.27" mass="7.0" diaginertia="0.22 0.65 0.45"/>
+      <geom name="base_link_visual" mesh="base_link"/>
+
+      <body name="rear_wheel" pos="-0.410 0 0.068">
+        <inertial pos="0 0 0" mass="7.5" diaginertia="0.09 0.165 0.09"/>
+        <joint name="rear_wheel_joint" axis="0 1 0" damping="0.05"/>
+        <geom name="rear_wheel_visual" mesh="rear_wheel" pos="0.410 0 -0.068"/>
+        <geom name="rear_tire" class="tire"/>
+      </body>
+
+      <body name="gyro_wheel" pos="0.058 0 0.280">
+        <inertial pos="0 0 0" mass="1.4" diaginertia="0.0063 0.0032 0.0032"/>
+        <joint name="gyro_wheel_joint" axis="1 0 0" damping="0.0001"/>
+        <geom name="gyro_wheel_visual" mesh="gyro_wheel" pos="-0.058 0 -0.280"/>
+        <!-- Reference only: contype set (shows in Body Tree), matches nothing (floor conaffinity=2) -->
+        <geom name="gyro_disc" type="cylinder" size="0.08 0.01" euler="0 1.5708 0" contype="4" conaffinity="0"
+              group="3" rgba="0.1 0.1 0.1 0.3"/>
+      </body>
+
+      <body name="steering" pos="0.43324 0 0.41221">
+        <inertial pos="0.0338 0 -0.0664" mass="1.7" diaginertia="0.03 0.03 0.01"/>
+        <joint name="steering_joint" axis="-0.29237 0 0.95630" damping="0.1" armature="0.01"/>
+        <geom name="steering_visual" mesh="steering" pos="-0.43324 0 -0.41221"/>
+
+        <body name="front_wheel" pos="0.152293 0 -0.344210">
+          <inertial pos="0 0 0" mass="2.0" diaginertia="0.075 0.15 0.075"/>
+          <joint name="front_wheel_joint" axis="0 1 0" damping="0.01"/>
+          <geom name="front_wheel_visual" mesh="front_wheel" pos="-0.585533 0 -0.068"/>
+          <geom name="front_tire" class="tire"/>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+
+  <actuator>
+    <!-- 48V 1500W hub: speed control (rad/s), 60 Nm est. -->
+    <velocity name="rear_wheel_motor" joint="rear_wheel_joint" kv="20" forcerange="-60 60" forcelimited="true"/>
+    <!-- 300KV BLDC: torque control (Nm) -->
+    <motor name="gyro_wheel_motor" joint="gyro_wheel_joint" ctrlrange="-1.4 1.4" ctrllimited="true"/>
+    <!-- Steering: position control (rad), continuous, 2.5 Nm est. -->
+    <position name="steering_motor" joint="steering_joint" kp="20" kv="1" forcerange="-2.5 2.5" forcelimited="true"/>
+  </actuator>
+</mujoco>
