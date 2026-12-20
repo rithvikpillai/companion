@@ -43,7 +43,16 @@ CURRICULUM = [                             # (until iter, cmd lo, cmd hi, chance
     (2000, [0.5, -0.5], [3.0, 0.5], 0.0),  # turn
 ]
 CMD_ZERO = 0.2                             # final stage: chance of standstill (gyro only)
-TRACK_K = 2.0                              # tracking reward: exp(-K err^2)
+
+# Reference model: commands -> smooth references -> target closed-loop behavior
+G = 9.81
+TAU_V, TAU_W = 0.5, 0.3                    # s, first-order command filters (v_ref, w_ref)
+LAMBDA = 5.0                               # 1/s, roll sliding surface s = e_roll_rate + LAMBDA e_roll: e decays as exp(-LAMBDA t)
+I_V_MAX, I_ROLL_MAX = 0.5, 0.2             # integrator clips (m, rad s): PI anti-windup
+# LQR-style cost J = sum (err / max acceptable)^2 (Bryson), reward = exp(-J): always > 0, alive pays
+SIG_S, SIG_V, SIG_W, SIG_GYRO = 0.2, 0.3, 0.2, 400.0   # rad/s, m/s, rad/s, rad/s
+Q_GYRO = 0.1                               # slow loop: gyro wheel momentum drifts back to 0
+R_EFFORT, R_RATE = 0.02, 0.05              # actuator effort, actuator bandwidth
 
 PUSH_ITER = 2000                          # start pushing at this iter
 PUSH_F = (20.0, 50.0)                      # N, sideways on base_link
@@ -52,7 +61,7 @@ PUSH_GAP = (200, 500)                      # policy steps between pushes
 
 RAND_MASS, RAND_FRIC, RAND_TAU, RAND_GYRO = 0.15, (0.6, 1.2), 0.1, 0.1   # domain randomization
 
-OBS_DIM, ACT_DIM = 16, 3                   # gravity, gyro, steer sin/cos/vel, wheel speeds, prev action, cmd
+OBS_DIM, ACT_DIM = 16, 3                   # errors, integrators, speed, steer, gyro speed, prev action, refs
 HIDDEN = 64
 N_ENVS, T = 128, 64                        # 8192 steps per update
 GAMMA, LAM, CLIP, EPOCHS, MB, LR = 0.99, 0.95, 0.2, 5, 2048, 2e-4
@@ -106,6 +115,9 @@ class VecEnv:
         self.prev = np.zeros((n, ACT_DIM))
         self.applied = np.zeros((n, ACT_DIM))      # lagged action actually sent to the motors
         self.cmd = np.zeros((n, 2))                # vx, w
+        self.ref = np.zeros((n, 2))                # filtered command: v_ref, w_ref
+        self.roll_ref = np.zeros(n)                # coordinated-turn lean
+        self.integ = np.zeros((n, 2))              # PI integrators: speed error, roll error
         self.cmd_lo, self.cmd_hi, self.cmd_zero = CMD_LO, CMD_HI, CMD_ZERO   # curriculum sets these
         self.pushes = False                        # push on / off
         self.push_t = np.zeros(n, dtype=int)       # next push start, policy step
@@ -153,6 +165,7 @@ class VecEnv:
         self.S[i, 1 + nq + self.v_front] = v / R_WHEEL
         self.S[i, 1 + nq + self.v_gyro] = r.uniform(-INIT_GYRO, INIT_GYRO)
         self.t[i], self.prev[i], self.applied[i] = 0, 0.0, 0.0
+        self.ref[i], self.roll_ref[i], self.integ[i] = [v, 0.0], 0.0, 0.0
         self.push_t[i], self.push_f[i] = r.integers(*PUSH_GAP), 0.0
 
     def new_cmd(self, i):
@@ -163,21 +176,34 @@ class VecEnv:
         nq = self.m.nq
         return self.S[:, 1:1 + nq], self.S[:, 1 + nq:]
 
-    def obs(self):
-        """What the controller sees: IMU gravity + gyro, steer encoder, wheel speeds, last action, command."""
-        qpos, qvel = self.qpos_qvel()
+    def errors(self, qpos, qvel, noise=False):
+        """Controller errors from state (noisy = what sensors give): roll, roll rate, speed, yaw rate."""
         R = quat_to_mat(qpos[:, 3:7])
-        r = self.rng
-        steer = qpos[:, self.q_steer] + r.normal(0, ENC_NOISE, self.n)
+        up = R[:, 2]                                              # world up in base frame (IMU)
+        w = qvel[:, 3:6].copy()                                   # base angular velocity (gyro)
+        if noise:
+            up = up + self.rng.normal(0, GRAV_NOISE, up.shape)
+            w = w + self.rng.normal(0, GYRO_NOISE, w.shape)
+        roll = np.arcsin(np.clip(up[:, 1], -1, 1))                # + = rotated about +x
+        yaw = np.arctan2(R[:, 1, 0], R[:, 0, 0])
+        v = np.cos(yaw) * qvel[:, 0] + np.sin(yaw) * qvel[:, 1]   # forward speed
+        yaw_rate = np.einsum("nj,nj->n", up, w)                   # world z spin
+        return roll - self.roll_ref, w[:, 0], v - self.ref[:, 0], yaw_rate - self.ref[:, 1], v
+
+    def obs(self):
+        """What the controller sees: errors to the reference, PI integrators, speed, steer, gyro speed, refs."""
+        qpos, qvel = self.qpos_qvel()
+        e_roll, e_rate, e_v, e_w, v = self.errors(qpos, qvel, noise=True)
+        steer = qpos[:, self.q_steer] + self.rng.normal(0, ENC_NOISE, self.n)
         return np.concatenate([
-            -R[:, 2] + r.normal(0, GRAV_NOISE, (self.n, 3)),      # gravity in base frame
-            qvel[:, 3:6] + r.normal(0, GYRO_NOISE, (self.n, 3)),  # base angular velocity
+            np.stack([e_roll, e_rate, e_v, e_w], axis=1),
+            self.integ,
+            v[:, None],                                           # gain scheduling: speed
             np.sin(steer)[:, None], np.cos(steer)[:, None],       # steer angle, continuous
             qvel[:, [self.v_steer]],
-            qvel[:, [self.v_rear]] * R_WHEEL / CMD_HI[0],         # rear wheel speed, ~[0, 1]
-            qvel[:, [self.v_gyro]] / GYRO_MAX,                    # gyro wheel speed, ~[-1, 1]
+            qvel[:, [self.v_gyro]] / GYRO_MAX,                    # gyro momentum, ~[-1, 1]
             self.prev,
-            self.cmd,
+            self.ref,                                             # feedforward
         ], axis=1)
 
     def step(self, a, resample=True):
@@ -185,7 +211,7 @@ class VecEnv:
         self.applied += SERVO_LAG * (a - self.applied)
         qpos, qvel = self.qpos_qvel()
         ctrl = np.zeros((self.n, 1, self.nctrl))
-        ctrl[:, 0, self.rear] = self.cmd[:, 0] / R_WHEEL + REAR_SCALE * self.applied[:, 0]
+        ctrl[:, 0, self.rear] = self.ref[:, 0] / R_WHEEL + REAR_SCALE * self.applied[:, 0]   # feedforward + feedback
         ctrl[:, 0, self.gyro] = GYRO_TAU * self.applied[:, 1]
         ctrl[:, 0, self.steer] = qpos[:, self.q_steer] + STEER_STEP * self.applied[:, 2]
         if resample:
@@ -204,36 +230,54 @@ class VecEnv:
                                       control_spec=CONTROL, nstep=DECIMATION)
         self.S = states[:, -1].copy()
         qpos, qvel = self.qpos_qvel()
-        R = quat_to_mat(qpos[:, 3:7])
-        up = R[:, 2, 2]                                       # cos(tilt)
-        roll2 = R[:, 2, 1] ** 2                               # sin^2(roll)
-        yaw_rate = np.einsum("nj,nj->n", R[:, 2], qvel[:, 3:6])   # world z spin
-        yaw = np.arctan2(R[:, 1, 0], R[:, 0, 0])              # heading
-        vx = np.cos(yaw) * qvel[:, 0] + np.sin(yaw) * qvel[:, 1]   # heading frame velocity
         self.t += 1
 
-        track = np.exp(-TRACK_K * (vx - self.cmd[:, 0]) ** 2)
-        turn = np.exp(-TRACK_K * (yaw_rate - self.cmd[:, 1]) ** 2)
-        reward = (
-            5.0 * track +
-            3.0 * turn +
-            -10.0 * roll2 +                                   # roll
-            2.0 * np.exp(-20.0 * roll2) +                     # upright bonus
-            -0.05 * qvel[:, 3] ** 2 +                         # roll rate
-            -0.5 * (qvel[:, self.v_gyro] / GYRO_MAX) ** 2 +   # gyro wheel speed: keep authority
-            -0.05 * qvel[:, self.v_steer] ** 2 +              # steer rate
-            -0.05 * np.sum((a - self.prev) ** 2, axis=1) +    # action rate
-            -0.1 * a[:, 1] ** 2                               # gyro torque
+        # Reference model: filtered commands, coordinated-turn lean (left turn = lean left = -roll)
+        dt = DECIMATION * self.m.opt.timestep
+        self.ref += dt / np.array([TAU_V, TAU_W]) * (self.cmd - self.ref)
+        roll_ref = -np.arctan(self.ref[:, 0] * self.ref[:, 1] / G)
+        roll_ref_rate = (roll_ref - self.roll_ref) / dt
+        self.roll_ref = roll_ref
+
+        e_roll, e_rate, e_v, e_w, _ = self.errors(qpos, qvel)
+        e_rate = e_rate - roll_ref_rate
+        self.integ += dt * np.stack([e_v, e_roll], axis=1)
+        self.integ = np.clip(self.integ, -np.array([I_V_MAX, I_ROLL_MAX]), [I_V_MAX, I_ROLL_MAX])
+
+        s = e_rate + LAMBDA * e_roll                          # roll sliding surface: damped decay
+        cost = (
+            (s / SIG_S) ** 2 +
+            (e_v / SIG_V) ** 2 +
+            (e_w / SIG_W) ** 2 +
+            Q_GYRO * (qvel[:, self.v_gyro] / SIG_GYRO) ** 2 +   # momentum management
+            R_EFFORT * np.sum(a ** 2, axis=1) +
+            R_RATE * np.sum((a - self.prev) ** 2, axis=1)
         )
-        self.track = track
+        reward = np.exp(-cost)
+        self.track = np.exp(-(e_v / SIG_V) ** 2)
         self.prev = a
-        fell = up < np.cos(FALL_ROLL)                         # rolled past FALL_ROLL
+        fell = np.abs(e_roll + self.roll_ref) > FALL_ROLL    # rolled past FALL_ROLL
         return reward, fell, self.t >= EP_STEPS
 
     def show(self, viewer):
+        qpos = self.S[0, 1:1 + self.m.nq]
+        tilt = np.degrees(np.arcsin(np.clip(quat_to_mat(qpos[None, 3:7])[0, 2, 1], -1, 1)))
         with viewer.lock():
             mj.mj_setState(self.m, self.view_d, self.S[0], STATE)
             mj.mj_forward(self.m, self.view_d)
+            # Free cam follows bike by its motion: right-drag pan offset stays
+            pos = qpos[:3].copy()
+            if getattr(self, "cam_pos", None) is None:
+                viewer.cam.lookat[:] = pos
+            else:
+                viewer.cam.lookat[:] += pos - self.cam_pos
+            self.cam_pos = pos
+        qvel = self.S[0, 1 + self.m.nq:]
+        steer = np.degrees(np.angle(np.exp(1j * qpos[self.q_steer])))   # wrapped to +-180
+        viewer.set_texts((mj.mjtFontScale.mjFONTSCALE_150, mj.mjtGridPos.mjGRID_TOPRIGHT,
+                          "x\ny\ntilt\nrear_wheel_speed\ngyro_speed\nsteer_angle",
+                          f"{qpos[0]:+.4f} m\n{qpos[1]:+.4f} m\n{tilt:+.4f} deg\n"
+                          f"{qvel[self.v_rear]:+.4f} rad/s\n{qvel[self.v_gyro]:+.4f} rad/s\n{steer:+.4f} deg"))
         viewer.sync()
 
 
@@ -394,9 +438,7 @@ def play(path):
             R = quat_to_mat(qpos[:, 3:7])[0]
             yaw = np.arctan2(R[1, 0], R[0, 0])
             with viewer.lock():   # W/A/D are also viewer toggles: hold them at default
-                viewer.cam.type = mj.mjtCamera.mjCAMERA_TRACKING          # chase cam:
-                viewer.cam.trackbodyid = env.base                         # follow bike,
-                viewer.cam.azimuth = np.degrees(yaw)                      # sit behind
+                viewer.cam.azimuth = np.degrees(yaw)                      # chase cam: sit behind
                 viewer.opt.flags[mj.mjtVisFlag.mjVIS_STATIC] = 1          # D: world
                 viewer.opt.flags[mj.mjtVisFlag.mjVIS_AUTOCONNECT] = 0     # A
                 viewer.user_scn.flags[mj.mjtRndFlag.mjRND_WIREFRAME] = 0  # W
@@ -441,8 +483,6 @@ def main():
     viewer = None
     if args.view_train:   # shows env 0
         viewer = mujoco.viewer.launch_passive(env.m, env.view_d)
-        viewer.cam.type = mj.mjtCamera.mjCAMERA_TRACKING
-        viewer.cam.trackbodyid = env.base
         viewer.cam.distance, viewer.cam.azimuth, viewer.cam.elevation = 4, 135, -25
 
     def save():   # write then swap: Ctrl+C mid-save can't corrupt balance.pt

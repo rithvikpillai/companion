@@ -52,6 +52,8 @@
         <inertial pos="0.0338 0 -0.0664" mass="1.7" diaginertia="0.03 0.03 0.01"/>
         <joint name="steering_joint" axis="-0.29237 0 0.95630" damping="0.1" armature="0.01"/>
         <geom name="steering_visual" mesh="steering" pos="-0.43324 0 -0.41221"/>
+        <!-- Reference only (Body Tree): steerer along steer axis, sprocket teeth top to fork crown top. contype 4 matches nothing -->
+        <geom name="steerer" type="cylinder" size="0.016" fromto="-0.07660 0 0.25055 -0.00526 0 0.01721" contype="4" conaffinity="0" group="3" rgba="0.1 0.1 0.1 0.3"/>
 
         <body name="front_wheel" pos="0.152293 0 -0.344210">
           <inertial pos="0 0 0" mass="2.0" diaginertia="0.075 0.15 0.075"/>
