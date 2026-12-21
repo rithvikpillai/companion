@@ -1,4 +1,4 @@
-<mujoco model="bicycle">
+                                                                                                                                                                                                                                                                                                                                                  <mujoco model="bicycle">
   <!-- Hand-converted from robot.urdf (same links, joints, inertials) + floor, motors.
        Meshes are visual only. Wheels collide with floor as cylinders. -->
   <compiler angle="radian" meshdir="meshes"/>
@@ -26,7 +26,8 @@
       <geom contype="0" conaffinity="0" group="0" rgba="0.9 0.9 0.9 1"/>
     </default>
     <default class="tire">
-      <geom type="cylinder" size="0.311 0.016" euler="1.5708 0 0" contype="2" conaffinity="0"
+      <!-- Ellipsoid: round tire cross-section, contact point rolls with lean (flat cylinder edge propped the bike up) -->
+      <geom type="ellipsoid" size="0.311 0.016 0.311" contype="2" conaffinity="0"
             group="3" friction="1.0 0.005 0.0001" rgba="0.1 0.1 0.1 0.3"/>
     </default>
   </default>
@@ -152,7 +153,7 @@
       </body>
 
       <body name="gyro_wheel" pos="0.058 0 0.280">
-        <inertial pos="0 0 0" mass="1.4" diaginertia="0.0063 0.0032 0.0032"/>
+        <inertial pos="0 0 0" mass="4.5" diaginertia="0.05 0.026 0.026"/>
         <joint name="gyro_wheel_joint" axis="1 0 0" damping="0.0001"/>
         <geom name="gyro_wheel_visual" mesh="gyro_wheel" material="gyro_mat" pos="-0.058 0 -0.280"/>
         <!-- Reference only: contype set (shows in Body Tree), matches nothing (floor conaffinity=2) -->
@@ -180,8 +181,8 @@
   <actuator>
     <!-- 48V 1500W hub: speed control (rad/s), 60 Nm est. -->
     <velocity name="rear_wheel_motor" joint="rear_wheel_joint" kv="20" forcerange="-60 60" forcelimited="true"/>
-    <!-- 300KV BLDC: torque control (Nm), 0.6 Nm continuous; 500 rad/s limit in balance.py -->
-    <motor name="gyro_wheel_motor" joint="gyro_wheel_joint" ctrlrange="-0.6 0.6" ctrllimited="true"/>
+    <!-- Hoverboard hub, direct drive: torque control (Nm), 8 Nm continuous; 60 rad/s limit in balance.py -->
+    <motor name="gyro_wheel_motor" joint="gyro_wheel_joint" ctrlrange="-8 8" ctrllimited="true"/>
     <!-- Steering: position control (rad), continuous, 2.5 Nm est. -->
     <position name="steering_motor" joint="steering_joint" kp="20" kv="1" forcerange="-2.5 2.5" forcelimited="true"/>
   </actuator>
