@@ -1,8 +1,11 @@
-"""Plain PPO: gyro bicycle balances and follows (vx, w) commands, standstill included.
+"""Plain PPO: gyro bicycle balances and follows random city-like paths (straights, turns, speed changes), standstill included.
+Classical path layer turns the path into (v, w) commands, classical cascade balances, policy adds residuals and sees the path ahead.
 
-    python balance.py --iters 3000                 # train, saves balance.pt
-    python balance.py --play                       # watch balance.pt, hold W/S vx, A/D w (value stays on release), Space push
-    python balance.py --play --classical           # watch classical baseline only (no policy)
+    python balance.py --iters 3000                 # train, saves city.pt
+    python balance.py --play                       # watch city.pt on random paths, hold W/S speed cap (stays on release), Space push
+    python balance.py --play --track               # same on oval race track
+    python balance.py --play --squiggle            # crazy squiggle over the 50 x 50 m floor
+    python balance.py --play --classical           # classical only (no policy)
 """
 import argparse
 import copy
@@ -41,57 +44,110 @@ PLAY_STEPS = 6000                          # 60 s, --play only
 FALL_ROLL = 0.5                            # rad, |roll| past this = fell
 
 INIT_ROLL, INIT_STEER, INIT_GYRO = 0.02, 0.2, 5.0    # reset noise: rad, rad, rad/s (gyro ~0 +- 48 rpm)
-CMD_LO = np.array([0.0, -0.5])             # vx (m/s), w (rad/s)
-CMD_HI = np.array([25 / 2.23694, 0.5])   # 25 mph (11.2 m/s)
-CMD_EVERY = 500                            # resample command, policy steps (5 s)
-KEY_RATE = {0x57: [5 / 2.23694, 0], 0x53: [-5 / 2.23694, 0],        # hold W / S: vx +- 5 mph per s (--play, Windows keys)
-            0x41: [0, np.radians(10)], 0x44: [0, -np.radians(10)]}  # hold A / D: w +- 10 deg/s per s; release: value stays
-PLAY_LO, PLAY_HI = np.array([-1.0, -0.5]), np.array([25 / 2.23694, 0.5])      # --play command range: vx (m/s), w (rad/s)
-# Global position layer (--play --track): damped path follower on track centerline -> (v, w) commands for layer below
-V_TRACK = 8 / 2.23694                      # m/s, start cruise (W/S still change it)
+KEY_RATE = {0x57: 5 / 2.23694, 0x53: -5 / 2.23694}   # hold W / S: speed cap +- 5 mph per s (--play, Windows keys); release: stays
+V_CAP_MAX = 25 / 2.23694                   # m/s, --play speed cap range top (25 mph)
+V_TRACK = 8 / 2.23694                      # m/s, --play --track start speed cap
+
+# Path layer: path -> (v, w) commands. PID on cross-track error + curvature feedforward, speed from path profile
+PATH_DS, PATH_LEN = 0.2, 4000              # m between path points, points (800 m: 60 s at 25 mph)
+SEG_LEN = (5.0, 40.0)                      # m, straight length between turns
+SEG_ANG = (np.radians(20), np.pi)          # rad, turn angle
+R_TURN_MAX = 40.0                          # m, widest turn radius (tightest: curriculum r_min, steer limit ~3.6 m)
+# --play paths: strong turns, fast (straight m, turn rad, widest radius m, lean rad, brake m/s^2, speed lo/hi m/s, tightest radius m)
+PLAY_PATH = dict(seg_len=(3.0, 15.0), seg_ang=(np.radians(60), np.pi), r_max=12.0, lean=np.radians(18), brake=3.0)
+PLAY_CFG = (4.0, 11.2, 4.0, 0.0)
+SQUIG_HALF = 24.0                          # m, --squiggle: box half size (50 x 50 floor, 1 m margin)
+SQUIG_STRAIGHT, SQUIG_R_MAX = (5.0, 30.0), 15.0   # m, road straights; widest turn radius (tightest: SQUIG_R)
+SQUIG_90, SQUIG_S = 0.6, 0.25              # chance a turn is ~90 deg (80-100), chance it's an S-bend (two opposite turns)
+SQUIG_FRAC, SQUIG_R = 0.3, 4.0             # training: share of path episodes that are squiggles (from iter 0), their tightest radius (m)
+SQUIG_PLAY_V = (15 / 2.23694, 20 / 2.23694)   # m/s, --play --squiggle cruise speed (slows itself for tight turns)
+LEAN_TURN = np.radians(15)                 # rad, speed cap in turns: v <= sqrt(g tan(LEAN_TURN) / |kappa|) (env limit LEAN_MAX)
+A_BRAKE = 2.0                              # m/s^2, speed profile slows this hard before turns
 WN_TRACK = 0.25                            # rad/s, path error loop (triple pole, PID): 2x below yaw loop (WC_YAW)
+L_TRACK = 14.0                             # m, below WN_TRACK * L_TRACK speed: wn = v / L_TRACK (slow bike turns slowly)
 IE_MAX = 20.0                              # m s, cross-track integral clip (anti-windup)
 PREVIEW_T = 0.6                            # s, curvature feedforward read this far ahead: covers lean lag
-W_TRACK = 1.0                              # rad/s, pursuit turn cap (8 m turn at 8 mph needs 0.45; env limiter still applies)
-REF_T = 3.0                                # s, reference line drawn this far ahead of bike
-TRAIL_LEN = 1200                          # trail points (20 Hz -> 60 s)
+W_TRACK = 1.0                              # rad/s, path turn cap (env limiter still applies)
+PREVIEW = np.array([1, 2, 3, 5, 7, 10, 14, 20.0])   # m ahead: path points the policy sees, bike frame
+E_LOST = 2.0                               # m off path = episode over (like a fall)
+REF_T = 3.0                                # s, --play: reference line drawn this far ahead of bike
+TRAIL_LEN = 1200                           # trail points (20 Hz -> 60 s)
 
 
-def track_path(ds=0.1):
-    """Oval centerline, CCW from start line (origin, heading +x): straights y=0 / y=16, turns r 8 at x=+-10."""
-    a = np.arange(0, np.pi, ds / 8)
-    x = np.arange(-10, 10, ds)
-    return np.concatenate([
-        np.c_[x, 0 * x],                                            # bottom straight, +x
-        np.c_[10 + 8 * np.sin(a), 8 - 8 * np.cos(a)],               # right turn
-        np.c_[-x, 16 + 0 * x],                                      # top straight, -x
-        np.c_[-10 - 8 * np.sin(a), 8 + 8 * np.cos(a)],              # left turn
-    ])
+def build_path(kap, spd, lean=LEAN_TURN, brake=A_BRAKE):
+    """Curvature + target speed per point -> (points, heading, curvature, speed), from origin heading +x.
+    Speed capped in turns (lean limit), then slowed ahead of them (A_BRAKE)."""
+    kap, spd = np.asarray(kap[:PATH_LEN], float), np.asarray(spd[:PATH_LEN], float)
+    head = np.r_[0.0, np.cumsum(kap[:-1]) * PATH_DS]
+    pts = np.r_[np.zeros((1, 2)), np.cumsum(np.c_[np.cos(head), np.sin(head)][:-1] * PATH_DS, 0)]
+    v = np.minimum(spd, np.sqrt(G * np.tan(lean) / np.maximum(np.abs(kap), 1e-6)))
+    for i in range(PATH_LEN - 2, -1, -1):
+        v[i] = min(v[i], np.sqrt(v[i + 1] ** 2 + 2 * brake * PATH_DS))
+    return pts, head, kap, v
 
 
-def pursue(path, pos, yaw, v, ie, ds=0.1):
-    """Path follower: w = v kappa(ahead) - 3 wn psi - 3 wn^2 / v e - wn^3 / v ie  ->  (s + wn)^3 on e.
-    ie = integral of cross-track e (no steady offset). Returns w, e."""
-    n = len(path)
-    head = lambda j: np.arctan2(*(path[(j + 1) % n] - path[j % n])[::-1])   # tangent heading at j
-    i = np.argmin(np.sum((path - pos) ** 2, 1))
-    j = i + int(max(v, 0.0) * PREVIEW_T / ds)                                 # preview point
-    kappa = np.angle(np.exp(1j * (head(j + 1) - head(j)))) / ds
-    th = head(i)
-    d = pos - path[i]
-    e = np.cos(th) * d[1] - np.sin(th) * d[0]                                 # cross-track, + = left of path
-    psi = np.angle(np.exp(1j * (yaw - th)))                                   # heading error, wrapped
-    vs = max(v, 1.0)
-    w = v * kappa - 3 * WN_TRACK * psi - (3 * WN_TRACK ** 2 * e + WN_TRACK ** 3 * ie) / vs
-    return w, e
+def random_path(rng, v_lo, v_hi, r_min, seg_len=SEG_LEN, seg_ang=SEG_ANG, r_max=R_TURN_MAX, **kw):
+    """City-like: straight, then turn (radius r_min..R_TURN_MAX, either way), new target speed each pair. r_min inf = straight."""
+    kap, spd = [], []
+    while len(kap) < PATH_LEN:
+        n0 = len(kap)
+        kap += [0.0] * int(rng.uniform(*seg_len) / PATH_DS)
+        if np.isfinite(r_min):
+            rad = rng.uniform(r_min, max(r_min, r_max))
+            kap += [rng.choice([-1.0, 1.0]) / rad] * int(rng.uniform(*seg_ang) * rad / PATH_DS)
+        spd += [rng.uniform(v_lo, v_hi)] * (len(kap) - n0)
+    return build_path(kap, spd, **kw)
 
 
-CURRICULUM = [                             # (until iter, cmd lo, cmd hi, chance of standstill), after: full
-    (500, [1.5, 0.0], [1.5, 0.0], 0.0),    # hold steady
-    (1000, [0.5, 0.0], [11.2, 0.0], 0.0),  # vary speed (up to 25 mph)
-    (1500, [0.5, -0.5], [11.2, 0.5], 0.0), # turn
+def squiggle_path(rng, v_lo, v_hi, r_min):
+    """Road-like run inside the SQUIG_HALF box: straights, then curved turns (often ~90 deg, sometimes S-bends);
+    near the box edge, straight ends and the turn goes toward the center.
+    Cruise speed v_lo..v_hi per path; speed plan slows for turns (lean limit) and brakes ahead of them."""
+    pos, h, kap = np.zeros(2), 0.0, []
+    edge = lambda: np.abs(pos + (2 * r_min + 2) * np.array([np.cos(h), np.sin(h)])).max() > SQUIG_HALF   # room for a tight turn
+    center = lambda: np.sign(np.cos(h) * -pos[1] - np.sin(h) * -pos[0] + 1e-9)   # + = center on the left
+
+    def go(k, n):                                                  # n points at curvature k
+        nonlocal pos, h
+        for _ in range(n):
+            kap.append(k)
+            h += k * PATH_DS
+            pos = pos + PATH_DS * np.array([np.cos(h), np.sin(h)])
+
+    def turn(sgn, rad, n):                                         # arc; edge ahead -> tightest turn toward center
+        while n > 0 or edge():
+            go(center() / r_min if edge() else sgn / rad, 1)
+            n -= 1
+
+    while len(kap) < PATH_LEN:
+        n = int(rng.uniform(*SQUIG_STRAIGHT) / PATH_DS)
+        while n > 0 and not edge():                                # straight until length or edge ahead
+            go(0.0, 1)
+            n -= 1
+        side = center() if edge() else rng.choice([-1.0, 1.0])
+        bends = [side, -side] if rng.random() < SQUIG_S and not edge() else [side]
+        for sgn in bends:
+            rad = rng.uniform(r_min, SQUIG_R_MAX)
+            ang = np.radians(rng.uniform(80, 100) if rng.random() < SQUIG_90 else rng.uniform(30, 150))
+            turn(sgn, rad, int(ang * rad / PATH_DS))
+    return build_path(kap, np.full(PATH_LEN, rng.uniform(v_lo, v_hi)), PLAY_PATH["lean"], PLAY_PATH["brake"])
+
+
+def oval_path(rng, v_lo, v_hi, r_min):
+    """Race track laps, CCW from origin heading +x: straights 20 m, half turns r ~8 m."""
+    n = int(np.pi * 8 / PATH_DS)
+    turn = [np.pi / (n * PATH_DS)] * n                             # exact half turn: laps close
+    lap = [0.0] * 50 + turn + [0.0] * 100 + turn + [0.0] * 50
+    kap = lap * (PATH_LEN // len(lap) + 1)
+    return build_path(kap, [v_hi] * len(kap))
+
+
+CURRICULUM = [                             # (until iter, speed lo, hi (m/s), min turn radius (m), chance of standstill), after: CITY
+    (500, 1.5, 1.5, np.inf, 0.0),          # straight, slow
+    (1000, 0.5, 11.2, np.inf, 0.0),        # straight, vary speed (up to 25 mph)
+    (1500, 0.5, 11.2, 15.0, 0.0),          # gentle turns
 ]
-CMD_ZERO = 0.2                             # final stage: chance of standstill (gyro only)
+CITY = (0.5, 11.2, 4.0, 0.2)               # final: tight turns (speed capped in them), 20% standstill episodes
 
 # Classical cascade (baseline), policy adds residuals on top. Signs: roll + = lean right (top to -y),
 # steer + = turn left, gyro torque + spins wheel +x and pushes frame -x.
@@ -124,6 +180,7 @@ LAMBDA = 5.0                               # 1/s, roll sliding surface s = e_rol
 I_V_MAX, I_ROLL_MAX = 0.5, 0.2             # integrator clips (m, rad s): PI anti-windup
 # LQR-style cost J = sum (err / max acceptable)^2 (Bryson), reward = exp(-J): always > 0, alive pays
 SIG_S, SIG_V, SIG_W, SIG_GYRO = 0.2, 0.3, 0.2, 36.0   # rad/s, m/s, rad/s, rad/s
+SIG_E = 0.3                                # m, cross-track error
 Q_GYRO = 0.1                               # slow loop: gyro wheel momentum drifts back to 0
 R_EFFORT, R_RATE = 0.02, 0.05              # actuator effort, actuator bandwidth
 
@@ -134,7 +191,7 @@ PUSH_GAP = (200, 500)                      # policy steps between pushes
 
 RAND_MASS, RAND_FRIC, RAND_TAU, RAND_GYRO = 0.15, (0.6, 1.2), 0.1, 0.1   # domain randomization
 
-OBS_DIM, ACT_DIM = 16, 3                   # errors, integrators, speed, steer, gyro speed, prev action, refs
+OBS_DIM, ACT_DIM = 18 + 2 * len(PREVIEW), 3   # errors, integrators, speed, steer, gyro speed, prev action, refs, path
 HIDDEN = 64
 N_ENVS, T = 128, 64                        # 8192 steps per update
 GAMMA, LAM, CLIP, EPOCHS, MB, LR = 0.99, 0.95, 0.2, 5, 2048, 2e-4
@@ -201,7 +258,16 @@ class VecEnv:
         self.rate_f = np.zeros(n)                  # low-passed roll rate
         self.eroll_lp = np.zeros(n)                # slow roll error (washout: gyro ignores it when moving)
         self.steer_f = np.zeros(n)                 # low-passed steer command
-        self.cmd_lo, self.cmd_hi, self.cmd_zero = CMD_LO, CMD_HI, CMD_ZERO   # curriculum sets these
+        self.path_cfg = CITY                       # (speed lo, hi, min turn radius, chance of standstill): curriculum sets
+        self.path_fn = random_path                 # (rng, v_lo, v_hi, r_min) -> path
+        self.squig_frac = SQUIG_FRAC               # chance a path episode is a squiggle (stage speed, tight turns); --play: 0
+        self.on_path = np.zeros(n, bool)           # False = standstill episode
+        self.path_p = np.zeros((n, PATH_LEN, 2))   # points, heading, curvature, target speed
+        self.path_h, self.path_k, self.path_v = (np.zeros((n, PATH_LEN)) for _ in range(3))
+        self.pidx = np.zeros(n, int)               # nearest path point
+        self.ie = np.zeros(n)                      # cross-track integral (m s)
+        self.v_cap = np.full(n, np.inf)            # speed cap (--play W/S)
+        self.trail = []                            # env 0 past positions (viewer, 20 Hz)
         self.pushes = False                        # push on / off
         self.push_t = np.zeros(n, dtype=int)       # next push start, policy step
         self.push_f = np.zeros((n, 3))             # current push force (world)
@@ -243,7 +309,14 @@ class VecEnv:
     def reset(self, i):
         r = self.rng
         self.randomize(i)
-        self.new_cmd(i)
+        cfg = self.path_cfg
+        self.on_path[i] = r.random() >= cfg[3]
+        if self.on_path[i]:
+            squig = r.random() < self.squig_frac
+            self.path_p[i], self.path_h[i], self.path_k[i], self.path_v[i] = (
+                squiggle_path(r, cfg[0], cfg[1], SQUIG_R) if squig else self.path_fn(r, *cfg[:3]))
+        self.pidx[i], self.ie[i] = 0, 0.0
+        self.cmd[i] = [min(self.path_v[i, 0], self.v_cap[i]), 0.0] if self.on_path[i] else 0.0
         roll0, steer0 = r.uniform(-INIT_ROLL, INIT_ROLL), r.uniform(-INIT_STEER, INIT_STEER)
         self.S[i] = self.place(roll0, steer0)
         self.roll_est[i], self.rate_f[i], self.steer_f[i], self.eroll_lp[i] = roll0, 0.0, steer0, 0.0
@@ -254,12 +327,52 @@ class VecEnv:
         self.S[i, 1 + nq + self.v_front] = v / R_WHEEL
         self.S[i, 1 + nq + self.v_gyro] = r.uniform(-INIT_GYRO, INIT_GYRO)
         self.t[i], self.prev[i], self.applied[i] = 0, 0.0, 0.0
+        if i == 0:
+            self.trail = []
         self.ref[i], self.roll_ref[i], self.integ[i] = [v, 0.0], 0.0, 0.0
         self.push_t[i], self.push_f[i] = r.integers(*PUSH_GAP), 0.0
 
-    def new_cmd(self, i):
-        zero = self.rng.random() < self.cmd_zero
-        self.cmd[i] = 0.0 if zero else self.rng.uniform(self.cmd_lo, self.cmd_hi)
+    def path_geom(self, qpos):
+        """Nearest path point (searched near last), cross-track e (+ = left), heading error, path ahead in bike frame.
+        Zero when not on a path."""
+        r, pos = np.arange(self.n), qpos[:, :2]
+        R = quat_to_mat(qpos[:, 3:7])
+        yaw = np.arctan2(R[:, 1, 0], R[:, 0, 0])
+        win = np.clip(self.pidx[:, None] + np.arange(-5, 40), 0, PATH_LEN - 1)
+        self.pidx = win[r, np.argmin(np.sum((self.path_p[r[:, None], win] - pos[:, None]) ** 2, -1), 1)]
+        th = self.path_h[r, self.pidx]
+        d = pos - self.path_p[r, self.pidx]
+        e = np.cos(th) * d[:, 1] - np.sin(th) * d[:, 0]
+        psi = np.angle(np.exp(1j * (yaw - th)))
+        k = np.minimum(self.pidx[:, None] + (PREVIEW / PATH_DS).astype(int), PATH_LEN - 1)
+        p = self.path_p[r[:, None], k] - pos[:, None]
+        c, s = np.cos(yaw)[:, None], np.sin(yaw)[:, None]
+        ahead = np.concatenate([c * p[..., 0] + s * p[..., 1], -s * p[..., 0] + c * p[..., 1]], axis=1)
+        on = self.on_path
+        return np.where(on, e, 0.0), np.where(on, psi, 0.0), np.where(on[:, None], ahead, 0.0)
+
+    def marks(self, scn):
+        """Viewer overlay for env 0: blue trail, red path from start to REF_T s ahead."""
+        if self.t[0] % 5 == 0:
+            self.trail = (self.trail + [np.r_[self.S[0, 1:3], 0.01]])[-TRAIL_LEN:]
+        end = min(self.pidx[0] + int(max(self.ref[0, 0], 1.0) * REF_T / PATH_DS), PATH_LEN - 1)
+        idx = np.arange(max(0, end - 3 * TRAIL_LEN), end + 1, 3)
+        ref = list(np.c_[self.path_p[0, idx], np.full(len(idx), 0.01)]) if self.on_path[0] else []
+        draw_marks(scn, self.trail, ref)
+
+    def follow(self, qpos, qvel, dt):
+        """Path layer: w = v kappa(ahead) - 3 wn psi - (3 wn^2 e + wn^3 ie) / v -> (s + wn)^3 on e; v from path profile.
+        Sets cmd on path envs, returns cross-track e."""
+        e, psi, _ = self.path_geom(qpos)
+        v = self.errors(qpos, qvel)[4]
+        r = np.arange(self.n)
+        j = np.minimum(self.pidx + (np.maximum(v, 0) * PREVIEW_T / PATH_DS).astype(int), PATH_LEN - 1)
+        self.ie = np.clip(self.ie + dt * e, -IE_MAX, IE_MAX)
+        wn = np.clip(v / L_TRACK, 0.02, WN_TRACK)
+        w = v * self.path_k[r, j] - 3 * wn * psi - (3 * wn ** 2 * e + wn ** 3 * self.ie) / np.maximum(v, 1.0)
+        cmd = np.stack([np.minimum(self.path_v[r, j], self.v_cap), np.clip(w, -W_TRACK, W_TRACK)], axis=1)
+        self.cmd[self.on_path] = cmd[self.on_path]
+        return e
 
     def qpos_qvel(self):
         nq = self.m.nq
@@ -284,6 +397,7 @@ class VecEnv:
         qpos, qvel = self.qpos_qvel()
         e_roll, e_rate, e_v, e_w, v = self.errors(qpos, qvel, noise=True)
         steer = qpos[:, self.q_steer] + self.rng.normal(0, ENC_NOISE, self.n)
+        e, psi, ahead = self.path_geom(qpos)
         return np.concatenate([
             np.stack([e_roll, e_rate, e_v, e_w], axis=1),
             self.integ,
@@ -293,6 +407,7 @@ class VecEnv:
             qvel[:, [self.v_gyro]] / GYRO_MAX,                    # gyro momentum, ~[-1, 1]
             self.prev,
             self.ref,                                             # feedforward
+            np.stack([e, psi], axis=1), ahead,                    # path: cross-track, heading error, points ahead
         ], axis=1)
 
     def classical(self, qpos, qvel):
@@ -319,7 +434,7 @@ class VecEnv:
         steer = fade * (-k * (e_roll + KD_STEER * e_rate + KI_STEER * self.integ[:, 1]) + L_WB * self.ref[:, 1] / vs)
         return rear, tau, np.clip(steer, -STEER_MAX, STEER_MAX)
 
-    def step(self, a, resample=True):
+    def step(self, a):
         a = np.clip(a, -1.0, 1.0)
         self.applied += SERVO_LAG * (a - self.applied)
         qpos, qvel = self.qpos_qvel()
@@ -338,9 +453,6 @@ class VecEnv:
         target = self.steer_f
         ctrl[:, 0, self.steer] = q + np.angle(np.exp(1j * (target - q)))
         self.last_ctrl = ctrl[:, 0, :self.m.nu].copy()
-        if resample:
-            for i in np.flatnonzero((self.t > 0) & (self.t % CMD_EVERY == 0)):
-                self.new_cmd(i)
         if self.pushes:
             for i in np.flatnonzero(self.t == self.push_t):     # new push: sideways in base frame
                 R = quat_to_mat(qpos[i:i + 1, 3:7])[0]
@@ -361,6 +473,7 @@ class VecEnv:
         # plus yaw-rate loop (yaw error -> lean, g/v plant gain) when moving
         # Command limiter: turn only as hard as steering can at this speed (feedforward steer <= DELTA_FF_MAX)
         dt = DECIMATION * self.m.opt.timestep
+        e_path = self.follow(qpos, qvel, dt)                  # path -> cmd
         v = self.errors(qpos, qvel)[4]
         fade = np.clip((v - V_STEER[0]) / (V_STEER[1] - V_STEER[0]), 0, 1)
         vp = np.maximum(v, 0.1)
@@ -385,15 +498,18 @@ class VecEnv:
             (s / SIG_S) ** 2 +
             (e_v / SIG_V) ** 2 +
             (e_w / SIG_W) ** 2 +
+            (e_path / SIG_E) ** 2 +
             Q_GYRO * (qvel[:, self.v_gyro] / SIG_GYRO) ** 2 +   # momentum management
             R_EFFORT * np.sum(a ** 2, axis=1) +
             R_RATE * np.sum((a - self.prev) ** 2, axis=1)
         )
         reward = np.exp(-cost)
-        self.track = np.exp(-(e_v / SIG_V) ** 2)
+        self.track = np.exp(-(e_path / SIG_E) ** 2)
+        self.err = np.abs(np.stack([e_path, e_v, e_w, e_roll + self.roll_ref], axis=1))   # stats: m, m/s, rad/s, rad
+        self.lost = np.abs(e_path) > E_LOST
         self.reward = reward
         self.prev = a
-        fell = np.abs(e_roll + self.roll_ref) > FALL_ROLL    # rolled past FALL_ROLL
+        fell = (np.abs(e_roll + self.roll_ref) > FALL_ROLL) | self.lost   # rolled past FALL_ROLL, or lost path
         return reward, fell, self.t >= EP_STEPS
 
     def show(self, viewer):
@@ -532,7 +648,7 @@ def collect(env, obs, agent, norm, viewer):
     o_buf = torch.zeros(T, N_ENVS, OBS_DIM)
     a_buf = torch.zeros(T, N_ENVS, ACT_DIM)
     lp_buf, v_buf, r_buf, d_buf = (torch.zeros(T, N_ENVS) for _ in range(4))
-    stats = {"falls": 0, "timeouts": 0, "ep_steps": [], "track": 0.0}
+    stats = {"falls": 0, "lost": 0, "timeouts": 0, "ep_steps": [], "track": 0.0, "err": np.zeros(4), "err_max": 0.0}
     start, dt = time.perf_counter(), DECIMATION * env.m.opt.timestep
     for t in range(T):
         o = norm(obs)
@@ -550,7 +666,10 @@ def collect(env, obs, agent, norm, viewer):
                 r[boot] += GAMMA * agent.value(norm(obs[boot], update=False)).numpy()
         done = fell | timeout
         stats["track"] += env.track.mean() / T
-        stats["falls"] += int(fell.sum())
+        stats["err"] += env.err.mean(0) / T
+        stats["err_max"] = max(stats["err_max"], env.err[:, 0].max())
+        stats["lost"] += int(env.lost.sum())
+        stats["falls"] += int((fell & ~env.lost).sum())
         stats["timeouts"] += int(timeout.sum())
         stats["ep_steps"] += list(env.t[done])
         for i in np.flatnonzero(done):
@@ -562,6 +681,8 @@ def collect(env, obs, agent, norm, viewer):
         if viewer is not None and t % VIEW_EVERY == 0:
             if not viewer.is_running():
                 return None
+            with viewer.lock():
+                env.marks(viewer.user_scn)
             env.show(viewer)
             wait = start + (t + 1) * dt - time.perf_counter()   # real-time pace
             if wait > 0:
@@ -624,24 +745,20 @@ def draw_marks(scn, trail, ref):
             scn.ngeom += 1
 
 
-def play(path, classical=False, track=False):
-    """Watch saved policy (mean action), one bike, real time. Keys steer, reset on fall."""
+def play(ckpt, classical=False, track=False, squiggle=False):
+    """Watch policy (mean action), one bike, real time, on a random city path (--track: oval). W/S speed cap, Space push."""
     agent, norm = Agent(), Norm()
     if not classical:
-        load(path, agent, norm)
+        load(ckpt, agent, norm)
     env = VecEnv(1, np.random.default_rng())
     env.pushes = True
     env.pan_locked = True                  # mouse spins camera, pan stays fixed on bike
-    env.cmd_lo, env.cmd_hi, env.cmd_zero = np.zeros(2), np.zeros(2), 1.0   # resets start at rest, cmd 0
-    path = track_path() if track else None
-    if track:                              # resets start at cruise speed on start line
-        env.cmd_lo = env.cmd_hi = np.array([V_TRACK, 0.0])
-        env.cmd_zero = 0.0
+    env.path_cfg = (*SQUIG_PLAY_V, SQUIG_R, 0.0) if squiggle else PLAY_CFG   # always on a path
+    env.path_fn = oval_path if track else squiggle_path if squiggle else lambda *a: random_path(*a, **PLAY_PATH)
+    env.squig_frac = 0.0                   # path type set by flags above
+    env.v_cap[0] = V_TRACK if track else V_CAP_MAX
     env.reset(0)
     push = [False]
-    trail, ref = [], []                    # past positions (20 Hz), reference from start to lookahead
-    i0, i_prev, prog = None, 0, 0          # path index at reset, last nearest index, indices run since reset
-    ie = 0.0                               # cross-track integral (m s)
 
     def on_key(k):
         if k == 32:                        # space: push
@@ -655,28 +772,9 @@ def play(path, classical=False, track=False):
             t0 = time.perf_counter()
             if env.view_d.time < env.S[0, 0] - 1e-6:   # viewer Reset button zeroed its time
                 env.reset(0)
-                trail, i0, ie = [], None, 0.0
-            down = ctypes.windll.user32.GetAsyncKeyState   # held W/S/A/D move the target, release keeps it
-            rate = sum((np.array(r) for k, r in KEY_RATE.items() if down(k) & 0x8000), np.zeros(2))
-            env.cmd[0] = cmd = np.clip(env.cmd[0] + rate * dt, PLAY_LO, PLAY_HI)
-            if track:                          # outer loop: position -> w (A/D unused)
-                q, v = env.qpos_qvel()
-                Rb = quat_to_mat(q[:, 3:7])[0]
-                hd = np.arctan2(Rb[1, 0], Rb[0, 0])
-                fwd = np.cos(hd) * v[0, 0] + np.sin(hd) * v[0, 1]
-                w_cmd, e = pursue(path, q[0, :2], hd, fwd, ie)
-                ie = np.clip(ie + e * dt, -IE_MAX, IE_MAX)
-                env.cmd[0, 1] = cmd[1] = np.clip(w_cmd, -W_TRACK, W_TRACK)
-                n = len(path)
-                i = np.argmin(np.sum((path - q[0, :2]) ** 2, 1))           # reference: start .. REF_T s ahead
-                if i0 is None:
-                    i0, i_prev, prog = i, i, 0
-                step = (i - i_prev) % n
-                prog += step if step < n // 2 else step - n                 # signed, wraps laps
-                i_prev = i
-                end = i0 + max(prog, 0) + int(max(fwd, 1.0) * REF_T / 0.1)
-                idx = np.arange(max(i0, end - 5 * TRAIL_LEN), end + 1, 5) % n   # capped like trail
-                ref = list(np.c_[path[idx], np.full(len(idx), 0.01)])
+            down = ctypes.windll.user32.GetAsyncKeyState   # held W/S move the speed cap, release keeps it
+            rate = sum(r for k, r in KEY_RATE.items() if down(k) & 0x8000)
+            env.v_cap[0] = np.clip(env.v_cap[0] + rate * dt, 0.0, V_CAP_MAX)
             if push[0]:
                 env.push_t[0] = env.t[0]
             elif not env.push_f[0].any():
@@ -684,30 +782,28 @@ def play(path, classical=False, track=False):
             push[0] = False
             with torch.no_grad():
                 a = np.zeros((1, ACT_DIM)) if classical else agent.pi(norm(env.obs(), update=False)).numpy()
-            _, fell, _ = env.step(a, resample=False)
+            _, fell, _ = env.step(a)
             qpos, qvel = env.qpos_qvel()
             R = quat_to_mat(qpos[:, 3:7])[0]
             yaw = np.arctan2(R[1, 0], R[0, 0])
+            vx = np.cos(yaw) * qvel[0, 0] + np.sin(yaw) * qvel[0, 1]
             with viewer.lock():   # W/S/A/D are also viewer toggles: hold them at default
                 viewer.opt.flags[mj.mjtVisFlag.mjVIS_STATIC] = 1          # D: world
                 viewer.opt.flags[mj.mjtVisFlag.mjVIS_AUTOCONNECT] = 0     # A
                 viewer.user_scn.flags[mj.mjtRndFlag.mjRND_WIREFRAME] = 0  # W
                 viewer.user_scn.flags[mj.mjtRndFlag.mjRND_SHADOW] = 1     # S
             if env.t[0] % 10 == 0:   # 10 Hz
-                w = R[2] @ qvel[0, 3:6]                            # world z spin
-                vx = np.cos(yaw) * qvel[0, 0] + np.sin(yaw) * qvel[0, 1]
+                e = env.path_geom(qpos)[0][0]
                 roll = np.degrees(np.arcsin(np.clip(R[2, 1], -1, 1)))
-                line = (f"cmd vx{cmd[0] * MPH:+.1f}mph w{cmd[1]:+.1f} | vx{vx * MPH:+.2f}mph w{w:+.2f}"
+                line = (f"cap {env.v_cap[0] * MPH:4.1f}mph cmd vx{env.cmd[0, 0] * MPH:+.1f}mph w{env.cmd[0, 1]:+.2f}"
+                        f" | vx{vx * MPH:+.2f}mph w{R[2] @ qvel[0, 3:6]:+.2f} e{e:+.2f}m"
                         f" roll{roll:+5.1f} steer{np.degrees(qpos[0, env.q_steer]):+5.0f}"
                         f" gyro{qvel[0, env.v_gyro]:+6.0f} t{env.t[0]}")
                 print("\r" + line[:shutil.get_terminal_size().columns - 1], end="", flush=True)
-            if env.t[0] % 5 == 0:
-                trail = (trail + [np.r_[qpos[0, :2], 0.01]])[-TRAIL_LEN:]
             with viewer.lock():
-                draw_marks(viewer.user_scn, trail, ref)
+                env.marks(viewer.user_scn)
             if fell[0] or env.t[0] >= PLAY_STEPS:
                 env.reset(0)
-                trail, i0, ie = [], None, 0.0
             env.show(viewer)
             time.sleep(max(0.0, dt - (time.perf_counter() - t0)))
     except KeyboardInterrupt:
@@ -723,14 +819,15 @@ def main():
     p.add_argument("--view_train", action="store_true")
     p.add_argument("--play", action="store_true")
     p.add_argument("--classical", action="store_true", help="--play with baseline only, no policy")
-    p.add_argument("--track", action="store_true", help="--play: follow race track (pure pursuit)")
-    p.add_argument("--load", help="checkpoint to resume / play (default balance.pt)")
+    p.add_argument("--track", action="store_true", help="--play: oval race track instead of random paths")
+    p.add_argument("--squiggle", action="store_true", help="--play: crazy random squiggle over the 50 x 50 m floor")
+    p.add_argument("--load", help="checkpoint to resume / play (default city.pt)")
     args = p.parse_args()
 
-    path = os.path.join(HERE, "balance.pt")
+    path = os.path.join(HERE, "city.pt")
     torch.set_num_threads(1)   # tiny batches: extra torch threads only cost time
     if args.play:
-        return play(args.load or path, args.classical, args.track)
+        return play(args.load or path, args.classical, args.track, args.squiggle)
     torch.manual_seed(0)
     env = VecEnv(N_ENVS, np.random.default_rng(0))
     agent, norm = Agent(), Norm()
@@ -743,7 +840,7 @@ def main():
         viewer = open_viewer(env)
         viewer.cam.distance, viewer.cam.azimuth, viewer.cam.elevation = 15, 135, -35
 
-    def save():   # write then swap: Ctrl+C mid-save can't corrupt balance.pt
+    def save():   # write then swap: Ctrl+C mid-save can't corrupt city.pt
         torch.save({"agent": agent.state_dict(), "mean": norm.mean, "var": norm.var,
                     "n": norm.n}, path + ".tmp")
         os.replace(path + ".tmp", path)
@@ -756,8 +853,7 @@ def main():
             k = next((k for k, c in enumerate(CURRICULUM) if it < c[0]), len(CURRICULUM))
             if k != stage:   # new stage: reset every env now
                 stage = k
-                lo, hi, z = CURRICULUM[k][1:] if k < len(CURRICULUM) else (CMD_LO, CMD_HI, CMD_ZERO)
-                env.cmd_lo, env.cmd_hi, env.cmd_zero = np.array(lo), np.array(hi), z
+                env.path_cfg = CURRICULUM[k][1:] if k < len(CURRICULUM) else CITY
                 for i in range(N_ENVS):
                     env.reset(i)
                 obs = env.obs()
@@ -774,13 +870,14 @@ def main():
                 save()
             t2 = time.time()
             ep = np.mean(s["ep_steps"]) * DECIMATION * env.m.opt.timestep if s["ep_steps"] else 0.0
-            ends = s["falls"] + s["timeouts"]
+            ends = s["falls"] + s["lost"] + s["timeouts"]
             success = 100.0 * s["timeouts"] / ends if ends else 0.0   # episodes ended this iter that lasted full 20 s
-            print(f"it {it:4d} | collect {t1 - t0:4.1f}s update {t2 - t1:4.1f}s"
-                  f" | rew {s['reward']:6.3f} | track {s['track']:.2f}"
-                  f" | falls {s['falls']:3d} timeouts {s['timeouts']:3d} | success {success:5.1f}% | ep {ep:4.1f}s"
-                  f" | std {agent.log_std.exp().mean().item():.3f} | vloss {v_loss:7.3f}"
-                  f" | cmd0 vx{env.cmd[0, 0] * MPH:+.2f}mph w{env.cmd[0, 1]:+.2f}",
+            e_p, e_v, e_w, roll = s["err"]
+            print(f"it {it:4d} st{stage} {t2 - t0:3.1f}s | rew {s['reward']:5.3f}"
+                  f" | path {e_p:4.2f}m max {s['err_max']:4.2f} | spd {e_v * MPH:4.2f}mph yaw {np.degrees(e_w):4.1f}d/s"
+                  f" lean {np.degrees(roll):4.1f}d"
+                  f" | fell {s['falls']:3d} lost {s['lost']:3d} done {s['timeouts']:3d} ok {success:3.0f}% ep {ep:4.1f}s"
+                  f" | std {agent.log_std.exp().mean().item():.3f} vloss {v_loss:6.2f}",
                   flush=True)
     except KeyboardInterrupt:
         pass
