@@ -25,7 +25,7 @@ SCOPE_Y = {                                # fixed plot y ranges
     "x (m)": (-1, 1), "y (m)": (-1, 1), "tilt (deg)": (-5, 5),
     "steer_pos (deg)": (-10, 10), "wheel_spd (rpm)": (-50, 50), "gyro_trq (N-m)": (-1, 1),
     "gyro_spd (rpm)": (-100, 100), "vx (m/s)": (-10, 10), "yaw rate (deg/s)": (-10, 10),
-    "survival time (s)": (0, 20), "reward": (0, 1), "vloss": (0, 0),   # (0, 0) = auto
+    "survival time (s)": (0, 20), "reward": (0, 1), "vloss": (0, 100),
 }
 CAM_SHIFT = 0.35                           # start view: look this x cam distance right of bike
 SCOPE_LEN = 300                            # viewer plot history, policy steps (3 s)
@@ -328,7 +328,7 @@ class VecEnv:
             for title, lines in plots:
                 f = mj.MjvFigure()
                 mj.mjv_defaultFigure(f)
-                f.title, f.flg_extend = title, 1
+                f.title, f.flg_extend = title, 0          # 0: y range stays fixed
                 f.range[0] = [-SCOPE_LEN * DECIMATION * self.m.opt.timestep, 0]   # x: last seconds
                 f.range[1] = SCOPE_Y[title]                                       # y: fixed
                 f.figurergba[:] = [0, 0, 0, 0.5]
