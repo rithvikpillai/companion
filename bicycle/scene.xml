@@ -68,8 +68,8 @@
   <actuator>
     <!-- 48V 1500W hub: speed control (rad/s), 60 Nm est. -->
     <velocity name="rear_wheel_motor" joint="rear_wheel_joint" kv="20" forcerange="-60 60" forcelimited="true"/>
-    <!-- 300KV BLDC: torque control (Nm) -->
-    <motor name="gyro_wheel_motor" joint="gyro_wheel_joint" ctrlrange="-1.4 1.4" ctrllimited="true"/>
+    <!-- 300KV BLDC: torque control (Nm), 0.6 Nm continuous; 500 rad/s limit in balance.py -->
+    <motor name="gyro_wheel_motor" joint="gyro_wheel_joint" ctrlrange="-0.6 0.6" ctrllimited="true"/>
     <!-- Steering: position control (rad), continuous, 2.5 Nm est. -->
     <position name="steering_motor" joint="steering_joint" kp="20" kv="1" forcerange="-2.5 2.5" forcelimited="true"/>
   </actuator>

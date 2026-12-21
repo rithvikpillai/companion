@@ -20,8 +20,16 @@ from mujoco import rollout
 HERE = os.path.dirname(os.path.abspath(__file__))
 R_WHEEL = 0.311                            # m, tire radius
 REAR_SCALE = 2.0                           # rad/s, policy offset on rear wheel speed
-GYRO_TAU = 1.4                             # Nm, gyro motor torque limit
-GYRO_MAX = 700.0                           # rad/s, 300KV on 6S, no load
+GYRO_TAU = 0.6                             # Nm, 300KV 5210 continuous, no airflow (~19 A x 0.032 Nm/A)
+SCOPE_Y = {                                # fixed plot y ranges
+    "x (m)": (-1, 1), "y (m)": (-1, 1), "tilt (deg)": (-5, 5),
+    "steer_pos (deg)": (-10, 10), "wheel_spd (rpm)": (-50, 50), "gyro_trq (N-m)": (-1, 1),
+    "gyro_spd (rpm)": (-100, 100), "vx (m/s)": (-10, 10), "yaw rate (deg/s)": (-10, 10),
+}
+CAM_SHIFT = 0.35                           # start view: look this x cam distance right of bike
+SCOPE_LEN = 300                            # viewer plot history, policy steps (3 s)
+RPM = 60 / (2 * np.pi)                     # rad/s -> rpm, display only
+GYRO_MAX = 500.0                           # rad/s, ~70% of 6S no-load (700): torque fades to 0 here (DC motor curve)
 STEER_STEP = 0.3                           # rad, steer target = q + STEER_STEP * action
 DECIMATION = 10                            # 1 kHz physics, 100 Hz policy
 SERVO_LAG = 0.8                            # motors reach this fraction of the target each policy step
@@ -31,7 +39,7 @@ EP_STEPS = 2000                            # 20 s
 PLAY_STEPS = 6000                          # 60 s, --play only
 FALL_ROLL = 0.5                            # rad, |roll| past this = fell
 
-INIT_ROLL, INIT_STEER, INIT_GYRO = 0.1, 0.2, 200.0   # reset noise: rad, rad, rad/s
+INIT_ROLL, INIT_STEER, INIT_GYRO = 0.1, 0.2, 10.0    # reset noise: rad, rad, rad/s (gyro ~0 +- 95 rpm)
 CMD_LO = np.array([0.0, -0.5])             # vx (m/s), w (rad/s)
 CMD_HI = np.array([3.0, 0.5])
 CMD_EVERY = 500                            # resample command, policy steps (5 s)
@@ -50,7 +58,7 @@ TAU_V, TAU_W = 0.5, 0.3                    # s, first-order command filters (v_r
 LAMBDA = 5.0                               # 1/s, roll sliding surface s = e_roll_rate + LAMBDA e_roll: e decays as exp(-LAMBDA t)
 I_V_MAX, I_ROLL_MAX = 0.5, 0.2             # integrator clips (m, rad s): PI anti-windup
 # LQR-style cost J = sum (err / max acceptable)^2 (Bryson), reward = exp(-J): always > 0, alive pays
-SIG_S, SIG_V, SIG_W, SIG_GYRO = 0.2, 0.3, 0.2, 400.0   # rad/s, m/s, rad/s, rad/s
+SIG_S, SIG_V, SIG_W, SIG_GYRO = 0.2, 0.3, 0.2, 300.0   # rad/s, m/s, rad/s, rad/s
 Q_GYRO = 0.1                               # slow loop: gyro wheel momentum drifts back to 0
 R_EFFORT, R_RATE = 0.02, 0.05              # actuator effort, actuator bandwidth
 
@@ -70,6 +78,12 @@ UPDATE_THREADS = 4                         # torch threads in ppo_update (collec
 SAVE_EVERY = 10                            # checkpoint every N iters, plus at exit
 STATE = mj.mjtState.mjSTATE_FULLPHYSICS    # [time, qpos, qvel] for this model
 CONTROL = mj.mjtState.mjSTATE_CTRL | mj.mjtState.mjSTATE_XFRC_APPLIED   # [ctrl, xfrc] per env
+
+
+def f4(x):
+    """Number with 4 digits total, sign kept: +1.234, -12.34, +4775."""
+    d = 4 - len(str(int(abs(x)))) if abs(x) >= 1 else 3
+    return f"{x:+.{max(d, 0)}f}"
 
 
 def quat_to_mat(q):
@@ -123,6 +137,7 @@ class VecEnv:
         self.push_t = np.zeros(n, dtype=int)       # next push start, policy step
         self.push_f = np.zeros((n, 3))             # current push force (world)
         self.track = np.zeros(n)
+        self.last_ctrl = np.zeros((n, m.nu))       # motor commands sent last step (viewer)
 
     def place(self, roll, steer):
         """State with base rolled and steer turned, tires just above the floor."""
@@ -212,8 +227,13 @@ class VecEnv:
         qpos, qvel = self.qpos_qvel()
         ctrl = np.zeros((self.n, 1, self.nctrl))
         ctrl[:, 0, self.rear] = self.ref[:, 0] / R_WHEEL + REAR_SCALE * self.applied[:, 0]   # feedforward + feedback
-        ctrl[:, 0, self.gyro] = GYRO_TAU * self.applied[:, 1]
+        # Gyro: torque-speed curve, tau_max = GYRO_TAU (1 - |w| / GYRO_MAX) when speeding up, full when braking
+        tau = GYRO_TAU * self.applied[:, 1]
+        w_g = qvel[:, self.v_gyro]
+        speeding = np.sign(tau) == np.sign(w_g)
+        ctrl[:, 0, self.gyro] = np.where(speeding, tau * np.clip(1 - np.abs(w_g) / GYRO_MAX, 0, 1), tau)
         ctrl[:, 0, self.steer] = qpos[:, self.q_steer] + STEER_STEP * self.applied[:, 2]
+        self.last_ctrl = ctrl[:, 0, :self.m.nu].copy()
         if resample:
             for i in np.flatnonzero((self.t > 0) & (self.t % CMD_EVERY == 0)):
                 self.new_cmd(i)
@@ -264,20 +284,72 @@ class VecEnv:
         tilt = np.degrees(np.arcsin(np.clip(quat_to_mat(qpos[None, 3:7])[0, 2, 1], -1, 1)))
         with viewer.lock():
             mj.mj_setState(self.m, self.view_d, self.S[0], STATE)
+            self.view_d.ctrl[:] = self.last_ctrl[0]
             mj.mj_forward(self.m, self.view_d)
-            # Free cam follows bike by its motion: right-drag pan offset stays
-            pos = qpos[:3].copy()
-            if getattr(self, "cam_pos", None) is None:
-                viewer.cam.lookat[:] = pos
+            gyro_tau = self.view_d.actuator_force[self.gyro]      # torque on gyro wheel
+            # Free cam follows bike: pan offset kept, turns with camera azimuth
+            pos, az = qpos[:3].copy(), np.radians(viewer.cam.azimuth)
+            if getattr(self, "cam_pos", None) is None:     # start: look right of bike, bike sits on left
+                right = np.array([np.sin(az), -np.cos(az), 0.0])
+                viewer.cam.lookat[:] = pos + CAM_SHIFT * viewer.cam.distance * right
             else:
-                viewer.cam.lookat[:] += pos - self.cam_pos
-            self.cam_pos = pos
-        qvel = self.S[0, 1 + self.m.nq:]
-        steer = np.degrees(np.angle(np.exp(1j * qpos[self.q_steer])))   # wrapped to +-180
-        viewer.set_texts((mj.mjtFontScale.mjFONTSCALE_150, mj.mjtGridPos.mjGRID_TOPRIGHT,
-                          "x\ny\ntilt\nrear_wheel_speed\ngyro_speed\nsteer_angle",
-                          f"{qpos[0]:+.4f} m\n{qpos[1]:+.4f} m\n{tilt:+.4f} deg\n"
-                          f"{qvel[self.v_rear]:+.4f} rad/s\n{qvel[self.v_gyro]:+.4f} rad/s\n{steer:+.4f} deg"))
+                off = viewer.cam.lookat - self.cam_pos
+                da = az - self.cam_az
+                off[:2] = [np.cos(da) * off[0] - np.sin(da) * off[1], np.sin(da) * off[0] + np.cos(da) * off[1]]
+                viewer.cam.lookat[:] = pos + off
+            self.cam_pos, self.cam_az = pos, az
+        qvel, c = self.S[0, 1 + self.m.nq:], self.last_ctrl[0]
+        wrap = lambda a: np.degrees(np.angle(np.exp(1j * a)))   # rad -> deg, +-180
+        R = quat_to_mat(qpos[None, 3:7])[0]
+        yaw = np.arctan2(R[1, 0], R[0, 0])
+        vx = np.cos(yaw) * qvel[0] + np.sin(yaw) * qvel[1]
+        yaw_rate = np.degrees(R[2] @ qvel[3:6])
+        plots = [   # (title, [(line, value)]): measured vs commanded, like a scope
+            ("x (m)", [("x", qpos[0])]),
+            ("y (m)", [("y", qpos[1])]),
+            ("tilt (deg)", [("tilt", tilt)]),
+            ("steer_pos (deg)", [("pos", wrap(qpos[self.q_steer])), ("ctrl", wrap(c[self.steer]))]),
+            ("wheel_spd (rpm)", [("spd", qvel[self.v_rear] * RPM), ("ctrl", c[self.rear] * RPM)]),
+            ("gyro_trq (N-m)", [("trq", gyro_tau), ("ctrl", c[self.gyro])]),
+            ("gyro_spd (rpm)", [("spd", qvel[self.v_gyro] * RPM)]),
+            ("vx (m/s)", [("vx", vx), ("cmd", self.cmd[0, 0])]),
+            ("yaw rate (deg/s)", [("rate", yaw_rate), ("cmd", np.degrees(self.cmd[0, 1]))]),
+        ]
+        if getattr(self, "figs", None) is None:
+            self.hist = np.zeros((len(plots), 2, SCOPE_LEN))
+            self.figs = []
+            for title, lines in plots:
+                f = mj.MjvFigure()
+                mj.mjv_defaultFigure(f)
+                f.title, f.flg_extend = title, 1
+                f.range[0] = [-SCOPE_LEN * DECIMATION * self.m.opt.timestep, 0]   # x: last seconds
+                f.range[1] = SCOPE_Y[title]                                       # y: fixed
+                f.figurergba[:] = [0, 0, 0, 0.5]
+                f.linergb[0], f.linergb[1] = [0.3, 0.7, 1.0], [1.0, 0.6, 0.2]     # measured blue, ctrl orange
+                f.linergb[2] = [0.5, 0.5, 0.5]                                    # 0 reference, gray
+                for i, (name, _) in enumerate(lines):
+                    f.linename[i] = name
+                f.linename[2] = "0"
+                f.linedata[2, :4] = [f.range[0][0], 0, 0, 0]
+                f.linepnt[2] = 2
+                self.figs.append(f)
+        self.hist = np.roll(self.hist, -1, axis=2)
+        t = np.linspace(-SCOPE_LEN, 0, SCOPE_LEN) * DECIMATION * self.m.opt.timestep
+        vp = viewer.viewport
+        if vp is not None:
+            w, h = vp.width // 6, vp.height // 3             # 3 x 3 grid, right half (bike stays visible left)
+            panes = []
+            for k, (f, (_, lines)) in enumerate(zip(self.figs, plots)):
+                for i, (name, v) in enumerate(lines):
+                    self.hist[k, i, -1] = v
+                    f.linename[i] = f"{name} {f4(v)}"                # live value in legend, under title
+                    f.linedata[i, 0:2 * SCOPE_LEN:2] = t
+                    f.linedata[i, 1:2 * SCOPE_LEN:2] = self.hist[k, i]
+                    f.linepnt[i] = SCOPE_LEN
+                col, row = k % 3, k // 3
+                rect = mj.MjrRect(vp.left + vp.width - (3 - col) * w, vp.bottom + vp.height - (row + 1) * h, w, h)
+                panes.append((rect, f))
+            viewer.set_figures(panes)
         viewer.sync()
 
 
@@ -397,6 +469,14 @@ def load(path, agent, norm):
     norm.mean, norm.var, norm.n = ck["mean"], ck["var"], ck["n"]
 
 
+def open_viewer(env, **kw):
+    """Passive viewer: side menus closed, Body Tree on."""
+    viewer = mujoco.viewer.launch_passive(env.m, env.view_d, show_left_ui=False, show_right_ui=False, **kw)
+    with viewer.lock():
+        viewer.opt.flags[mj.mjtVisFlag.mjVIS_BODYBVH] = 1
+    return viewer
+
+
 def held_cmd():
     """Command from held keys: W = top speed, A / D = turn; nothing held = standstill. Windows only."""
     down = ctypes.windll.user32.GetAsyncKeyState
@@ -417,7 +497,7 @@ def play(path):
         if k == 32:                        # space: push
             push[0] = True
 
-    viewer = mujoco.viewer.launch_passive(env.m, env.view_d, key_callback=on_key)
+    viewer = open_viewer(env, key_callback=on_key)
     viewer.cam.distance, viewer.cam.elevation = 4, -25
     dt = DECIMATION * env.m.opt.timestep
     try:
@@ -482,7 +562,7 @@ def main():
 
     viewer = None
     if args.view_train:   # shows env 0
-        viewer = mujoco.viewer.launch_passive(env.m, env.view_d)
+        viewer = open_viewer(env)
         viewer.cam.distance, viewer.cam.azimuth, viewer.cam.elevation = 4, 135, -25
 
     def save():   # write then swap: Ctrl+C mid-save can't corrupt balance.pt
@@ -515,9 +595,11 @@ def main():
                 save()
             t2 = time.time()
             ep = np.mean(s["ep_steps"]) * DECIMATION * env.m.opt.timestep if s["ep_steps"] else 0.0
+            ends = s["falls"] + s["timeouts"]
+            success = 100.0 * s["timeouts"] / ends if ends else 0.0   # episodes ended this iter that lasted full 20 s
             print(f"it {it:4d} | collect {t1 - t0:4.1f}s update {t2 - t1:4.1f}s"
                   f" | rew {s['reward']:6.3f} | track {s['track']:.2f}"
-                  f" | falls {s['falls']:3d} timeouts {s['timeouts']:3d} | ep {ep:4.1f}s"
+                  f" | falls {s['falls']:3d} timeouts {s['timeouts']:3d} | success {success:5.1f}% | ep {ep:4.1f}s"
                   f" | std {agent.log_std.exp().mean().item():.3f} | vloss {v_loss:7.3f}"
                   f" | cmd0 vx{env.cmd[0, 0]:+.2f} w{env.cmd[0, 1]:+.2f}",
                   flush=True)
