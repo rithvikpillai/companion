@@ -324,6 +324,7 @@ class VecEnv:
         ]
         if getattr(self, "figs", None) is None:
             self.hist = np.zeros((len(plots), 2, SCOPE_LEN))
+            self.alg = []                                # algorithm row: full history since viewer start
             self.figs = []
             for title, lines in plots:
                 f = mj.MjvFigure()
@@ -341,15 +342,30 @@ class VecEnv:
                 f.linepnt[2] = 2
                 self.figs.append(f)
         self.hist = np.roll(self.hist, -1, axis=2)
-        t = np.linspace(-SCOPE_LEN, 0, SCOPE_LEN) * DECIMATION * self.m.opt.timestep
+        dt = DECIMATION * self.m.opt.timestep
+        t = np.linspace(-SCOPE_LEN, 0, SCOPE_LEN) * dt
+        n_alg = 3                                        # last row: x from 0, growing
+        self.alg_t = getattr(self, "alg_t", -dt) + dt    # time since viewer start
+        self.alg.append([self.alg_t] + [l[0][1] for _, l in plots[-n_alg:]])
+        if len(self.alg) > 1000:                         # keep <= 1000 points: drop every other
+            self.alg = self.alg[::2]
+        A = np.array(self.alg)
         vp = viewer.viewport
         if vp is not None:
             w, h = vp.width // 6, vp.height // 4             # 3 x 4 grid, right half (bike stays visible left)
             panes = []
             for k, (f, (_, lines)) in enumerate(zip(self.figs, plots)):
                 for i, (name, v) in enumerate(lines):
-                    self.hist[k, i, -1] = v
                     f.linename[i] = f"{name} {f4(v)}"                # live value in legend, under title
+                    if k >= len(plots) - n_alg:                      # growing history
+                        j = k - (len(plots) - n_alg) + 1
+                        f.linedata[i, 0:2 * len(A):2] = A[:, 0]
+                        f.linedata[i, 1:2 * len(A):2] = A[:, j]
+                        f.linepnt[i] = len(A)
+                        f.range[0] = [0, max(A[-1, 0], 1.0)]
+                        f.linedata[2, :4] = [0, 0, f.range[0][1], 0]
+                        continue
+                    self.hist[k, i, -1] = v
                     f.linedata[i, 0:2 * SCOPE_LEN:2] = t
                     f.linedata[i, 1:2 * SCOPE_LEN:2] = self.hist[k, i]
                     f.linepnt[i] = SCOPE_LEN
