@@ -25,6 +25,7 @@ SCOPE_Y = {                                # fixed plot y ranges
     "x (m)": (-1, 1), "y (m)": (-1, 1), "tilt (deg)": (-5, 5),
     "steer_pos (deg)": (-10, 10), "wheel_spd (rpm)": (-50, 50), "gyro_trq (N-m)": (-1, 1),
     "gyro_spd (rpm)": (-100, 100), "vx (m/s)": (-10, 10), "yaw rate (deg/s)": (-10, 10),
+    "survival time (s)": (0, 20), "reward": (0, 1), "vloss": (0, 0),   # (0, 0) = auto
 }
 CAM_SHIFT = 0.35                           # start view: look this x cam distance right of bike
 SCOPE_LEN = 300                            # viewer plot history, policy steps (3 s)
@@ -138,6 +139,8 @@ class VecEnv:
         self.push_f = np.zeros((n, 3))             # current push force (world)
         self.track = np.zeros(n)
         self.last_ctrl = np.zeros((n, m.nu))       # motor commands sent last step (viewer)
+        self.reward = np.zeros(n)                  # last step reward (viewer)
+        self.vloss = 0.0                           # last PPO value loss, set by main (viewer)
 
     def place(self, roll, steer):
         """State with base rolled and steer turned, tires just above the floor."""
@@ -275,6 +278,7 @@ class VecEnv:
         )
         reward = np.exp(-cost)
         self.track = np.exp(-(e_v / SIG_V) ** 2)
+        self.reward = reward
         self.prev = a
         fell = np.abs(e_roll + self.roll_ref) > FALL_ROLL    # rolled past FALL_ROLL
         return reward, fell, self.t >= EP_STEPS
@@ -314,6 +318,9 @@ class VecEnv:
             ("gyro_spd (rpm)", [("spd", qvel[self.v_gyro] * RPM)]),
             ("vx (m/s)", [("vx", vx), ("cmd", self.cmd[0, 0])]),
             ("yaw rate (deg/s)", [("rate", yaw_rate), ("cmd", np.degrees(self.cmd[0, 1]))]),
+            ("survival time (s)", [("t", self.t[0] * DECIMATION * self.m.opt.timestep)]),   # algorithm row
+            ("reward", [("r", self.reward[0])]),
+            ("vloss", [("v", self.vloss)]),
         ]
         if getattr(self, "figs", None) is None:
             self.hist = np.zeros((len(plots), 2, SCOPE_LEN))
@@ -337,7 +344,7 @@ class VecEnv:
         t = np.linspace(-SCOPE_LEN, 0, SCOPE_LEN) * DECIMATION * self.m.opt.timestep
         vp = viewer.viewport
         if vp is not None:
-            w, h = vp.width // 6, vp.height // 3             # 3 x 3 grid, right half (bike stays visible left)
+            w, h = vp.width // 6, vp.height // 4             # 3 x 4 grid, right half (bike stays visible left)
             panes = []
             for k, (f, (_, lines)) in enumerate(zip(self.figs, plots)):
                 for i, (name, v) in enumerate(lines):
@@ -590,6 +597,7 @@ def main():
             t1 = time.time()
             torch.set_num_threads(UPDATE_THREADS)   # big minibatches: threads help here
             v_loss = ppo_update(agent, opt, batch)
+            env.vloss = v_loss
             torch.set_num_threads(1)
             if it % SAVE_EVERY == 0:
                 save()
