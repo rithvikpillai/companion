@@ -1,0 +1,216 @@
+<mujoco model="neighborhood_lenore">
+  <compiler angle="radian" meshdir="../hardware/meshes" />
+  <option gravity="0 0 -9.81" timestep="0.001" integrator="implicitfast" />
+  <statistic center="0 0 0.3" extent="1.5" />
+  <visual>
+    <global azimuth="135" elevation="-20" offwidth="1920" offheight="1080" />
+    <headlight ambient="0.4 0.4 0.4" diffuse="0.8 0.8 0.8" />
+    <map zfar="1000" />
+  </visual>
+  <asset>
+    <mesh name="base_link" file="base_link.stl" scale="0.001 0.001 0.001" />
+    <mesh name="rear_wheel" file="rear_wheel.stl" scale="0.001 0.001 0.001" />
+    <mesh name="gyro_wheel" file="gyro_wheel.stl" scale="0.001 0.001 0.001" />
+    <mesh name="steering" file="steering.stl" scale="0.001 0.001 0.001" />
+    <mesh name="front_wheel" file="front_wheel.stl" scale="0.001 0.001 0.001" />
+    <material name="frame_mat" rgba="0.78 0.80 0.84 1" specular="0.9" shininess="0.9" reflectance="0.1" />
+    <material name="rear_mat" rgba="0.12 0.13 0.16 1" specular="0.4" shininess="0.6" />
+    <material name="front_mat" rgba="0.20 0.21 0.24 1" specular="0.4" shininess="0.6" />
+    <material name="steer_mat" rgba="0.80 0.08 0.12 1" specular="0.6" shininess="0.8" reflectance="0.05" />
+    <material name="gyro_mat" rgba="0.80 0.08 0.12 1" specular="0.6" shininess="0.8" reflectance="0.05" />
+  </asset>
+  <default>
+    <geom type="mesh" contype="0" conaffinity="0" group="1" />
+    <default class="track">
+      <geom contype="0" conaffinity="0" group="0" rgba="0.9 0.9 0.9 1" />
+    </default>
+    <default class="tire">
+      <geom type="ellipsoid" size="0.311 0.016 0.311" contype="2" conaffinity="0" group="3" friction="1.0 0.005 0.0001" rgba="0.1 0.1 0.1 0.3" />
+    </default>
+  </default>
+  <worldbody>
+    <body name="base_link" pos="3.440 -62.640 0.25" euler="0 0 1.5708">
+      <freejoint />
+      <inertial pos="0.03 0 0.27" mass="7.0" diaginertia="0.22 0.65 0.45" />
+      <geom name="base_link_visual" mesh="base_link" material="frame_mat" />
+      <body name="rear_wheel" pos="-0.410 0 0.068">
+        <inertial pos="0 0 0" mass="7.5" diaginertia="0.09 0.165 0.09" />
+        <joint name="rear_wheel_joint" axis="0 1 0" damping="0.05" />
+        <geom name="rear_wheel_visual" mesh="rear_wheel" material="rear_mat" pos="0.410 0 -0.068" />
+        <geom name="rear_tire" class="tire" />
+      </body>
+      <body name="gyro_wheel" pos="0.058 0 0.280">
+        <inertial pos="0 0 0" mass="4.5" diaginertia="0.05 0.026 0.026" />
+        <joint name="gyro_wheel_joint" axis="1 0 0" damping="0.0001" />
+        <geom name="gyro_wheel_visual" mesh="gyro_wheel" material="gyro_mat" pos="-0.058 0 -0.280" />
+        <geom name="gyro_disc" type="cylinder" size="0.08 0.01" euler="0 1.5708 0" contype="4" conaffinity="0" group="3" rgba="0.1 0.1 0.1 0.3" />
+      </body>
+      <body name="steering" pos="0.43324 0 0.41221">
+        <inertial pos="0.0338 0 -0.0664" mass="1.7" diaginertia="0.03 0.03 0.01" />
+        <joint name="steering_joint" axis="-0.29237 0 0.95630" damping="0.1" armature="0.01" />
+        <geom name="steering_visual" mesh="steering" material="steer_mat" pos="-0.43324 0 -0.41221" />
+        <geom name="steerer" type="cylinder" size="0.016" fromto="-0.07660 0 0.25055 -0.00526 0 0.01721" contype="4" conaffinity="0" group="3" rgba="0.1 0.1 0.1 0.3" />
+        <body name="front_wheel" pos="0.152293 0 -0.344210">
+          <inertial pos="0 0 0" mass="2.0" diaginertia="0.075 0.15 0.075" />
+          <joint name="front_wheel_joint" axis="0 1 0" damping="0.01" />
+          <geom name="front_wheel_visual" mesh="front_wheel" material="front_mat" pos="-0.585533 0 -0.068" />
+          <geom name="front_tire" class="tire" />
+        </body>
+      </body>
+    </body>
+    <light pos="0 0 200" dir="0.3 0.5 -1" directional="true" diffuse="0.5 0.5 0.5" />
+    <geom name="floor" type="plane" pos="-171.0 -60.8 0" size="375.0 213.0 0.1" rgba="0.45 0.62 0.38 1" contype="1" conaffinity="2" />
+    <geom name="road_graham" type="box" pos="-169.200 -31.977 -0.008" size="318.744 5.000 0.010" euler="0 0 0.1868" rgba="0.22 0.22 0.24 1" contype="1" conaffinity="2" />
+    <geom name="walk_graham_-1_2" type="box" pos="-439.317 -88.929 0.075" size="42.000 0.800 0.075" euler="0 0 0.1868" rgba="0.7 0.7 0.68 1" contype="1" conaffinity="2" />
+    <geom name="walk_graham_-1_193" type="box" pos="-343.021 -70.731 0.075" size="44.500 0.800 0.075" euler="0 0 0.1868" rgba="0.7 0.7 0.68 1" contype="1" conaffinity="2" />
+    <geom name="walk_graham_-1_394" type="box" pos="-244.024 -52.021 0.075" size="44.750 0.800 0.075" euler="0 0 0.1868" rgba="0.7 0.7 0.68 1" contype="1" conaffinity="2" />
+    <geom name="walk_graham_-1_596" type="box" pos="-145.026 -33.311 0.075" size="44.500 0.800 0.075" euler="0 0 0.1868" rgba="0.7 0.7 0.68 1" contype="1" conaffinity="2" />
+    <geom name="walk_graham_-1_797" type="box" pos="-47.011 -14.787 0.075" size="43.750 0.800 0.075" euler="0 0 0.1868" rgba="0.7 0.7 0.68 1" contype="1" conaffinity="2" />
+    <geom name="walk_graham_-1_995" type="box" pos="76.060 8.472 0.075" size="70.000 0.800 0.075" euler="0 0 0.1868" rgba="0.7 0.7 0.68 1" contype="1" conaffinity="2" />
+    <geom name="walk_graham_+1_0" type="box" pos="-465.053 -81.988 0.075" size="19.000 0.800 0.075" euler="0 0 0.1868" rgba="0.7 0.7 0.68 1" contype="1" conaffinity="2" />
+    <geom name="walk_graham_+1_99" type="box" pos="-374.408 -64.857 0.075" size="61.750 0.800 0.075" euler="0 0 0.1868" rgba="0.7 0.7 0.68 1" contype="1" conaffinity="2" />
+    <geom name="walk_graham_+1_369" type="box" pos="-79.872 -9.192 0.075" size="226.500 0.800 0.075" euler="0 0 0.1868" rgba="0.7 0.7 0.68 1" contype="1" conaffinity="2" />
+    <geom name="road_west" type="box" pos="-486.000 -152.845 -0.008" size="60.995 4.000 0.010" euler="0 0 -1.5708" rgba="0.22 0.22 0.24 1" contype="1" conaffinity="2" />
+    <geom name="walk_west_-1_0" type="box" pos="-490.800 -152.600 0.075" size="61.000 0.800 0.075" euler="0 0 -1.5708" rgba="0.7 0.7 0.68 1" contype="1" conaffinity="2" />
+    <geom name="walk_west_+1_12" type="box" pos="-481.200 -155.600 0.075" size="58.000 0.800 0.075" euler="0 0 -1.5708" rgba="0.7 0.7 0.68 1" contype="1" conaffinity="2" />
+    <geom name="road_salem_ct" type="box" pos="-440.640 4.442 -0.008" size="87.718 4.000 0.010" euler="0 0 1.5708" rgba="0.22 0.22 0.24 1" contype="1" conaffinity="2" />
+    <geom name="walk_salem_ct_-1_16" type="box" pos="-435.840 8.223 0.075" size="83.750 0.800 0.075" euler="0 0 1.5708" rgba="0.7 0.7 0.68 1" contype="1" conaffinity="2" />
+    <geom name="walk_salem_ct_+1_12" type="box" pos="-445.440 7.223 0.075" size="84.750 0.800 0.075" euler="0 0 1.5708" rgba="0.7 0.7 0.68 1" contype="1" conaffinity="2" />
+    <geom name="road_salem" type="box" pos="-392.400 -135.000 -0.008" size="60.840 4.000 0.010" euler="0 0 -1.5708" rgba="0.22 0.22 0.24 1" contype="1" conaffinity="2" />
+    <geom name="walk_salem_-1_16" type="box" pos="-397.200 -138.910 0.075" size="57.000 0.800 0.075" euler="0 0 -1.5708" rgba="0.7 0.7 0.68 1" contype="1" conaffinity="2" />
+    <geom name="walk_salem_+1_12" type="box" pos="-387.600 -137.910 0.075" size="58.000 0.800 0.075" euler="0 0 -1.5708" rgba="0.7 0.7 0.68 1" contype="1" conaffinity="2" />
+    <geom name="road_dixie_n" type="box" pos="-308.160 -37.040 -0.008" size="21.200 4.000 0.010" euler="0 0 1.5708" rgba="0.22 0.22 0.24 1" contype="1" conaffinity="2" />
+    <geom name="walk_dixie_n_-1_16" type="box" pos="-303.360 -33.239 0.075" size="17.250 0.800 0.075" euler="0 0 1.5708" rgba="0.7 0.7 0.68 1" contype="1" conaffinity="2" />
+    <geom name="walk_dixie_n_+1_12" type="box" pos="-312.960 -34.239 0.075" size="18.250 0.800 0.075" euler="0 0 1.5708" rgba="0.7 0.7 0.68 1" contype="1" conaffinity="2" />
+    <geom name="road_dixie" type="box" pos="-293.760 -124.599 -0.008" size="69.081 4.000 0.010" euler="0 0 -1.5708" rgba="0.22 0.22 0.24 1" contype="1" conaffinity="2" />
+    <geom name="walk_dixie_-1_16" type="box" pos="-298.560 -128.518 0.075" size="65.250 0.800 0.075" euler="0 0 -1.5708" rgba="0.7 0.7 0.68 1" contype="1" conaffinity="2" />
+    <geom name="walk_dixie_+1_12" type="box" pos="-288.960 -127.518 0.075" size="66.250 0.800 0.075" euler="0 0 -1.5708" rgba="0.7 0.7 0.68 1" contype="1" conaffinity="2" />
+    <geom name="road_winston" type="box" pos="-194.400 -113.410 -0.008" size="76.670 4.000 0.010" euler="0 0 -1.5708" rgba="0.22 0.22 0.24 1" contype="1" conaffinity="2" />
+    <geom name="walk_winston_-1_16" type="box" pos="-199.200 -117.240 0.075" size="72.750 0.800 0.075" euler="0 0 -1.5708" rgba="0.7 0.7 0.68 1" contype="1" conaffinity="2" />
+    <geom name="walk_winston_+1_12" type="box" pos="-189.600 -116.240 0.075" size="73.750 0.800 0.075" euler="0 0 -1.5708" rgba="0.7 0.7 0.68 1" contype="1" conaffinity="2" />
+    <geom name="road_fenton" type="box" pos="-95.760 -102.289 -0.008" size="84.191 4.000 0.010" euler="0 0 -1.5708" rgba="0.22 0.22 0.24 1" contype="1" conaffinity="2" />
+    <geom name="walk_fenton_-1_16" type="box" pos="-100.560 -106.098 0.075" size="80.250 0.800 0.075" euler="0 0 -1.5708" rgba="0.7 0.7 0.68 1" contype="1" conaffinity="2" />
+    <geom name="walk_fenton_+1_12" type="box" pos="-90.960 -105.098 0.075" size="81.250 0.800 0.075" euler="0 0 -1.5708" rgba="0.7 0.7 0.68 1" contype="1" conaffinity="2" />
+    <geom name="road_lenore" type="box" pos="1.440 -92.384 -0.008" size="92.656 4.000 0.010" euler="0 0 -1.5708" rgba="0.22 0.22 0.24 1" contype="1" conaffinity="2" />
+    <geom name="walk_lenore_-1_16" type="box" pos="-3.360 -96.228 0.075" size="88.750 0.800 0.075" euler="0 0 -1.5708" rgba="0.7 0.7 0.68 1" contype="1" conaffinity="2" />
+    <geom name="walk_lenore_+1_12" type="box" pos="6.240 -95.228 0.075" size="89.750 0.800 0.075" euler="0 0 -1.5708" rgba="0.7 0.7 0.68 1" contype="1" conaffinity="2" />
+    <geom name="house_1" type="box" pos="-502.640 -101.850 1.412" size="5.774 5.040 1.412" euler="0 0 -1.5708" rgba="0.85 0.8 0.7 1" contype="1" conaffinity="2" />
+    <geom name="house_2" type="box" pos="-503.926 -121.850 1.582" size="6.127 6.326 1.582" euler="0 0 -1.5708" rgba="0.85 0.8 0.7 1" contype="1" conaffinity="2" />
+    <geom name="house_3" type="box" pos="-503.187 -141.850 1.681" size="5.959 5.587 1.681" euler="0 0 -1.5708" rgba="0.75 0.78 0.82 1" contype="1" conaffinity="2" />
+    <geom name="house_4" type="box" pos="-503.815 -161.850 1.410" size="4.505 6.215 1.410" euler="0 0 -1.5708" rgba="0.92 0.92 0.88 1" contype="1" conaffinity="2" />
+    <geom name="house_5" type="box" pos="-502.451 -181.850 1.659" size="5.959 4.851 1.659" euler="0 0 -1.5708" rgba="0.85 0.8 0.7 1" contype="1" conaffinity="2" />
+    <geom name="house_6" type="box" pos="-502.945 -201.850 1.408" size="5.099 5.345 1.408" euler="0 0 -1.5708" rgba="0.8 0.7 0.62 1" contype="1" conaffinity="2" />
+    <geom name="house_7" type="box" pos="-469.133 -121.850 1.699" size="5.731 5.267 1.699" euler="0 0 -1.5708" rgba="0.92 0.92 0.88 1" contype="1" conaffinity="2" />
+    <geom name="house_8" type="box" pos="-468.599 -141.850 1.607" size="5.871 5.801 1.607" euler="0 0 -1.5708" rgba="0.92 0.92 0.88 1" contype="1" conaffinity="2" />
+    <geom name="house_9" type="box" pos="-469.630 -161.850 1.616" size="5.278 4.770 1.616" euler="0 0 -1.5708" rgba="0.92 0.92 0.88 1" contype="1" conaffinity="2" />
+    <geom name="house_10" type="box" pos="-468.928 -181.850 1.667" size="5.120 5.472 1.667" euler="0 0 -1.5708" rgba="0.8 0.7 0.62 1" contype="1" conaffinity="2" />
+    <geom name="house_11" type="box" pos="-469.184 -201.850 1.571" size="6.368 5.216 1.571" euler="0 0 -1.5708" rgba="0.75 0.78 0.82 1" contype="1" conaffinity="2" />
+    <geom name="house_12" type="box" pos="-424.086 -53.277 1.587" size="6.281 4.954 1.587" euler="0 0 1.5708" rgba="0.75 0.78 0.82 1" contype="1" conaffinity="2" />
+    <geom name="house_13" type="box" pos="-422.875 -33.277 1.636" size="4.668 6.165 1.636" euler="0 0 1.5708" rgba="0.75 0.78 0.82 1" contype="1" conaffinity="2" />
+    <geom name="house_14" type="box" pos="-424.423 -13.277 1.501" size="6.253 4.617 1.501" euler="0 0 1.5708" rgba="0.85 0.8 0.7 1" contype="1" conaffinity="2" />
+    <geom name="house_15" type="box" pos="-423.639 6.723 1.639" size="4.801 5.401 1.639" euler="0 0 1.5708" rgba="0.8 0.7 0.62 1" contype="1" conaffinity="2" />
+    <geom name="house_16" type="box" pos="-423.731 26.723 1.460" size="4.604 5.309 1.460" euler="0 0 1.5708" rgba="0.85 0.8 0.7 1" contype="1" conaffinity="2" />
+    <geom name="house_17" type="box" pos="-423.379 46.723 1.490" size="4.682 5.661 1.490" euler="0 0 1.5708" rgba="0.92 0.92 0.88 1" contype="1" conaffinity="2" />
+    <geom name="house_18" type="box" pos="-422.656 66.723 1.510" size="4.899 6.384 1.510" euler="0 0 1.5708" rgba="0.8 0.7 0.62 1" contype="1" conaffinity="2" />
+    <geom name="house_19" type="box" pos="-423.282 86.723 1.678" size="4.711 5.758 1.678" euler="0 0 1.5708" rgba="0.75 0.78 0.82 1" contype="1" conaffinity="2" />
+    <geom name="house_20" type="box" pos="-458.730 -53.277 1.685" size="5.740 6.490 1.685" euler="0 0 1.5708" rgba="0.75 0.78 0.82 1" contype="1" conaffinity="2" />
+    <geom name="house_21" type="box" pos="-458.255 -33.277 1.549" size="5.420 6.015 1.549" euler="0 0 1.5708" rgba="0.75 0.78 0.82 1" contype="1" conaffinity="2" />
+    <geom name="house_22" type="box" pos="-457.569 -13.277 1.620" size="6.072 5.329 1.620" euler="0 0 1.5708" rgba="0.8 0.7 0.62 1" contype="1" conaffinity="2" />
+    <geom name="house_23" type="box" pos="-458.604 6.723 1.434" size="5.922 6.364 1.434" euler="0 0 1.5708" rgba="0.85 0.8 0.7 1" contype="1" conaffinity="2" />
+    <geom name="house_24" type="box" pos="-458.676 26.723 1.404" size="6.355 6.436 1.404" euler="0 0 1.5708" rgba="0.8 0.7 0.62 1" contype="1" conaffinity="2" />
+    <geom name="house_25" type="box" pos="-458.702 46.723 1.687" size="6.227 6.462 1.687" euler="0 0 1.5708" rgba="0.75 0.78 0.82 1" contype="1" conaffinity="2" />
+    <geom name="house_26" type="box" pos="-458.520 66.723 1.647" size="6.445 6.280 1.647" euler="0 0 1.5708" rgba="0.85 0.8 0.7 1" contype="1" conaffinity="2" />
+    <geom name="house_27" type="box" pos="-457.205 86.723 1.641" size="5.460 4.965 1.641" euler="0 0 1.5708" rgba="0.85 0.8 0.7 1" contype="1" conaffinity="2" />
+    <geom name="house_28" type="box" pos="-408.581 -104.160 1.620" size="6.362 4.581 1.620" euler="0 0 -1.5708" rgba="0.92 0.92 0.88 1" contype="1" conaffinity="2" />
+    <geom name="house_29" type="box" pos="-408.557 -124.160 1.616" size="5.729 4.557 1.616" euler="0 0 -1.5708" rgba="0.75 0.78 0.82 1" contype="1" conaffinity="2" />
+    <geom name="house_30" type="box" pos="-409.526 -144.160 1.679" size="6.016 5.526 1.679" euler="0 0 -1.5708" rgba="0.85 0.8 0.7 1" contype="1" conaffinity="2" />
+    <geom name="house_31" type="box" pos="-410.183 -164.160 1.420" size="4.632 6.183 1.420" euler="0 0 -1.5708" rgba="0.8 0.7 0.62 1" contype="1" conaffinity="2" />
+    <geom name="house_32" type="box" pos="-410.432 -184.160 1.569" size="5.361 6.432 1.569" euler="0 0 -1.5708" rgba="0.75 0.78 0.82 1" contype="1" conaffinity="2" />
+    <geom name="house_33" type="box" pos="-376.051 -104.160 1.486" size="4.952 4.749 1.486" euler="0 0 -1.5708" rgba="0.92 0.92 0.88 1" contype="1" conaffinity="2" />
+    <geom name="house_34" type="box" pos="-374.681 -124.160 1.568" size="5.608 6.119 1.568" euler="0 0 -1.5708" rgba="0.8 0.7 0.62 1" contype="1" conaffinity="2" />
+    <geom name="house_35" type="box" pos="-375.474 -144.160 1.645" size="5.077 5.326 1.645" euler="0 0 -1.5708" rgba="0.92 0.92 0.88 1" contype="1" conaffinity="2" />
+    <geom name="house_36" type="box" pos="-375.561 -164.160 1.566" size="6.418 5.239 1.566" euler="0 0 -1.5708" rgba="0.8 0.7 0.62 1" contype="1" conaffinity="2" />
+    <geom name="house_37" type="box" pos="-374.603 -184.160 1.444" size="5.688 6.197 1.444" euler="0 0 -1.5708" rgba="0.92 0.92 0.88 1" contype="1" conaffinity="2" />
+    <geom name="house_38" type="box" pos="-290.400 -28.239 1.403" size="5.331 6.160 1.403" euler="0 0 1.5708" rgba="0.75 0.78 0.82 1" contype="1" conaffinity="2" />
+    <geom name="house_39" type="box" pos="-325.665 -28.239 1.683" size="5.048 5.905 1.683" euler="0 0 1.5708" rgba="0.92 0.92 0.88 1" contype="1" conaffinity="2" />
+    <geom name="house_40" type="box" pos="-310.838 -85.518 1.693" size="5.360 5.478 1.693" euler="0 0 -1.5708" rgba="0.85 0.8 0.7 1" contype="1" conaffinity="2" />
+    <geom name="house_41" type="box" pos="-310.478 -105.518 1.481" size="6.051 5.118 1.481" euler="0 0 -1.5708" rgba="0.8 0.7 0.62 1" contype="1" conaffinity="2" />
+    <geom name="house_42" type="box" pos="-310.881 -125.518 1.503" size="6.263 5.521 1.503" euler="0 0 -1.5708" rgba="0.92 0.92 0.88 1" contype="1" conaffinity="2" />
+    <geom name="house_43" type="box" pos="-310.492 -145.518 1.455" size="6.490 5.132 1.455" euler="0 0 -1.5708" rgba="0.75 0.78 0.82 1" contype="1" conaffinity="2" />
+    <geom name="house_44" type="box" pos="-311.196 -165.518 1.688" size="6.125 5.836 1.688" euler="0 0 -1.5708" rgba="0.92 0.92 0.88 1" contype="1" conaffinity="2" />
+    <geom name="house_45" type="box" pos="-311.356 -185.518 1.658" size="6.351 5.996 1.658" euler="0 0 -1.5708" rgba="0.92 0.92 0.88 1" contype="1" conaffinity="2" />
+    <geom name="house_46" type="box" pos="-276.869 -85.518 1.673" size="4.834 5.291 1.673" euler="0 0 -1.5708" rgba="0.85 0.8 0.7 1" contype="1" conaffinity="2" />
+    <geom name="house_47" type="box" pos="-276.503 -105.518 1.458" size="5.623 5.657 1.458" euler="0 0 -1.5708" rgba="0.92 0.92 0.88 1" contype="1" conaffinity="2" />
+    <geom name="house_48" type="box" pos="-277.482 -125.518 1.695" size="5.547 4.678 1.695" euler="0 0 -1.5708" rgba="0.8 0.7 0.62 1" contype="1" conaffinity="2" />
+    <geom name="house_49" type="box" pos="-277.647 -145.518 1.632" size="5.643 4.513 1.632" euler="0 0 -1.5708" rgba="0.8 0.7 0.62 1" contype="1" conaffinity="2" />
+    <geom name="house_50" type="box" pos="-277.021 -165.518 1.456" size="5.680 5.139 1.456" euler="0 0 -1.5708" rgba="0.92 0.92 0.88 1" contype="1" conaffinity="2" />
+    <geom name="house_51" type="box" pos="-277.270 -185.518 1.573" size="5.845 4.890 1.573" euler="0 0 -1.5708" rgba="0.92 0.92 0.88 1" contype="1" conaffinity="2" />
+    <geom name="house_52" type="box" pos="-210.854 -66.740 1.516" size="5.988 4.854 1.516" euler="0 0 -1.5708" rgba="0.8 0.7 0.62 1" contype="1" conaffinity="2" />
+    <geom name="house_53" type="box" pos="-211.952 -86.740 1.426" size="4.626 5.952 1.426" euler="0 0 -1.5708" rgba="0.75 0.78 0.82 1" contype="1" conaffinity="2" />
+    <geom name="house_54" type="box" pos="-211.445 -106.740 1.674" size="6.247 5.445 1.674" euler="0 0 -1.5708" rgba="0.75 0.78 0.82 1" contype="1" conaffinity="2" />
+    <geom name="house_55" type="box" pos="-212.331 -126.740 1.438" size="6.032 6.331 1.438" euler="0 0 -1.5708" rgba="0.8 0.7 0.62 1" contype="1" conaffinity="2" />
+    <geom name="house_56" type="box" pos="-212.238 -146.740 1.590" size="4.641 6.238 1.590" euler="0 0 -1.5708" rgba="0.85 0.8 0.7 1" contype="1" conaffinity="2" />
+    <geom name="house_57" type="box" pos="-210.827 -166.740 1.602" size="5.493 4.827 1.602" euler="0 0 -1.5708" rgba="0.75 0.78 0.82 1" contype="1" conaffinity="2" />
+    <geom name="house_58" type="box" pos="-211.421 -186.740 1.552" size="5.922 5.421 1.552" euler="0 0 -1.5708" rgba="0.75 0.78 0.82 1" contype="1" conaffinity="2" />
+    <geom name="house_59" type="box" pos="-176.684 -66.740 1.547" size="4.894 6.116 1.547" euler="0 0 -1.5708" rgba="0.8 0.7 0.62 1" contype="1" conaffinity="2" />
+    <geom name="house_60" type="box" pos="-176.374 -86.740 1.640" size="4.866 6.426 1.640" euler="0 0 -1.5708" rgba="0.92 0.92 0.88 1" contype="1" conaffinity="2" />
+    <geom name="house_61" type="box" pos="-176.673 -106.740 1.581" size="5.463 6.127 1.581" euler="0 0 -1.5708" rgba="0.92 0.92 0.88 1" contype="1" conaffinity="2" />
+    <geom name="house_62" type="box" pos="-178.169 -126.740 1.650" size="6.327 4.631 1.650" euler="0 0 -1.5708" rgba="0.8 0.7 0.62 1" contype="1" conaffinity="2" />
+    <geom name="house_63" type="box" pos="-177.649 -146.740 1.698" size="5.264 5.151 1.698" euler="0 0 -1.5708" rgba="0.75 0.78 0.82 1" contype="1" conaffinity="2" />
+    <geom name="house_64" type="box" pos="-177.455 -166.740 1.663" size="5.471 5.345 1.663" euler="0 0 -1.5708" rgba="0.92 0.92 0.88 1" contype="1" conaffinity="2" />
+    <geom name="house_65" type="box" pos="-176.883 -186.740 1.637" size="4.674 5.917 1.637" euler="0 0 -1.5708" rgba="0.92 0.92 0.88 1" contype="1" conaffinity="2" />
+    <geom name="house_66" type="box" pos="-112.695 -48.098 1.562" size="5.225 5.335 1.562" euler="0 0 -1.5708" rgba="0.92 0.92 0.88 1" contype="1" conaffinity="2" />
+    <geom name="house_67" type="box" pos="-112.674 -68.098 1.400" size="4.725 5.314 1.400" euler="0 0 -1.5708" rgba="0.75 0.78 0.82 1" contype="1" conaffinity="2" />
+    <geom name="house_68" type="box" pos="-112.138 -88.098 1.611" size="6.204 4.778 1.611" euler="0 0 -1.5708" rgba="0.8 0.7 0.62 1" contype="1" conaffinity="2" />
+    <geom name="house_69" type="box" pos="-113.824 -108.098 1.653" size="6.142 6.464 1.653" euler="0 0 -1.5708" rgba="0.85 0.8 0.7 1" contype="1" conaffinity="2" />
+    <geom name="house_70" type="box" pos="-113.808 -128.098 1.551" size="6.459 6.448 1.551" euler="0 0 -1.5708" rgba="0.75 0.78 0.82 1" contype="1" conaffinity="2" />
+    <geom name="house_71" type="box" pos="-113.688 -148.098 1.543" size="6.007 6.328 1.543" euler="0 0 -1.5708" rgba="0.85 0.8 0.7 1" contype="1" conaffinity="2" />
+    <geom name="house_72" type="box" pos="-112.448 -168.098 1.630" size="5.903 5.088 1.630" euler="0 0 -1.5708" rgba="0.92 0.92 0.88 1" contype="1" conaffinity="2" />
+    <geom name="house_73" type="box" pos="-78.708 -48.098 1.529" size="4.647 5.452 1.529" euler="0 0 -1.5708" rgba="0.8 0.7 0.62 1" contype="1" conaffinity="2" />
+    <geom name="house_74" type="box" pos="-79.415 -68.098 1.680" size="5.673 4.745 1.680" euler="0 0 -1.5708" rgba="0.75 0.78 0.82 1" contype="1" conaffinity="2" />
+    <geom name="house_75" type="box" pos="-78.012 -88.098 1.669" size="5.868 6.148 1.669" euler="0 0 -1.5708" rgba="0.8 0.7 0.62 1" contype="1" conaffinity="2" />
+    <geom name="house_76" type="box" pos="-78.237 -108.098 1.571" size="4.580 5.923 1.571" euler="0 0 -1.5708" rgba="0.8 0.7 0.62 1" contype="1" conaffinity="2" />
+    <geom name="house_77" type="box" pos="-78.596 -128.098 1.644" size="6.152 5.564 1.644" euler="0 0 -1.5708" rgba="0.8 0.7 0.62 1" contype="1" conaffinity="2" />
+    <geom name="house_78" type="box" pos="-79.318 -148.098 1.518" size="5.201 4.842 1.518" euler="0 0 -1.5708" rgba="0.92 0.92 0.88 1" contype="1" conaffinity="2" />
+    <geom name="house_79" type="box" pos="-78.782 -168.098 1.577" size="6.006 5.378 1.577" euler="0 0 -1.5708" rgba="0.92 0.92 0.88 1" contype="1" conaffinity="2" />
+    <geom name="house_80" type="box" pos="-15.789 -29.728 1.545" size="6.226 5.629 1.545" euler="0 0 -1.5708" rgba="0.85 0.8 0.7 1" contype="1" conaffinity="2" />
+    <geom name="house_81" type="box" pos="-14.832 -49.728 1.609" size="6.298 4.672 1.609" euler="0 0 -1.5708" rgba="0.85 0.8 0.7 1" contype="1" conaffinity="2" />
+    <geom name="house_82" type="box" pos="-16.010 -69.728 1.509" size="4.851 5.850 1.509" euler="0 0 -1.5708" rgba="0.75 0.78 0.82 1" contype="1" conaffinity="2" />
+    <geom name="house_83" type="box" pos="-16.547 -89.728 1.460" size="5.160 6.387 1.460" euler="0 0 -1.5708" rgba="0.75 0.78 0.82 1" contype="1" conaffinity="2" />
+    <geom name="house_84" type="box" pos="-14.987 -109.728 1.665" size="4.548 4.827 1.665" euler="0 0 -1.5708" rgba="0.8 0.7 0.62 1" contype="1" conaffinity="2" />
+    <geom name="house_85" type="box" pos="-15.774 -129.728 1.467" size="6.078 5.614 1.467" euler="0 0 -1.5708" rgba="0.92 0.92 0.88 1" contype="1" conaffinity="2" />
+    <geom name="house_86" type="box" pos="-16.086 -149.728 1.615" size="4.524 5.926 1.615" euler="0 0 -1.5708" rgba="0.8 0.7 0.62 1" contype="1" conaffinity="2" />
+    <geom name="house_87" type="box" pos="-15.883 -169.728 1.422" size="5.792 5.723 1.422" euler="0 0 -1.5708" rgba="0.8 0.7 0.62 1" contype="1" conaffinity="2" />
+    <geom name="house_88" type="box" pos="17.844 -29.728 1.577" size="6.347 4.804 1.577" euler="0 0 -1.5708" rgba="0.85 0.8 0.7 1" contype="1" conaffinity="2" />
+    <geom name="house_89" type="box" pos="17.813 -49.728 1.494" size="5.892 4.773 1.494" euler="0 0 -1.5708" rgba="0.85 0.8 0.7 1" contype="1" conaffinity="2" />
+    <geom name="house_90" type="box" pos="18.223 -69.728 1.472" size="6.302 5.183 1.472" euler="0 0 -1.5708" rgba="0.8 0.7 0.62 1" contype="1" conaffinity="2" />
+    <geom name="house_91" type="box" pos="18.710 -89.728 1.543" size="6.144 5.670 1.543" euler="0 0 -1.5708" rgba="0.92 0.92 0.88 1" contype="1" conaffinity="2" />
+    <geom name="house_92" type="box" pos="17.576 -109.728 1.574" size="4.645 4.536 1.574" euler="0 0 -1.5708" rgba="0.75 0.78 0.82 1" contype="1" conaffinity="2" />
+    <geom name="house_93" type="box" pos="19.491 -129.728 1.432" size="4.882 6.451 1.432" euler="0 0 -1.5708" rgba="0.92 0.92 0.88 1" contype="1" conaffinity="2" />
+    <geom name="house_94" type="box" pos="18.005 -149.728 1.625" size="5.289 4.965 1.625" euler="0 0 -1.5708" rgba="0.75 0.78 0.82 1" contype="1" conaffinity="2" />
+    <geom name="house_95" type="box" pos="18.992 -169.728 1.425" size="5.787 5.952 1.425" euler="0 0 -1.5708" rgba="0.75 0.78 0.82 1" contype="1" conaffinity="2" />
+    <body name="stop_salem" pos="-387.600 -82.260 2.2">
+      <geom type="cylinder" size="0.38" fromto="0 0 0 0.0000 -0.0300 0" rgba="0.85 0.05 0.05 1" contype="0" conaffinity="0" />
+    </body>
+    <body name="stop_winston" pos="-189.600 -44.840 2.2">
+      <geom type="cylinder" size="0.38" fromto="0 0 0 0.0000 -0.0300 0" rgba="0.85 0.05 0.05 1" contype="0" conaffinity="0" />
+    </body>
+    <body name="stop_fenton" pos="-90.960 -26.198 2.2">
+      <geom type="cylinder" size="0.38" fromto="0 0 0 0.0000 -0.0300 0" rgba="0.85 0.05 0.05 1" contype="0" conaffinity="0" />
+    </body>
+    <body name="stop_lenore" pos="6.240 -7.828 2.2">
+      <geom type="cylinder" size="0.38" fromto="0 0 0 0.0000 -0.0300 0" rgba="0.85 0.05 0.05 1" contype="0" conaffinity="0" />
+    </body>
+    <body name="light_dixie" pos="-293.760 -55.518 5.5">
+      <geom type="box" size="0.2 0.2 0.6" rgba="0.1 0.1 0.1 1" contype="0" conaffinity="0" />
+      <geom type="sphere" size="0.24" pos="0 0 0.35" rgba="0.9 0.1 0.1 1" contype="0" conaffinity="0" />
+      <geom type="sphere" size="0.24" pos="0 0 0" rgba="0.95 0.75 0.1 1" contype="0" conaffinity="0" />
+      <geom type="sphere" size="0.24" pos="0 0 -0.35" rgba="0.1 0.85 0.2 1" contype="0" conaffinity="0" />
+    </body>
+  </worldbody>
+  <actuator>
+    <velocity name="rear_wheel_motor" joint="rear_wheel_joint" kv="20" forcerange="-60 60" forcelimited="true" />
+    <motor name="gyro_wheel_motor" joint="gyro_wheel_joint" ctrlrange="-8 8" ctrllimited="true" />
+    <position name="steering_motor" joint="steering_joint" kp="20" kv="1" forcerange="-2.5 2.5" forcelimited="true" />
+  </actuator>
+</mujoco>

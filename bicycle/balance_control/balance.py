@@ -2,8 +2,8 @@
 Classical cascade balances, policy adds residuals on top.
 
     python balance.py --iters 1500                 # train, saves drive.pt
-    python balance.py --play                       # drive drive.pt: W/S speed (stays on release), A/D turn, Space push
-    python balance.py --play --classical           # classical only (no policy)
+    python balance.py --play                       # drive, classical only: hold W throttle (release: slows to 0), S brake, A/D turn, Space push
+    python balance.py --play --rl                  # same, plus drive.pt policy residuals
 """
 import argparse
 import copy
@@ -20,6 +20,7 @@ import torch.nn as nn
 from mujoco import rollout
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+SCENE = os.path.join(HERE, "..", "hardware", "scene.xml")
 R_WHEEL = 0.311                            # m, tire radius
 GYRO_TAU = 8.0                             # Nm, hoverboard hub (6.5", 36 V) direct drive, continuous
 SCOPE_Y = {                                # fixed plot y ranges
@@ -42,9 +43,10 @@ PLAY_STEPS = 6000                          # 60 s, --play only
 FALL_ROLL = 0.5                            # rad, |roll| past this = fell
 
 INIT_ROLL, INIT_STEER, INIT_GYRO = 0.02, 0.2, 5.0    # reset noise: rad, rad, rad/s (gyro ~0 +- 48 rpm)
-KEY_V = {0x57: 5 / 2.23694, 0x53: -5 / 2.23694}   # hold W / S: speed cmd +- 5 mph per s (--play, Windows keys); release: stays
-KEY_W = {0x41: 1.0, 0x44: -1.0}            # hold A / D: turn left / right, rad/s yaw cmd (env limiter caps it); release: straight
-V_PLAY_MAX = 25 / 2.23694                  # m/s, --play speed cmd top (25 mph)
+KEY_V = {0x57: 1.0, 0x53: -1.0}            # W / S (--play, Windows keys): forward, brake then reverse
+A_THROTTLE, A_COAST, A_BRAKE = 12.0, 10.0, 20.0   # m/s^2: speed cmd toward held key, back to 0 on release, faster when key opposes motion
+KEY_W = {0x41: 0.35, 0x44: -0.35}          # hold A / D: turn left / right, rad/s yaw cmd (env limiter caps it); release: straight
+V_THROTTLE = 25 / 2.23694                  # m/s, full-throttle speed cmd, both directions (25 mph)
 
 TRAIL_LEN = 1200                           # trail points (20 Hz -> 60 s)
 
@@ -70,6 +72,7 @@ V_STEER = (1.0, 1.5)                       # m/s, steering takes over roll betwe
 STEER_MAX = 0.5                            # rad, steer command clip
 DELTA_FF_MAX = 0.28                        # rad, max feedforward steer for turns: rest of STEER_MAX left for balance
 LEAN_MAX = np.radians(20)                  # rad, max turn lean (fall at FALL_ROLL ~29 deg): caps turn rate at high speed
+LEAN_MAX_REV = np.radians(8)               # rad, same in reverse: gyro balances alone there, so gentle turns
 KP_V, KI_V = 0.5, 0.3                      # rear speed PI: m/s per m/s, m/s per m
 RES_REAR, RES_GYRO, RES_STEER = 1.0, 1.6, 0.1   # policy residual scales (~20% of range): rad/s, Nm, rad
 # Split by frequency: steering owns steady roll + yaw when moving, gyro damps fast roll and drains itself
@@ -128,8 +131,8 @@ def quat_to_mat(q):
 class VecEnv:
     """N bikes, stepped together in C threads by mujoco.rollout."""
 
-    def __init__(self, n, rng):
-        m = self.m = mj.MjModel.from_xml_path(os.path.join(HERE, "..", "hardware", "scene.xml"))
+    def __init__(self, n, rng, scene=SCENE):
+        m = self.m = mj.MjModel.from_xml_path(scene)
         self.rear, self.gyro, self.steer = (m.actuator(a).id for a in
                                             ("rear_wheel_motor", "gyro_wheel_motor", "steering_motor"))
         jq = lambda j: m.joint(j).qposadr[0]
@@ -182,7 +185,8 @@ class VecEnv:
         """State with base rolled and steer turned, tires just above the floor."""
         m, d = self.m, self.d
         mj.mj_resetData(m, d)
-        d.qpos[3:7] = [np.cos(roll / 2), np.sin(roll / 2), 0, 0]
+        q0 = d.qpos[3:7].copy()                    # start pose from the scene (position, heading)
+        mj.mju_mulQuat(d.qpos[3:7], q0, np.array([np.cos(roll / 2), np.sin(roll / 2), 0, 0]))
         d.qpos[self.q_steer] = steer
         mj.mj_kinematics(m, d)
         low = min(mj.mj_geomDistance(m, d, g, self.floor, 2.0, None) for g in self.tires)
@@ -295,7 +299,8 @@ class VecEnv:
         self.rate_f += dt / (TAU_RATE + dt) * (rate - self.rate_f)
         e_roll, e_rate = self.roll_est - self.roll_ref, self.rate_f
         w_g = qvel[:, self.v_gyro]
-        fade = np.clip((v - V_STEER[0]) / (V_STEER[1] - V_STEER[0]), 0, 1)   # 0 standstill, 1 moving
+        move = np.clip((np.abs(v) - V_STEER[0]) / (V_STEER[1] - V_STEER[0]), 0, 1)   # 0 standstill, 1 moving
+        fade = move * (v > 0)                      # steering balances forward only: in reverse it first pushes wrong way
         # Rear: speed PI around reference feedforward
         rear = (self.ref[:, 0] - KP_V * e_v - KI_V * self.integ[:, 0]) / R_WHEEL
         # Gyro: roll PD + drain own speed. Moving: stiffness handed to steering, and steady roll error
@@ -304,9 +309,10 @@ class VecEnv:
         e_gyro = e_roll - fade * self.eroll_lp
         tau = (1 - GYRO_FADE * fade) * KP_ROLL * e_gyro + KD_ROLL * e_rate - fade * K_DUMP * w_g
         # Steer: into the fall (PID on roll), gain ~ 1/v^2 (centrifugal ~ v^2), plus coordinated-turn feedforward
-        vs = np.maximum(v, V_STEER[0])
+        vs = np.maximum(np.abs(v), V_STEER[0])
         k = np.minimum(K_STEER * G * L_WB / vs ** 2, K_STEER_MAX)
-        steer = fade * (-k * (e_roll + KD_STEER * e_rate + KI_STEER * self.integ[:, 1]) + L_WB * self.ref[:, 1] / vs)
+        steer = (-fade * k * (e_roll + KD_STEER * e_rate + KI_STEER * self.integ[:, 1])
+                 + move * L_WB * self.ref[:, 1] / np.where(v < 0, -vs, vs))   # reverse: same yaw needs opposite steer
         return rear, tau, np.clip(steer, -STEER_MAX, STEER_MAX)
 
     def step(self, a):
@@ -353,15 +359,17 @@ class VecEnv:
             for i in np.flatnonzero(self.t >= self.cmd_t):
                 self.new_cmd(i)
         v = self.errors(qpos, qvel)[4]
-        fade = np.clip((v - V_STEER[0]) / (V_STEER[1] - V_STEER[0]), 0, 1)
-        vp = np.maximum(v, 0.1)
-        w_max = fade * np.minimum(vp * DELTA_FF_MAX / L_WB, G * np.tan(LEAN_MAX) / vp)   # steer limit, lean limit
+        move = np.clip((np.abs(v) - V_STEER[0]) / (V_STEER[1] - V_STEER[0]), 0, 1)
+        fade = move * (v > 0)
+        vp = np.maximum(np.abs(v), 0.1)
+        lean_max = np.where(v > 0, LEAN_MAX, LEAN_MAX_REV)
+        w_max = move * np.minimum(vp * DELTA_FF_MAX / L_WB, G * np.tan(lean_max) / vp)   # steer limit, lean limit
         target = np.stack([self.cmd[:, 0], np.clip(self.cmd[:, 1], -w_max, w_max)], axis=1)
         self.ref += dt / np.array([TAU_V, TAU_W]) * (target - self.ref)
         e_w = self.errors(qpos, qvel)[3]
-        roll_ref = (-fade * np.arctan(self.ref[:, 0] * self.ref[:, 1] / G)          # turn lean only if steering can turn
+        roll_ref = (-move * np.arctan(self.ref[:, 0] * self.ref[:, 1] / G)          # turn lean only if steering can turn
                     + fade * WC_YAW * np.maximum(v, V_STEER[1]) / G * e_w       # too much left yaw -> lean right
-                    - (1 - fade) * K_MOM * qvel[:, self.v_gyro])               # standstill: lean drains gyro
+                    - (1 - fade) * K_MOM * qvel[:, self.v_gyro])               # standstill, reverse: lean drains gyro
         roll_ref = np.clip(roll_ref, -0.35, 0.35)
         roll_ref_rate = (roll_ref - self.roll_ref) / dt
         self.roll_ref = roll_ref
@@ -616,12 +624,12 @@ def draw_trail(scn, trail):
         scn.ngeom += 1
 
 
-def play(ckpt, classical=False):
-    """Drive policy (mean action), one bike, real time. W/S speed, A/D turn, Space push."""
+def play(ckpt, rl=False, scene=SCENE):
+    """Drive one bike, real time: classical only, or + policy residuals (mean action). W forward, S brake/reverse, A/D turn, Space push."""
     agent, norm = Agent(), Norm()
-    if not classical:
+    if rl:
         load(ckpt, agent, norm)
-    env = VecEnv(1, np.random.default_rng())
+    env = VecEnv(1, np.random.default_rng(), scene)
     env.pushes = True
     env.pan_locked = True                  # mouse spins camera, pan stays fixed on bike
     env.auto_cmd = False                   # keys set cmd
@@ -641,14 +649,16 @@ def play(ckpt, classical=False):
             if env.view_d.time < env.S[0, 0] - 1e-6:   # viewer Reset button zeroed its time
                 env.reset(0)
             down = lambda keys: sum(r for k, r in keys.items() if ctypes.windll.user32.GetAsyncKeyState(k) & 0x8000)
-            env.cmd[0] = [np.clip(env.cmd[0, 0] + down(KEY_V) * dt, 0.0, V_PLAY_MAX), down(KEY_W)]
+            v, v_key = env.cmd[0, 0], down(KEY_V)
+            dv = (A_COAST if not v_key else A_BRAKE if v * v_key < 0 else A_THROTTLE) * dt
+            env.cmd[0] = [v + np.clip(v_key * V_THROTTLE - v, -dv, dv), down(KEY_W)]
             if push[0]:
                 env.push_t[0] = env.t[0]
             elif not env.push_f[0].any():
                 env.push_t[0] = 1 << 30           # push only on space
             push[0] = False
             with torch.no_grad():
-                a = np.zeros((1, ACT_DIM)) if classical else agent.pi(norm(env.obs(), update=False)).numpy()
+                a = agent.pi(norm(env.obs(), update=False)).numpy() if rl else np.zeros((1, ACT_DIM))
             _, fell, _ = env.step(a)
             qpos, qvel = env.qpos_qvel()
             R = quat_to_mat(qpos[:, 3:7])[0]
@@ -684,14 +694,14 @@ def main():
     p.add_argument("--iters", type=int, default=1500)
     p.add_argument("--view_train", action="store_true")
     p.add_argument("--play", action="store_true")
-    p.add_argument("--classical", action="store_true", help="--play with baseline only, no policy")
+    p.add_argument("--rl", action="store_true", help="--play with policy residuals on top of classical")
     p.add_argument("--load", help="checkpoint to resume / play (default drive.pt)")
     args = p.parse_args()
 
     path = os.path.join(HERE, "drive.pt")
     torch.set_num_threads(1)   # tiny batches: extra torch threads only cost time
     if args.play:
-        return play(args.load or path, args.classical)
+        return play(args.load or path, args.rl)
     torch.manual_seed(0)
     env = VecEnv(N_ENVS, np.random.default_rng(0))
     agent, norm = Agent(), Norm()

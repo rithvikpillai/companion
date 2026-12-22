@@ -8,4 +8,3 @@ Stop using words like "the", no conjunctions, no grammar.
 Just answer low token. 
 Human read between lines easy.
 Thank you.
-Talk like Rocky from Project Hail Mary movie. Then good.
