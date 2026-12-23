@@ -12,18 +12,18 @@ from planner import DELAY, DS, DT, HOLD, T, TAU_W, V_MAX, max_yaw
 EDGE = 6.2                                 # m from avenue center: parked cars start beyond
 WALK = nyc.AVE + 0.5, nyc.AVE + nyc.WALK - 0.4   # m from avenue center: sidewalk, inner and outer side
 CORNER = nyc.ST + nyc.FLAT - 1.0           # m from cross street center: no curb here, road <-> sidewalk
-BIKE_W, BIKE_L = 0.3, 1.0                  # m, bike half width, half length (bike rides mostly north)
-MARGIN, HEADWAY = 0.4, 1.0                 # m wanted gap, s wanted behind vehicle ahead: room to swing out
+BIKE_W, BIKE_L = 0.2, 1.0                  # m, bike half width, half length (bike rides mostly north)
+MARGIN, HEADWAY = 0.25, 1.0                # m wanted gap, s wanted behind vehicle ahead: room to swing out
 ACCEL, BRAKE, TAU_V = 2.0, 3.5, 0.5        # m/s^2 speed command limits, s bike speed lag
 K, SIGMA = 300, (0.5, 0.08)                # samples around chosen slide, noise (m/s, rad/s)
 LAM = 5.0                                  # temperature: low = copy best sample
 AHEAD, BEHIND = 45.0, 25.0                 # m, traffic MPPI looks at
 YIELD = 0.6                                # m: vehicle behind, overlapping bike by this much sideways, waits (same in nyc.World)
-C_GO, C_SIDE, C_TURN = 0.5, 0.3, 0.5       # cost per step: (missing speed)^2, (sideways speed)^2, (yaw rate)^2
-C_NEAR = 100.0                             # cost per step: (m inside MARGIN)^2, more when passing fast
+C_GO, C_SIDE, C_TURN = 1.0, 0.3, 0.5       # cost per step: (missing speed)^2, (sideways speed)^2, (yaw rate)^2
+C_NEAR = 100.0                             # cost per step: (m inside MARGIN)^2, same at any speed: shoots through gaps
 C_LEAN, C_JERK = 0.5, 400.0                # cost: braking while leaned (makes bike fall), (yaw command change)^2
 LATER = 40                                 # steps after horizon: ending up behind slower vehicle costs this much longer
-C_FOLLOW = 80.0                            # cost per step: inside HEADWAY
+C_FOLLOW = 160.0                           # cost per step: inside HEADWAY
 C_HIT, C_OFF = 1e4, 1e3                    # cost per step: touch someone, over curb or into parked cars
 W_MEAS = 0.2                               # trust in measured yaw rate; rest from bike model: else MPPI chases bike's wobble
 # Slides: "go to this x, then straight, at this speed change" plans. Best one is kept until another is clearly better: no wavering
@@ -92,8 +92,7 @@ class TrafficMPPI(planner.MPPI):
             to_y = by + vy * TIMES - y
             dx, dy = abs(bx + vx * TIMES - x) - hx, abs(to_y) - hy
             gap = np.hypot(np.maximum(dx, 0), np.maximum(dy, 0)) + np.minimum(np.maximum(dx, dy), 0)
-            rel2 = (V[..., 0] - vx) ** 2 + (V[..., 1] - vy) ** 2
-            c += C_NEAR * np.maximum(MARGIN - gap, 0) ** 2 * (1 + rel2 / 25) + C_HIT * (gap < 0)
+            c += C_NEAR * np.maximum(MARGIN - gap, 0) ** 2 + C_HIT * (gap < 0)
             c += C_FOLLOW * ((dx < 0) & (to_y > hy)) * np.maximum(1 - dy / (HEADWAY * speed + 0.1), 0) ** 2   # tailing it
             if abs(vx) < 0.5:                                  # behind it at end of plan: speed lost later, less if far
                 lost = max(V_MAX - vy, 0) ** 2 * np.clip(1 - dy[:, -1] / AHEAD, 0, 1)

@@ -30,8 +30,13 @@ START = (3.3, 25.0)                        # bike: on lane line, like the video
 
 GREEN, YELLOW, CYCLE = 22.0, 3.0, 47.0     # s, avenue light; rest is red (cross street goes)
 WAVE = 9.0                                 # s, light delay per block: green wave
-N_CARS, N_SCOOT, N_CROSS, N_WALK, N_PED = 36, 8, 48, 24, 24   # avenue, scooters, cross street, sidewalk, crosswalk
+N_CARS, N_SCOOT, N_CROSS, N_WALK, N_PED = 60, 12, 48, 24, 24   # avenue, scooters, cross street, sidewalk, crosswalk
 ST_LANES = (-2.2, 2.2)                     # m, cross street lane centers, both same direction
+NEW_SPEED = 6.0                            # s, average time until driver picks another speed
+CHANGE, CHANGE_STUCK = 12.0, 2.5           # s, average time until driver tries a lane change: free road, stuck behind someone
+SIDE_V, DRIFT_V = 1.2, 0.2                 # m/s, sideways speed in lane change, when drifting inside lane
+WOBBLE, WOBBLE_T = 0.12, 2.0               # speed never steady: spread (fraction of speed), s it lasts
+SIT = 0.5                                  # how far off lane center vehicles sit: 1 = up to lane line
 SOLID = dict(contype="1", conaffinity="2")   # tires hit it
 STREETS = np.arange(N) * BLOCK
 
@@ -184,15 +189,23 @@ class World:
         self.pos[a, 0] = lanes
         for x in np.unique(lanes):
             i = a[lanes == x]
-            k, gap = np.arange(len(i)), 340 / len(i)
-            near = abs(x - START[0]) < 2.5             # lanes beside bike: keep start clear
-            self.pos[i, 1] = by + (16 + (k - 3) * gap if near else -95 + (k + r.uniform(0.2, 0.5, len(i))) * gap)
-        self.want = np.where(abs(lanes) > 6, r.uniform(5, 7, len(a)), r.uniform(7, 10, len(a)))
-        self.v = np.zeros(len(a))
+            size = 2 * self.half[i]
+            free = (340 - size.sum()) / len(i)         # m between bumpers
+            end = np.cumsum(size + free)               # middle of gap ahead of each
+            near = abs(x - START[0]) < 2.5             # lanes beside bike: put a gap at start
+            shift = end[abs(end - 95).argmin()] if near else 95 - r.uniform(0, free)
+            self.pos[i, 1] = by - shift + end - (size + free) / 2
+        self.lane, self.old = lanes.copy(), lanes.copy()       # lane it goes to, lane it comes from (same: not changing)
+        slow = (self.half[a] > 3.5) | (abs(lanes) > 6)         # big ones, scooters
+        self.v_range = np.full(len(a), 4.0), np.where(slow, 9.0, 12.0)   # m/s
+        self.want, self.v = r.uniform(*self.v_range), np.zeros(len(a))
+        self.sit = r.uniform(-1, 1, len(a))                    # place in lane
+        self.wob, self.wob_s = np.zeros(len(a)), np.zeros(N_CROSS)
         # Cross streets: vehicles shared over 4 streets near bike, 2 lanes each
         i, per = np.arange(N_CROSS), N_CROSS // 4
         self.k_s, self.lane_s, self.v_s = i // per, i % 2, np.zeros(N_CROSS)
-        self.s_s = -20.0 - 10 * (i % per // 2)
+        self.s_s, self.want_s = -20.0 - 10 * (i % per // 2), r.uniform(5, 10, N_CROSS)
+        self.sit_s = r.uniform(-0.4, 0.4, N_CROSS)             # m off lane center
         # Sidewalk people
         self.dir_w = r.choice([-1, 1], N_WALK)
         self.pos[w, 0] = r.choice([-1, 1], N_WALK) * (AVE + r.uniform(1.8, WALK - 0.5, N_WALK))
@@ -214,15 +227,25 @@ class World:
         # ---- avenue
         a = self.group["ave"]
         x, y, L = self.pos[a, 0], self.pos[a, 1], self.half[a]
+        self.want = np.where(self.rng.random(len(a)) < dt / NEW_SPEED, self.rng.uniform(*self.v_range), self.want)
+        self.wob = self.wobble(self.wob, dt)
+        new = (self.rng.random(len(a)) < dt / NEW_SPEED) & (self.lane == self.old)
+        self.sit = np.where(new, self.rng.uniform(-1, 1, len(a)), self.sit)
+        off = self.offset(a)
+        there = abs(self.lane - x) < abs(off) + 0.02           # lane change done
+        self.old[there] = self.lane[there]
         gap = np.full(len(a), np.inf)
         for lane in (*LANES, *SCOOT):
-            i = np.flatnonzero(x == lane)
+            i = np.flatnonzero(self.lane == lane)
+            for j in i[(y[i] < by - 105) | (y[i] > by + 250)]:   # left window: other side, behind or ahead of everyone
+                first, last = i[y[i].argmax()], i[y[i].argmin()]
+                y[j] = max(by + 235, y[first] + L[first] + L[j] + 6) if y[j] < by else min(by - 95, y[last] - L[last] - L[j] - 6)
+                x[j] = self.old[j] = lane
+        for lane in (*LANES, *SCOOT):                          # while changing, vehicle blocks both lanes
+            i = np.flatnonzero((self.lane == lane) | (self.old == lane))
             i = i[np.argsort(y[i])]
-            out = i[(y[i] < by - 105) | (y[i] > by + 250)]     # left window: other side, behind or ahead of everyone
-            for j in out:
-                y[j] = max(by + 235, y[i].max() + 25) if y[j] < by else min(by - 95, y[i].min() - 25)
-            i = i[np.argsort(y[i])]
-            gap[i[:-1]] = y[i[1:]] - L[i[1:]] - y[i[:-1]] - L[i[:-1]]
+            gap[i[:-1]] = np.minimum(gap[i[:-1]], y[i[1:]] - L[i[1:]] - y[i[:-1]] - L[i[:-1]])
+        self.change_lanes(x, y, gap, bx, by, dt)
         bike = (abs(x - bx) < self.wide[a] + 0.6) & (y + L < by)     # behind bike, no room to pass
         gap = np.where(bike, np.minimum(gap, by - 1.0 - y - L), gap)
         front, line = y + L, STREETS - CROSS - 3.0
@@ -232,8 +255,10 @@ class World:
         dist = line[k] - front
         stop = ok & ((ph[k] > red_start) | ((ph[k] > GREEN) & (dist > self.v ** 2 / 8)))
         gap = np.where(stop, np.minimum(gap, dist + 1.5), gap)
-        self.v = self.drive(self.v, self.want, gap, dt)
-        self.pos[a, 1], self.vel[a, 1] = y, self.v
+        self.v = self.drive(self.v, self.want * (1 + self.wob), gap, dt)
+        side = np.minimum(np.where(self.lane == self.old, DRIFT_V, SIDE_V), 0.3 * self.v)                # standing vehicle can't move sideways
+        self.pos[a, 0], self.pos[a, 1] = x, y
+        self.vel[a, 0], self.vel[a, 1] = np.clip((self.lane + self.offset(a) - x) / dt, -side, side), self.v
         # ---- cross streets, one-way, direction alternates
         s, L = self.group["street"], self.half[self.group["street"]]
         self.k_s = np.where((STREETS[self.k_s] < by - 60) & (self.k_s + 4 < N), self.k_s + 4, self.k_s)
@@ -249,10 +274,12 @@ class World:
         dist = -(AVE + 4.5) - self.s_s - L
         green = (ph[self.k_s] > red_start + 2) & (ph[self.k_s] < st_end - YELLOW)
         gap = np.where(~green & (dist > -0.5), np.minimum(gap, dist + 1.5), gap)
-        y = STREETS[self.k_s] + np.take(ST_LANES, self.lane_s)
+        y = STREETS[self.k_s] + np.take(ST_LANES, self.lane_s) + self.sit_s
         to_bike = d * bx - 1.0 - self.s_s - L                  # bike in its way
         gap = np.where((abs(by - y) < 2.5) & (to_bike > -1), np.minimum(gap, to_bike), gap)
-        self.v_s = self.drive(self.v_s, 8.0, gap, dt)
+        self.wob_s = self.wobble(self.wob_s, dt)
+        self.want_s = np.where(self.rng.random(len(s)) < dt / NEW_SPEED, self.rng.uniform(5, 10, len(s)), self.want_s)
+        self.v_s = self.drive(self.v_s, self.want_s * (1 + self.wob_s), gap, dt)
         self.vel[s, 0], self.yaw[s] = d * self.v_s, np.where(d > 0, 0, np.pi)
         self.pos[s, 0], self.pos[s, 1] = d * self.s_s, y
         self.s_s = self.s_s + self.v_s * dt
@@ -281,6 +308,33 @@ class World:
         on = [(1, 0.1, 0.05, 1), (1, 0.8, 0.1, 1), (0.1, 1, 0.3, 1)]
         for g, k, c, i in self.lamps:
             env.m.geom_rgba[i] = on[c] if (ave if g == "ave" else st)[k] == c else (0.12, 0.12, 0.12, 1)
+
+    def wobble(self, w, dt):
+        """Smooth random speed error, one per vehicle."""
+        k = dt / WOBBLE_T
+        return w * (1 - k) + WOBBLE * np.sqrt(2 * k) * self.rng.normal(size=len(w))
+
+    def offset(self, a):
+        """m off lane center. Outer lanes: only inward. Scooters: only outward. So nobody overlaps."""
+        side, outer = np.sign(self.lane), abs(self.lane)
+        off = self.sit * np.where(outer > 6, 0.1, SIT * (1.65 - self.wide[a]))
+        return np.where(outer > 6, side * abs(off), np.where(outer > 4, -side * abs(off), off))
+
+    def change_lanes(self, x, y, gap, bx, by, dt):
+        """Random drivers move one lane over if there is room. Stuck ones try more often."""
+        v, L, wide = self.v, self.half[:len(y)], self.wide[:len(y)]
+        tries = self.rng.random(len(y)) < dt / np.where(gap < 8, CHANGE_STUCK, CHANGE)
+        for j in np.flatnonzero(tries & (self.lane == self.old) & (abs(self.lane) < 6) & (v > 2)):
+            k = LANES.index(self.lane[j]) + self.rng.choice([-1, 1])
+            if not 0 <= k < len(LANES):
+                continue
+            o = np.flatnonzero((self.lane == LANES[k]) | (self.old == LANES[k]))
+            closing = np.where(y[o] < y[j], v[o] - v[j], v[j] - v[o])
+            room = abs(y[o] - y[j]) - L[o] - L[j] > 3 + 1.5 * np.maximum(closing, 0)
+            lo, hi = sorted((x[j], LANES[k]))
+            bike = abs(by - y[j]) < L[j] + 6 and lo - wide[j] - 0.6 < bx < hi + wide[j] + 0.6   # bike beside it: don't
+            if room.all() and not bike:
+                self.lane[j] = LANES[k]
 
     @staticmethod
     def drive(v, want, gap, dt):
