@@ -30,7 +30,7 @@ SCOPE_Y = {                                # fixed plot y ranges
     "survival time (s)": (0, 20), "reward": (0, 1), "vloss": (0, 100),
 }
 CAM_SHIFT = 0.35                           # start view: look this x cam distance right of bike
-SCOPE_LEN = 300                            # viewer plot history, policy steps (3 s)
+SCOPE_LEN = 100                            # viewer plot history, viewer frames (3 s)
 RPM = 60 / (2 * np.pi)                     # rad/s -> rpm, display only
 MPH = 2.23694                              # m/s -> mph, display only
 GYRO_MAX = 60.0                            # rad/s, ~70% of 36 V no-load (~85): torque fades to 0 here (DC motor curve)
@@ -46,9 +46,9 @@ INIT_ROLL, INIT_STEER, INIT_GYRO = 0.02, 0.2, 5.0    # reset noise: rad, rad, ra
 KEY_V = {0x57: 1.0, 0x53: -1.0}            # W / S (--play, Windows keys): forward, brake then reverse
 A_THROTTLE, A_COAST, A_BRAKE = 12.0, 10.0, 20.0   # m/s^2: speed cmd toward held key, back to 0 on release, faster when key opposes motion
 KEY_W = {0x41: 0.35, 0x44: -0.35}          # hold A / D: turn left / right, rad/s yaw cmd (env limiter caps it); release: straight
-V_THROTTLE = 25 / 2.23694                  # m/s, full-throttle speed cmd, both directions (25 mph)
+V_THROTTLE = 15 / 2.23694                  # m/s, full-throttle speed cmd, both directions (15 mph)
 
-TRAIL_LEN = 1200                           # trail points (20 Hz -> 60 s)
+TRAIL_EVERY, TRAIL_LEN = 30, 200           # policy steps per trail point, points kept (60 s); drawing is slow: keep few
 
 # Training commands: random (v, w) held a while, like a driver on WASD. Env limiter caps w to what bike can do.
 CMD_HOLD = (100, 400)                      # policy steps a command is held (1-4 s)
@@ -65,9 +65,9 @@ L_WB = 0.996                               # m, wheelbase
 MGH = 98.0                                 # Nm/rad, gravity roll stiffness (nominal m g h: 22.7 kg, h 0.44 m)
 KP_ROLL, KD_ROLL = 250.0, 38.0             # gyro inner loop: Kp > MGH; wn ~5.6 rad/s, zeta ~0.7 (I_roll ~4.85)
 K_MOM = 3.1e-4                             # rad per rad/s: lean that drains gyro speed, ~1 s outer loop (x1.64 roll-loop gain)
-K_STEER = 1.5                              # steering roll stiffness / gravity stiffness
+K_STEER = 1.8                              # steering roll stiffness / gravity stiffness
 K_STEER_MAX = 4.0                          # rad/rad, steer gain cap: 1/v^2 blows up at low speed + steer lag = ringing
-KD_STEER = 0.3                             # s, steer rate gain / stiffness
+KD_STEER = 0.2                             # s, steer rate gain / stiffness
 V_STEER = (1.0, 1.5)                       # m/s, steering takes over roll between (gyro owns low speed)
 STEER_MAX = 0.5                            # rad, steer command clip
 DELTA_FF_MAX = 0.28                        # rad, max feedforward steer for turns: rest of STEER_MAX left for balance
@@ -80,13 +80,14 @@ GYRO_FADE = 0.8                            # fraction of gyro roll stiffness rem
 K_DUMP = 0.017                             # Nm per rad/s: gyro drains its speed when moving (I_w / K ~3 s), steering absorbs reaction
 TAU_WASH = 1.0                             # s, washout: moving gyro sees only roll changes, steady error is steering's job
 KI_STEER = 0.5                             # 1/s, steering roll integral: no steady lean error
+TAU_LEAN = 0.7                             # s, normal lean-in lag: roll integral ignores it (no wind-up in turns)
 WC_YAW = 0.5                               # rad/s, yaw-rate loop bandwidth: yaw error -> lean (>=6x below steering roll loop)
 TAU_CF = 2.0                               # s, complementary filter: gyro short term, accel long term (accel noise ~1 deg)
 TAU_RATE, TAU_STEER_CMD = 0.03, 0.05       # s, low-pass on roll rate and on steer command
 
 # Reference model: commands -> smooth references -> target closed-loop behavior
 G = 9.81
-TAU_V, TAU_W = 0.5, 0.3                    # s, first-order command filters (v_ref, w_ref)
+TAU_V, TAU_W = 0.5, 0.15                   # s, first-order command filters (v_ref, w_ref); TAU_V 0.25: falls when braking
 LAMBDA = 5.0                               # 1/s, roll sliding surface s = e_roll_rate + LAMBDA e_roll: e decays as exp(-LAMBDA t)
 I_V_MAX, I_ROLL_MAX = 0.5, 0.2             # integrator clips (m, rad s): PI anti-windup
 # LQR-style cost J = sum (err / max acceptable)^2 (Bryson), reward = exp(-J): always > 0, alive pays
@@ -105,7 +106,7 @@ OBS_DIM, ACT_DIM = 16, 3                   # errors, integrators, speed, steer, 
 HIDDEN = 64
 N_ENVS, T = 256, 64                        # 16384 steps per update (physics-bound: more envs ~ same speed per sample)
 GAMMA, LAM, CLIP, EPOCHS, MB, LR = 0.99, 0.95, 0.2, 5, 2048, 2e-4
-VIEW_EVERY = 1                             # viewer refresh, in policy steps
+VIEW_EVERY = 3                             # viewer refresh, in policy steps (33 fps)
 UPDATE_THREADS = 4                         # torch threads in ppo_update (collect uses 1)
 SAVE_EVERY = 10                            # checkpoint every N iters, plus at exit
 STATE = mj.mjtState.mjSTATE_FULLPHYSICS    # [time, qpos, qvel] for this model
@@ -163,6 +164,7 @@ class VecEnv:
         self.cmd = np.zeros((n, 2))                # vx, w
         self.ref = np.zeros((n, 2))                # filtered command: v_ref, w_ref
         self.roll_ref = np.zeros(n)                # coordinated-turn lean + gyro-draining lean
+        self.lean_exp = np.zeros(n)                # roll_ref with normal lean-in lag
         self.integ = np.zeros((n, 2))              # PI integrators: speed error, roll error
         self.roll_est = np.zeros(n)                # complementary-filter roll (controller's estimate)
         self.rate_f = np.zeros(n)                  # low-passed roll rate
@@ -171,14 +173,13 @@ class VecEnv:
         self.cmd_cfg = FINAL                       # (speed lo, hi, max yaw rate, chance of stop): curriculum sets
         self.cmd_t = np.zeros(n, dtype=int)        # next new command, policy step
         self.auto_cmd = True                       # False: someone else sets cmd (--play keys)
-        self.trail = []                            # env 0 past positions (viewer, 20 Hz)
+        self.trail = []                            # env 0 past positions (viewer)
         self.pushes = False                        # push on / off
         self.push_t = np.zeros(n, dtype=int)       # next push start, policy step
         self.push_f = np.zeros((n, 3))             # current push force (world)
         self.last_ctrl = np.zeros((n, m.nu))       # motor commands sent last step (viewer)
         self.reward = np.zeros(n)                  # last step reward (viewer)
         self.vloss = 0.0                           # last PPO value loss, set by main (viewer)
-        self.pan_locked = False                    # viewer: True = pan fixed on bike, spin free (--play)
         self.cache = {}                            # per-state results (rotation): cleared when S changes
 
     def place(self, roll, steer):
@@ -232,7 +233,7 @@ class VecEnv:
         self.prev[i], self.applied[i] = 0.0, 0.0
         if i == 0:
             self.trail = []
-        self.ref[i], self.roll_ref[i], self.integ[i] = [v, 0.0], 0.0, 0.0
+        self.ref[i], self.roll_ref[i], self.lean_exp[i], self.integ[i] = [v, 0.0], 0.0, 0.0, 0.0
         self.push_t[i], self.push_f[i] = t0 + r.integers(*PUSH_GAP), 0.0
         self.cache = {}
 
@@ -251,8 +252,9 @@ class VecEnv:
 
     def marks(self, scn):
         """Viewer overlay for env 0: blue trail."""
-        if self.t[0] % 5 == 0:
+        if self.t[0] % TRAIL_EVERY < VIEW_EVERY:
             self.trail = (self.trail + [np.r_[self.S[0, 1:3], 0.01]])[-TRAIL_LEN:]
+        scn.ngeom = 0
         draw_trail(scn, self.trail)
 
     def qpos_qvel(self):
@@ -376,7 +378,8 @@ class VecEnv:
 
         e_roll, e_rate, e_v, e_w, _ = self.errors(qpos, qvel)
         e_rate = e_rate - roll_ref_rate
-        self.integ += dt * np.stack([e_v, e_roll], axis=1)
+        self.lean_exp += dt / TAU_LEAN * (roll_ref - self.lean_exp)
+        self.integ += dt * np.stack([e_v, e_roll + roll_ref - self.lean_exp], axis=1)
         self.integ = np.clip(self.integ, -np.array([I_V_MAX, I_ROLL_MAX]), [I_V_MAX, I_ROLL_MAX])
 
         s = e_rate + LAMBDA * e_roll                          # roll sliding surface: damped decay
@@ -405,7 +408,7 @@ class VecEnv:
             gyro_tau = self.view_d.actuator_force[self.gyro]      # torque on gyro wheel
             # Free cam follows bike: pan offset kept, turns with camera azimuth
             pos, az = qpos[:3].copy(), np.radians(viewer.cam.azimuth)
-            if getattr(self, "cam_pos", None) is None or self.pan_locked:   # look right of bike, bike sits on left
+            if getattr(self, "cam_pos", None) is None:   # look right of bike, bike sits on left
                 right = np.array([np.sin(az), -np.cos(az), 0.0])
                 viewer.cam.lookat[:] = pos + CAM_SHIFT * viewer.cam.distance * right
             else:
@@ -442,7 +445,7 @@ class VecEnv:
                 f = mj.MjvFigure()
                 mj.mjv_defaultFigure(f)
                 f.title, f.flg_extend = title, 0          # 0: y range stays fixed
-                f.range[0] = [-SCOPE_LEN * DECIMATION * self.m.opt.timestep, 0]   # x: last seconds
+                f.range[0] = [-SCOPE_LEN * VIEW_EVERY * DECIMATION * self.m.opt.timestep, 0]   # x: last seconds
                 f.range[1] = SCOPE_Y[title]                                       # y: fixed
                 f.figurergba[:] = [0, 0, 0, 0.5]
                 f.linergb[0], f.linergb[1] = [0.3, 0.7, 1.0], [1.0, 0.6, 0.2]     # measured blue, ctrl orange
@@ -454,7 +457,7 @@ class VecEnv:
                 f.linepnt[2] = 2
                 self.figs.append(f)
         self.hist = np.roll(self.hist, -1, axis=2)
-        dt = DECIMATION * self.m.opt.timestep
+        dt = VIEW_EVERY * DECIMATION * self.m.opt.timestep
         t = np.linspace(-SCOPE_LEN, 0, SCOPE_LEN) * dt
         n_alg = 3                                        # last row: x from 0, growing
         self.alg_t = getattr(self, "alg_t", -dt) + dt    # time since viewer start
@@ -614,24 +617,23 @@ def open_viewer(env, **kw):
     return viewer
 
 
-def draw_trail(scn, trail):
-    """Viewer overlay: blue trail line."""
-    scn.ngeom = 0
+def draw_trail(scn, trail, rgba=(0.1, 0.5, 1, 1)):
+    """Viewer overlay: line through points."""
     for a, b in zip(trail, trail[1:]):
         g = scn.geoms[scn.ngeom]
-        mj.mjv_initGeom(g, mj.mjtGeom.mjGEOM_LINE, np.zeros(3), np.zeros(3), np.zeros(9), np.array([0.1, 0.5, 1, 1], np.float32))
+        mj.mjv_initGeom(g, mj.mjtGeom.mjGEOM_LINE, np.zeros(3), np.zeros(3), np.zeros(9), np.array(rgba, np.float32))
         mj.mjv_connector(g, mj.mjtGeom.mjGEOM_LINE, 3, a, b)
         scn.ngeom += 1
 
 
-def play(ckpt, rl=False, scene=SCENE):
-    """Drive one bike, real time: classical only, or + policy residuals (mean action). W forward, S brake/reverse, A/D turn, Space push."""
+def play(ckpt, rl=False, scene=SCENE, pilot=None):
+    """Drive one bike, real time: classical only, or + policy residuals (mean action). W forward, S brake/reverse, A/D turn, Space push.
+    pilot(env) -> (v, yaw rate) at 10 Hz replaces keys."""
     agent, norm = Agent(), Norm()
     if rl:
         load(ckpt, agent, norm)
     env = VecEnv(1, np.random.default_rng(), scene)
     env.pushes = True
-    env.pan_locked = True                  # mouse spins camera, pan stays fixed on bike
     env.auto_cmd = False                   # keys set cmd
     env.reset(0)
     push = [False]
@@ -643,15 +645,19 @@ def play(ckpt, rl=False, scene=SCENE):
     viewer = open_viewer(env, key_callback=on_key)
     viewer.cam.distance, viewer.cam.elevation = 15, -35
     dt = DECIMATION * env.m.opt.timestep
+    t_next = time.perf_counter()
     try:
         while viewer.is_running():
-            t0 = time.perf_counter()
-            if env.view_d.time < env.S[0, 0] - 1e-6:   # viewer Reset button zeroed its time
+            if env.view_d.time < env.S[0, 0] - VIEW_EVERY * dt:   # viewer Reset button zeroed its time
                 env.reset(0)
-            down = lambda keys: sum(r for k, r in keys.items() if ctypes.windll.user32.GetAsyncKeyState(k) & 0x8000)
-            v, v_key = env.cmd[0, 0], down(KEY_V)
-            dv = (A_COAST if not v_key else A_BRAKE if v * v_key < 0 else A_THROTTLE) * dt
-            env.cmd[0] = [v + np.clip(v_key * V_THROTTLE - v, -dv, dv), down(KEY_W)]
+            if pilot:
+                if env.t[0] % 10 == 0:
+                    env.cmd[0] = pilot(env)
+            else:
+                down = lambda keys: sum(r for k, r in keys.items() if ctypes.windll.user32.GetAsyncKeyState(k) & 0x8000)
+                v, v_key = env.cmd[0, 0], down(KEY_V)
+                dv = (A_COAST if not v_key else A_BRAKE if v * v_key < 0 else A_THROTTLE) * dt
+                env.cmd[0] = [v + np.clip(v_key * V_THROTTLE - v, -dv, dv), down(KEY_W)]
             if push[0]:
                 env.push_t[0] = env.t[0]
             elif not env.push_f[0].any():
@@ -664,11 +670,6 @@ def play(ckpt, rl=False, scene=SCENE):
             R = quat_to_mat(qpos[:, 3:7])[0]
             yaw = np.arctan2(R[1, 0], R[0, 0])
             vx = np.cos(yaw) * qvel[0, 0] + np.sin(yaw) * qvel[0, 1]
-            with viewer.lock():   # W/S/A/D are also viewer toggles: hold them at default
-                viewer.opt.flags[mj.mjtVisFlag.mjVIS_STATIC] = 1          # D: world
-                viewer.opt.flags[mj.mjtVisFlag.mjVIS_AUTOCONNECT] = 0     # A
-                viewer.user_scn.flags[mj.mjtRndFlag.mjRND_WIREFRAME] = 0  # W
-                viewer.user_scn.flags[mj.mjtRndFlag.mjRND_SHADOW] = 1     # S
             if env.t[0] % 10 == 0:   # 10 Hz
                 roll = np.degrees(np.arcsin(np.clip(R[2, 1], -1, 1)))
                 line = (f"cmd vx{env.cmd[0, 0] * MPH:+.1f}mph w{env.cmd[0, 1]:+.2f}"
@@ -676,12 +677,20 @@ def play(ckpt, rl=False, scene=SCENE):
                         f" roll{roll:+5.1f} steer{np.degrees(qpos[0, env.q_steer]):+5.0f}"
                         f" gyro{qvel[0, env.v_gyro]:+6.0f} t{env.t[0]}")
                 print("\r" + line[:shutil.get_terminal_size().columns - 1], end="", flush=True)
-            with viewer.lock():
-                env.marks(viewer.user_scn)
-            if fell[0] or env.t[0] >= PLAY_STEPS:
+            if fell[0] or (env.t[0] >= PLAY_STEPS and not pilot):
                 env.reset(0)
-            env.show(viewer)
-            time.sleep(max(0.0, dt - (time.perf_counter() - t0)))
+            if env.t[0] % VIEW_EVERY == 0:
+                with viewer.lock():   # W/S/A/D are also viewer toggles: hold them at default
+                    viewer.opt.flags[mj.mjtVisFlag.mjVIS_STATIC] = 1          # D: world
+                    viewer.opt.flags[mj.mjtVisFlag.mjVIS_AUTOCONNECT] = 0     # A
+                    viewer.user_scn.flags[mj.mjtRndFlag.mjRND_WIREFRAME] = 0  # W
+                    viewer.user_scn.flags[mj.mjtRndFlag.mjRND_SHADOW] = 1     # S
+                    env.marks(viewer.user_scn)
+                    if pilot:
+                        pilot.draw(viewer.user_scn)
+                env.show(viewer)
+            t_next = max(t_next + dt, time.perf_counter() - 0.1)   # real time: slow step -> next ones catch up (max 0.1 s)
+            time.sleep(max(0.0, t_next - time.perf_counter()))
     except KeyboardInterrupt:
         pass
     finally:

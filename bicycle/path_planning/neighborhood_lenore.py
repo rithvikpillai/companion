@@ -137,8 +137,15 @@ def build_signals(wb):
             ET.SubElement(body, "geom", type="sphere", size="0.24", pos=f"0 0 {z}", rgba=rgba, **FLOAT)
 
 
-def build():
-    """Bike scene (track removed) + neighborhood -> OUT."""
+def build_cars(wb, cars):
+    """Parked cars: (road, m along, m left of centerline)."""
+    for i, (name, t, side) in enumerate(cars):
+        a, u, n, _, _ = road(name)
+        box(wb, f"car_{i}", a + t * u + side * n, (2.25, 0.9, 0.7), np.arctan2(u[1], u[0]), 0.7, (0.75, 0.15, 0.12, 1), **STATIC)
+
+
+def build(cars=(), out=OUT):
+    """Bike scene (track removed) + neighborhood + parked cars -> out."""
     tree = ET.parse(BIKE)
     root = tree.getroot()
     root.set("model", "neighborhood_lenore")
@@ -156,13 +163,14 @@ def build():
     build_roads(wb)
     build_houses(wb, np.random.default_rng(0))
     build_signals(wb)
+    build_cars(wb, cars)
     bike = wb.find("body[@name='base_link']")                  # heading north (+y), right lane
     p = px(BIKE_START_PX) + [BIKE_LANE, 0]
     bike.set("pos", f"{p[0]:.3f} {p[1]:.3f} 0.25")
     bike.set("euler", "0 0 1.5708")
     ET.indent(tree)
-    tree.write(OUT)
-    return OUT
+    tree.write(out)
+    return out
 
 
 def main():
