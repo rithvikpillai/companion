@@ -29,7 +29,9 @@ SCOPE_Y = {                                # fixed plot y ranges
     "gyro_spd (rpm)": (-700, 700), "vx (mph)": (-30, 30), "yaw rate (deg/s)": (-10, 10),
     "survival time (s)": (0, 20), "reward": (0, 1), "vloss": (0, 100),
 }
-CAM_SHIFT = 0.35                           # start view: look this x cam distance right of bike
+CAM_DIST, CAM_AZ, CAM_EL = 2.7, -6, -7     # start view: m, deg from bike heading, deg (behind bike)
+CAM_RIGHT, CAM_UP = 1.3, 0.4               # start view: look this far right of / above bike, m (bike sits left of plots)
+CAM_FOLLOW = 0.1                           # camera turns with bike: fraction of heading change per frame (~0.3 s, hides wobble)
 SCOPE_LEN = 100                            # viewer plot history, viewer frames (3 s)
 RPM = 60 / (2 * np.pi)                     # rad/s -> rpm, display only
 MPH = 2.23694                              # m/s -> mph, display only
@@ -406,12 +408,18 @@ class VecEnv:
             self.view_d.ctrl[:] = self.last_ctrl[0]
             mj.mj_forward(self.m, self.view_d)
             gyro_tau = self.view_d.actuator_force[self.gyro]      # torque on gyro wheel
-            # Free cam follows bike: pan offset kept, turns with camera azimuth
-            pos, az = qpos[:3].copy(), np.radians(viewer.cam.azimuth)
-            if getattr(self, "cam_pos", None) is None:   # look right of bike, bike sits on left
-                right = np.array([np.sin(az), -np.cos(az), 0.0])
-                viewer.cam.lookat[:] = pos + CAM_SHIFT * viewer.cam.distance * right
+            # Free cam follows bike position and heading: mouse spin, zoom, pan stay as offsets
+            pos, R = qpos[:3].copy(), quat_to_mat(qpos[None, 3:7])[0]
+            yaw = np.arctan2(R[1, 0], R[0, 0])
+            if getattr(self, "cam_pos", None) is None:
+                self.cam_yaw, az = yaw, yaw + np.radians(CAM_AZ)
+                viewer.cam.distance, viewer.cam.azimuth, viewer.cam.elevation = CAM_DIST, np.degrees(az), CAM_EL
+                viewer.cam.lookat[:] = pos + [CAM_RIGHT * np.sin(az), -CAM_RIGHT * np.cos(az), CAM_UP]
             else:
+                turn = CAM_FOLLOW * np.angle(np.exp(1j * (yaw - self.cam_yaw)))
+                self.cam_yaw += turn
+                viewer.cam.azimuth += np.degrees(turn)
+                az = np.radians(viewer.cam.azimuth)
                 off = viewer.cam.lookat - self.cam_pos
                 da = az - self.cam_az
                 off[:2] = [np.cos(da) * off[0] - np.sin(da) * off[1], np.sin(da) * off[0] + np.cos(da) * off[1]]
@@ -419,8 +427,6 @@ class VecEnv:
             self.cam_pos, self.cam_az = pos, az
         qvel, c = self.S[0, 1 + self.m.nq:], self.last_ctrl[0]
         wrap = lambda a: np.degrees(np.angle(np.exp(1j * a)))   # rad -> deg, +-180
-        R = quat_to_mat(qpos[None, 3:7])[0]
-        yaw = np.arctan2(R[1, 0], R[0, 0])
         vx = np.cos(yaw) * qvel[0] + np.sin(yaw) * qvel[1]
         yaw_rate = np.degrees(R[2] @ qvel[3:6])
         plots = [   # (title, [(line, value)]): measured vs commanded, like a scope
@@ -610,11 +616,8 @@ def load(path, agent, norm):
 
 
 def open_viewer(env, **kw):
-    """Passive viewer: side menus closed, Body Tree on."""
-    viewer = mujoco.viewer.launch_passive(env.m, env.view_d, show_left_ui=False, show_right_ui=False, **kw)
-    with viewer.lock():
-        viewer.opt.flags[mj.mjtVisFlag.mjVIS_BODYBVH] = 1
-    return viewer
+    """Passive viewer: side menus closed."""
+    return mujoco.viewer.launch_passive(env.m, env.view_d, show_left_ui=False, show_right_ui=False, **kw)
 
 
 def draw_trail(scn, trail, rgba=(0.1, 0.5, 1, 1)):
@@ -643,7 +646,6 @@ def play(ckpt, rl=False, scene=SCENE, pilot=None):
             push[0] = True
 
     viewer = open_viewer(env, key_callback=on_key)
-    viewer.cam.distance, viewer.cam.elevation = 15, -35
     dt = DECIMATION * env.m.opt.timestep
     t_next = time.perf_counter()
     try:
@@ -721,7 +723,6 @@ def main():
     viewer = None
     if args.view_train:   # shows env 0
         viewer = open_viewer(env)
-        viewer.cam.distance, viewer.cam.azimuth, viewer.cam.elevation = 15, 135, -35
 
     def save():   # write then swap: Ctrl+C mid-save can't corrupt drive.pt
         torch.save({"agent": agent.state_dict(), "mean": norm.mean, "var": norm.var,
