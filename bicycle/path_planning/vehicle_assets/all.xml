@@ -1,0 +1,103 @@
+<mujoco model="all">
+  <worldbody>
+    <body name="car_small" pos="0 0 0">
+      <geom type="box" size="1.850 0.825 0.337" pos="0.000 0 0.562" rgba="0.5 0.5 0.5 1" contype="1" conaffinity="2" />
+      <geom type="box" size="1.110 0.825 0.300" pos="-0.296 0 1.200" rgba="0.5 0.5 0.5 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.300 0.105" quat="1 1 0 0" pos="-1.147 -0.740 0.300" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.300 0.105" quat="1 1 0 0" pos="-1.147 0.740 0.300" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.300 0.105" quat="1 1 0 0" pos="1.147 -0.740 0.300" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.300 0.105" quat="1 1 0 0" pos="1.147 0.740 0.300" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+    </body>
+    <body name="car_med" pos="18 0 0">
+      <geom type="box" size="2.300 0.900 0.326" pos="0.000 0 0.544" rgba="0.5 0.5 0.5 1" contype="1" conaffinity="2" />
+      <geom type="box" size="1.380 0.900 0.290" pos="-0.368 0 1.160" rgba="0.5 0.5 0.5 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.330 0.115" quat="1 1 0 0" pos="-1.426 -0.804 0.330" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.330 0.115" quat="1 1 0 0" pos="-1.426 0.804 0.330" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.330 0.115" quat="1 1 0 0" pos="1.426 -0.804 0.330" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.330 0.115" quat="1 1 0 0" pos="1.426 0.804 0.330" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+    </body>
+    <body name="car_large" pos="40 0 0">
+      <geom type="box" size="2.600 1.000 0.416" pos="0.000 0 0.694" rgba="0.5 0.5 0.5 1" contype="1" conaffinity="2" />
+      <geom type="box" size="1.560 1.000 0.370" pos="-0.416 0 1.480" rgba="0.5 0.5 0.5 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.380 0.133" quat="1 1 0 0" pos="-1.612 -0.887 0.380" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.380 0.133" quat="1 1 0 0" pos="-1.612 0.887 0.380" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.380 0.133" quat="1 1 0 0" pos="1.612 -0.887 0.380" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.380 0.133" quat="1 1 0 0" pos="1.612 0.887 0.380" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+    </body>
+    <body name="van_small" pos="0 -4 0">
+      <geom type="box" size="1.845 0.900 0.836" pos="-0.405 0 1.064" rgba="0.5 0.5 0.5 1" contype="1" conaffinity="2" />
+      <geom type="box" size="0.405 0.900 0.409" pos="1.845 0 0.636" rgba="0.5 0.5 0.5 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.320 0.112" quat="1 1 0 0" pos="-1.350 -0.808 0.320" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.320 0.112" quat="1 1 0 0" pos="-1.350 0.808 0.320" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.320 0.112" quat="1 1 0 0" pos="1.530 -0.808 0.320" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.320 0.112" quat="1 1 0 0" pos="1.530 0.808 0.320" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+    </body>
+    <body name="van_med" pos="18 -4 0">
+      <geom type="box" size="2.255 1.000 1.012" pos="-0.495 0 1.288" rgba="0.5 0.5 0.5 1" contype="1" conaffinity="2" />
+      <geom type="box" size="0.495 1.000 0.494" pos="2.255 0 0.770" rgba="0.5 0.5 0.5 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.350 0.122" quat="1 1 0 0" pos="-1.650 -0.898 0.350" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.350 0.122" quat="1 1 0 0" pos="-1.650 0.898 0.350" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.350 0.122" quat="1 1 0 0" pos="1.870 -0.898 0.350" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.350 0.122" quat="1 1 0 0" pos="1.870 0.898 0.350" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+    </body>
+    <body name="van_large" pos="40 -4 0">
+      <geom type="box" size="2.870 1.025 1.232" pos="-0.630 0 1.568" rgba="0.5 0.5 0.5 1" contype="1" conaffinity="2" />
+      <geom type="box" size="0.630 1.025 0.602" pos="2.870 0 0.938" rgba="0.5 0.5 0.5 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.360 0.126" quat="1 1 0 0" pos="-2.100 -0.919 0.360" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.360 0.126" quat="1 1 0 0" pos="-2.100 0.919 0.360" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.360 0.126" quat="1 1 0 0" pos="2.380 -0.919 0.360" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.360 0.126" quat="1 1 0 0" pos="2.380 0.919 0.360" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+    </body>
+    <body name="truck_small" pos="0 -8 0">
+      <geom type="box" size="2.220 1.050 1.188" pos="-0.780 0 1.512" rgba="0.5 0.5 0.5 1" contype="1" conaffinity="2" />
+      <geom type="box" size="0.720 1.050 0.810" pos="2.280 0 1.134" rgba="0.5 0.5 0.5 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.380 0.133" quat="1 1 0 0" pos="-1.800 -0.937 0.380" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.380 0.133" quat="1 1 0 0" pos="-1.800 0.937 0.380" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.380 0.133" quat="1 1 0 0" pos="2.160 -0.937 0.380" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.380 0.133" quat="1 1 0 0" pos="2.160 0.937 0.380" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+    </body>
+    <body name="truck_med" pos="18 -8 0">
+      <geom type="box" size="2.960 1.200 1.452" pos="-1.040 0 1.848" rgba="0.5 0.5 0.5 1" contype="1" conaffinity="2" />
+      <geom type="box" size="0.960 1.200 0.990" pos="3.040 0 1.386" rgba="0.5 0.5 0.5 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.450 0.158" quat="1 1 0 0" pos="-2.400 -1.062 0.450" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.450 0.158" quat="1 1 0 0" pos="-2.400 1.062 0.450" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.450 0.158" quat="1 1 0 0" pos="2.880 -1.062 0.450" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.450 0.158" quat="1 1 0 0" pos="2.880 1.062 0.450" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+    </body>
+    <body name="truck_large" pos="40 -8 0">
+      <geom type="box" size="3.885 1.250 1.672" pos="-1.365 0 2.128" rgba="0.5 0.5 0.5 1" contype="1" conaffinity="2" />
+      <geom type="box" size="1.260 1.250 1.140" pos="3.990 0 1.596" rgba="0.5 0.5 0.5 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.500 0.175" quat="1 1 0 0" pos="-3.150 -1.095 0.500" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.500 0.175" quat="1 1 0 0" pos="-3.150 1.095 0.500" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.500 0.175" quat="1 1 0 0" pos="3.780 -1.095 0.500" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.500 0.175" quat="1 1 0 0" pos="3.780 1.095 0.500" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+    </body>
+    <body name="semi_small" pos="0 -12 0">
+      <geom type="box" size="4.560 1.250 1.716" pos="-1.440 0 2.184" rgba="0.5 0.5 0.5 1" contype="1" conaffinity="2" />
+      <geom type="box" size="0.780 1.250 1.618" pos="4.260 0 2.086" rgba="0.5 0.5 0.5 1" contype="1" conaffinity="2" />
+      <geom type="box" size="0.480 1.250 0.741" pos="5.520 0 1.209" rgba="0.5 0.5 0.5 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.500 0.175" quat="1 1 0 0" pos="-4.800 -1.095 0.500" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.500 0.175" quat="1 1 0 0" pos="-4.800 1.095 0.500" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.500 0.175" quat="1 1 0 0" pos="5.040 -1.095 0.500" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.500 0.175" quat="1 1 0 0" pos="5.040 1.095 0.500" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+    </body>
+    <body name="semi_med" pos="18 -12 0">
+      <geom type="box" size="6.460 1.300 1.804" pos="-2.040 0 2.296" rgba="0.5 0.5 0.5 1" contype="1" conaffinity="2" />
+      <geom type="box" size="1.105 1.300 1.701" pos="6.035 0 2.193" rgba="0.5 0.5 0.5 1" contype="1" conaffinity="2" />
+      <geom type="box" size="0.680 1.300 0.779" pos="7.820 0 1.271" rgba="0.5 0.5 0.5 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.500 0.175" quat="1 1 0 0" pos="-6.800 -1.145 0.500" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.500 0.175" quat="1 1 0 0" pos="-6.800 1.145 0.500" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.500 0.175" quat="1 1 0 0" pos="7.140 -1.145 0.500" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.500 0.175" quat="1 1 0 0" pos="7.140 1.145 0.500" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+    </body>
+    <body name="semi_large" pos="40 -12 0">
+      <geom type="box" size="8.170 1.300 1.804" pos="-2.580 0 2.296" rgba="0.5 0.5 0.5 1" contype="1" conaffinity="2" />
+      <geom type="box" size="1.397 1.300 1.701" pos="7.632 0 2.193" rgba="0.5 0.5 0.5 1" contype="1" conaffinity="2" />
+      <geom type="box" size="0.860 1.300 0.779" pos="9.890 0 1.271" rgba="0.5 0.5 0.5 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.500 0.175" quat="1 1 0 0" pos="-8.600 -1.145 0.500" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.500 0.175" quat="1 1 0 0" pos="-8.600 1.145 0.500" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.500 0.175" quat="1 1 0 0" pos="9.030 -1.145 0.500" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.500 0.175" quat="1 1 0 0" pos="9.030 1.145 0.500" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+    </body>
+  </worldbody>
+</mujoco>

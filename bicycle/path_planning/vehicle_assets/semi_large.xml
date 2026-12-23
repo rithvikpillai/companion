@@ -1,0 +1,13 @@
+<mujoco model="semi_large">
+  <worldbody>
+    <body name="semi_large" pos="0 0 0">
+      <geom type="box" size="8.170 1.300 1.804" pos="-2.580 0 2.296" rgba="0.5 0.5 0.5 1" contype="1" conaffinity="2" />
+      <geom type="box" size="1.397 1.300 1.701" pos="7.632 0 2.193" rgba="0.5 0.5 0.5 1" contype="1" conaffinity="2" />
+      <geom type="box" size="0.860 1.300 0.779" pos="9.890 0 1.271" rgba="0.5 0.5 0.5 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.500 0.175" quat="1 1 0 0" pos="-8.600 -1.145 0.500" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.500 0.175" quat="1 1 0 0" pos="-8.600 1.145 0.500" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.500 0.175" quat="1 1 0 0" pos="9.030 -1.145 0.500" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.500 0.175" quat="1 1 0 0" pos="9.030 1.145 0.500" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+    </body>
+  </worldbody>
+</mujoco>

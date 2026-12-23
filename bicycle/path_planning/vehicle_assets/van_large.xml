@@ -1,0 +1,12 @@
+<mujoco model="van_large">
+  <worldbody>
+    <body name="van_large" pos="0 0 0">
+      <geom type="box" size="2.870 1.025 1.232" pos="-0.630 0 1.568" rgba="0.5 0.5 0.5 1" contype="1" conaffinity="2" />
+      <geom type="box" size="0.630 1.025 0.602" pos="2.870 0 0.938" rgba="0.5 0.5 0.5 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.360 0.126" quat="1 1 0 0" pos="-2.100 -0.919 0.360" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.360 0.126" quat="1 1 0 0" pos="-2.100 0.919 0.360" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.360 0.126" quat="1 1 0 0" pos="2.380 -0.919 0.360" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.360 0.126" quat="1 1 0 0" pos="2.380 0.919 0.360" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+    </body>
+  </worldbody>
+</mujoco>

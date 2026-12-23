@@ -2,14 +2,17 @@
 Classical cascade balances, policy adds residuals on top.
 
     python balance.py --iters 1500                 # train, saves drive.pt
-    python balance.py --play                       # drive, classical only: hold W throttle (release: slows to 0), S brake, A/D turn, Space push
+    python balance.py --play                       # drive, classical only: hold W throttle (release: slows to 0), S brake, A/D turn, Space push, H plots
     python balance.py --play --rl                  # same, plus drive.pt policy residuals
+    python balance.py --play --nyc                 # drive in New York traffic
+    python balance.py --play --nyc --mppi          # rides itself through New York traffic
 """
 import argparse
 import copy
 import ctypes
 import os
 import shutil
+import sys
 import time
 
 import mujoco as mj
@@ -18,18 +21,19 @@ import numpy as np
 import torch
 import torch.nn as nn
 from mujoco import rollout
+from PIL import Image, ImageDraw
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCENE = os.path.join(HERE, "..", "hardware", "scene.xml")
 R_WHEEL = 0.311                            # m, tire radius
 GYRO_TAU = 8.0                             # Nm, hoverboard hub (6.5", 36 V) direct drive, continuous
 SCOPE_Y = {                                # fixed plot y ranges
-    "x (m)": (-1, 1), "y (m)": (-1, 1), "tilt (deg)": (-5, 5),
+    "tilt (deg)": (-5, 5),
     "steer_pos (deg)": (-10, 10), "wheel_spd (rpm)": (-400, 400), "gyro_trq (N-m)": (-10, 10),
     "gyro_spd (rpm)": (-700, 700), "vx (mph)": (-30, 30), "yaw rate (deg/s)": (-10, 10),
-    "survival time (s)": (0, 20), "reward": (0, 1), "vloss": (0, 100),
 }
-CAM_DIST, CAM_AZ, CAM_EL = 2.7, -6, -7     # start view: m, deg from bike heading, deg (behind bike)
+MAP_R = 60.0                               # m, minimap: bike to top edge
+CAM_DIST, CAM_AZ, CAM_EL = 8.2, 4, -14    # start view: m, deg from bike heading, deg (behind bike)
 CAM_RIGHT, CAM_UP = 1.3, 0.4               # start view: look this far right of / above bike, m (bike sits left of plots)
 CAM_FOLLOW = 0.1                           # camera turns with bike: fraction of heading change per frame (~0.3 s, hides wobble)
 SCOPE_LEN = 100                            # viewer plot history, viewer frames (3 s)
@@ -46,9 +50,11 @@ FALL_ROLL = 0.5                            # rad, |roll| past this = fell
 
 INIT_ROLL, INIT_STEER, INIT_GYRO = 0.02, 0.2, 5.0    # reset noise: rad, rad, rad/s (gyro ~0 +- 48 rpm)
 KEY_V = {0x57: 1.0, 0x53: -1.0}            # W / S (--play, Windows keys): forward, brake then reverse
-A_THROTTLE, A_COAST, A_BRAKE = 12.0, 10.0, 20.0   # m/s^2: speed cmd toward held key, back to 0 on release, faster when key opposes motion
+A_THROTTLE, A_COAST, A_BRAKE = 3.0, 1.5, 5.0      # m/s^2: speed cmd toward held key, back to 0 on release, faster when key opposes motion
 KEY_W = {0x41: 0.35, 0x44: -0.35}          # hold A / D: turn left / right, rad/s yaw cmd (env limiter caps it); release: straight
-V_THROTTLE = 15 / 2.23694                  # m/s, full-throttle speed cmd, both directions (15 mph)
+V_THROTTLE, V_REVERSE = 25 / 2.23694, 15 / 2.23694   # m/s, full-throttle speed cmd: forward 25 mph, reverse 15 mph
+VIEW_RANGE = 100.0                         # m ahead of camera: farther shapes are not drawn (physics still sees them)
+V_LEAD = 15 / 2.23694                      # m/s, speed cmd at most this far above real speed: 0 -> 25 mph jump makes bike fall
 
 TRAIL_EVERY, TRAIL_LEN = 30, 200           # policy steps per trail point, points kept (60 s); drawing is slow: keep few
 
@@ -85,6 +91,7 @@ KI_STEER = 0.5                             # 1/s, steering roll integral: no ste
 TAU_LEAN = 0.7                             # s, normal lean-in lag: roll integral ignores it (no wind-up in turns)
 WC_YAW = 0.5                               # rad/s, yaw-rate loop bandwidth: yaw error -> lean (>=6x below steering roll loop)
 TAU_CF = 2.0                               # s, complementary filter: gyro short term, accel long term (accel noise ~1 deg)
+STEER_GAIN = (4, 8), (1, 8)                # steer servo stiffness multiplier at (4, 8) m/s: fast = tiny angles, tire forces push steer off
 TAU_RATE, TAU_STEER_CMD = 0.03, 0.05       # s, low-pass on roll rate and on steer command
 
 # Reference model: commands -> smooth references -> target closed-loop behavior
@@ -176,12 +183,11 @@ class VecEnv:
         self.cmd_t = np.zeros(n, dtype=int)        # next new command, policy step
         self.auto_cmd = True                       # False: someone else sets cmd (--play keys)
         self.trail = []                            # env 0 past positions (viewer)
+        self.route = self.stops = np.zeros((0, 2))   # planned route, stops: set by pilot (minimap)
         self.pushes = False                        # push on / off
         self.push_t = np.zeros(n, dtype=int)       # next push start, policy step
         self.push_f = np.zeros((n, 3))             # current push force (world)
         self.last_ctrl = np.zeros((n, m.nu))       # motor commands sent last step (viewer)
-        self.reward = np.zeros(n)                  # last step reward (viewer)
-        self.vloss = 0.0                           # last PPO value loss, set by main (viewer)
         self.cache = {}                            # per-state results (rotation): cleared when S changes
 
     def place(self, roll, steer):
@@ -336,7 +342,8 @@ class VecEnv:
         dt = DECIMATION * self.m.opt.timestep
         self.steer_f += dt / (TAU_STEER_CMD + dt) * (steer + RES_STEER * self.applied[:, 2] - self.steer_f)
         target = self.steer_f
-        ctrl[:, 0, self.steer] = q + np.angle(np.exp(1j * (target - q)))
+        e_s = np.angle(np.exp(1j * (target - q)))
+        ctrl[:, 0, self.steer] = q + np.interp(self.errors(qpos, qvel)[4], *STEER_GAIN) * e_s
         self.last_ctrl = ctrl[:, 0, :self.m.nu].copy()
         if self.pushes:
             for i in np.flatnonzero(self.t == self.push_t):     # new push: sideways in base frame
@@ -395,10 +402,43 @@ class VecEnv:
         )
         reward = np.exp(-cost)
         self.err = np.abs(np.stack([e_v, e_w, e_roll + self.roll_ref], axis=1))   # stats: m/s, rad/s, rad
-        self.reward = reward
         self.prev = a
         fell = np.abs(e_roll + self.roll_ref) > FALL_ROLL
         return reward, fell, self.t >= EP_STEPS
+
+    def minimap(self, w, h):
+        """(h, w, 3) map image: bike in center, heading up. Streets gray, route red (dots: stops), ridden blue."""
+        if getattr(self, "roads", None) is None:       # (end points, width) from scene boxes named road_*
+            m, d = self.m, self.view_d
+            self.roads = [(d.geom_xpos[g, :2] + np.array([[-1], [1]]) * m.geom_size[g, 0] * d.geom_xmat[g, [0, 3]], 2 * m.geom_size[g, 1])
+                          for g in range(m.ngeom) if m.geom(g).name.startswith("road_")]
+        px = h / MAP_R                                 # pixels per m at 2x size (shrunk at end: smooth lines)
+        s, c = np.sin(self.cam_yaw), np.cos(self.cam_yaw)
+        rot = np.array([[s, -c], [-c, -s]])            # world -> right, down on image
+        to_px = lambda p: [tuple(q) for q in (p - self.S[0, 1:3]) @ rot * px + [w, h]]
+        img = Image.new("RGB", (2 * w, 2 * h), (25, 30, 25))
+        draw = ImageDraw.Draw(img)
+        for ends, width in self.roads:
+            draw.line(to_px(ends), (95, 95, 100), int(width * px))
+        if len(self.route) > 4:
+            draw.line(to_px(self.route[:1200:4]), (255, 60, 60), 5)
+        for x, y in to_px(self.stops):
+            draw.ellipse((x - 9, y - 9, x + 9, y + 9), (255, 60, 60))
+        if len(self.trail) > 1:
+            draw.line(to_px(np.array(self.trail)[:, :2]), (80, 180, 255), 5)
+        draw.polygon([(w, h - 16), (w - 10, h + 12), (w + 10, h + 12)], (255, 255, 255))   # bike
+        return np.asarray(img.resize((w, h), Image.BILINEAR))
+
+    def cull(self, cam):
+        """Draw only shapes in front of camera, up to VIEW_RANGE. Others go to group 5, which viewer hides."""
+        m = self.m
+        if getattr(self, "groups", None) is None:
+            self.groups = m.geom_group.copy()
+        az, el = np.radians([cam.azimuth, cam.elevation])
+        ahead = np.array([np.cos(el) * np.cos(az), np.cos(el) * np.sin(az), np.sin(el)])
+        depth = (self.view_d.geom_xpos - cam.lookat) @ ahead + cam.distance
+        seen = (depth > -m.geom_rbound) & (depth < VIEW_RANGE + m.geom_rbound) | (m.geom_rbound == 0)   # 0: floor plane
+        m.geom_group[:] = np.where(seen, self.groups, 5)
 
     def show(self, viewer):
         qpos = self.S[0, 1:1 + self.m.nq]
@@ -425,13 +465,13 @@ class VecEnv:
                 off[:2] = [np.cos(da) * off[0] - np.sin(da) * off[1], np.sin(da) * off[0] + np.cos(da) * off[1]]
                 viewer.cam.lookat[:] = pos + off
             self.cam_pos, self.cam_az = pos, az
+            self.cull(viewer.cam)
+            viewer.opt.flags[mj.mjtVisFlag.mjVIS_CONVEXHULL] = 0   # H is also a viewer toggle
         qvel, c = self.S[0, 1 + self.m.nq:], self.last_ctrl[0]
         wrap = lambda a: np.degrees(np.angle(np.exp(1j * a)))   # rad -> deg, +-180
         vx = np.cos(yaw) * qvel[0] + np.sin(yaw) * qvel[1]
         yaw_rate = np.degrees(R[2] @ qvel[3:6])
         plots = [   # (title, [(line, value)]): measured vs commanded, like a scope
-            ("x (m)", [("x", qpos[0])]),
-            ("y (m)", [("y", qpos[1])]),
             ("tilt (deg)", [("tilt", tilt)]),
             ("steer_pos (deg)", [("pos", wrap(qpos[self.q_steer])), ("ctrl", wrap(c[self.steer]))]),
             ("wheel_spd (rpm)", [("spd", qvel[self.v_rear] * RPM), ("ctrl", c[self.rear] * RPM)]),
@@ -439,13 +479,9 @@ class VecEnv:
             ("gyro_spd (rpm)", [("spd", qvel[self.v_gyro] * RPM)]),
             ("vx (mph)", [("vx", vx * MPH), ("cmd", self.cmd[0, 0] * MPH)]),
             ("yaw rate (deg/s)", [("rate", yaw_rate), ("cmd", np.degrees(self.cmd[0, 1]))]),
-            ("survival time (s)", [("t", self.t[0] * DECIMATION * self.m.opt.timestep)]),   # algorithm row
-            ("reward", [("r", self.reward[0])]),
-            ("vloss", [("v", self.vloss)]),
         ]
         if getattr(self, "figs", None) is None:
             self.hist = np.zeros((len(plots), 2, SCOPE_LEN))
-            self.alg = []                                # algorithm row: full history since viewer start
             self.figs = []
             for title, lines in plots:
                 f = mj.MjvFigure()
@@ -463,37 +499,38 @@ class VecEnv:
                 f.linepnt[2] = 2
                 self.figs.append(f)
         self.hist = np.roll(self.hist, -1, axis=2)
+        for k, (_, lines) in enumerate(plots):
+            self.hist[k, :len(lines), -1] = [v for _, v in lines]
         dt = VIEW_EVERY * DECIMATION * self.m.opt.timestep
         t = np.linspace(-SCOPE_LEN, 0, SCOPE_LEN) * dt
-        n_alg = 3                                        # last row: x from 0, growing
-        self.alg_t = getattr(self, "alg_t", -dt) + dt    # time since viewer start
-        self.alg.append([self.alg_t] + [l[0][1] for _, l in plots[-n_alg:]])
-        if len(self.alg) > 1000:                         # keep <= 1000 points: drop every other
-            self.alg = self.alg[::2]
-        A = np.array(self.alg)
         vp = viewer.viewport
-        if vp is not None:
-            w, h = vp.width // 6, vp.height // 4             # 3 x 4 grid, right half (bike stays visible left)
+        if not getattr(self, "plots_on", False):             # H: show / hide minimap and plots
+            if getattr(self, "plots_drawn", False):          # clear once: each call waits for window to draw
+                viewer.clear_figures()
+                viewer.clear_images()
+                self.plots_drawn = False
+        elif vp is not None:
+            w, h = vp.width // 6, vp.height // 4             # 4 rows x 2 columns, right third (bike stays visible left)
             panes = []
+            viewer.set_images((mj.MjrRect(vp.left + vp.width - 2 * w, vp.bottom + vp.height - h, w, h), self.minimap(w, h)))
             for k, (f, (_, lines)) in enumerate(zip(self.figs, plots)):
                 for i, (name, v) in enumerate(lines):
                     f.linename[i] = f"{name} {f4(v)}"                # live value in legend, under title
-                    if k >= len(plots) - n_alg:                      # growing history
-                        j = k - (len(plots) - n_alg) + 1
-                        f.linedata[i, 0:2 * len(A):2] = A[:, 0]
-                        f.linedata[i, 1:2 * len(A):2] = A[:, j]
-                        f.linepnt[i] = len(A)
-                        f.range[0] = [0, max(A[-1, 0], 1.0)]
-                        f.linedata[2, :4] = [0, 0, f.range[0][1], 0]
-                        continue
-                    self.hist[k, i, -1] = v
                     f.linedata[i, 0:2 * SCOPE_LEN:2] = t
                     f.linedata[i, 1:2 * SCOPE_LEN:2] = self.hist[k, i]
                     f.linepnt[i] = SCOPE_LEN
-                col, row = k % 3, k // 3
-                rect = mj.MjrRect(vp.left + vp.width - (3 - col) * w, vp.bottom + vp.height - (row + 1) * h, w, h)
+                col, row = (k + 1) % 2, (k + 1) // 2         # top left slot: minimap
+                rect = mj.MjrRect(vp.left + vp.width - (2 - col) * w, vp.bottom + vp.height - (row + 1) * h, w, h)
                 panes.append((rect, f))
             viewer.set_figures(panes)
+            self.plots_drawn = True
+        sim, now = self.S[0, 0], time.perf_counter()
+        if not getattr(self, "clock", None) or sim < self.clock[-1][0]:   # first frame or new ride: clocks restart
+            self.real0, self.clock = now - sim, []
+        self.clock = (self.clock + [(sim, now)])[-34:]   # last ~1 s of frames: live speed
+        (s0, r0), real = self.clock[0], now - self.real0
+        text = f"sim  {sim:.1f} s\nreal {real:.1f} s\nspeed x{(sim - s0) / max(now - r0, 1e-6):.2f}"
+        viewer.set_texts((mj.mjtFontScale.mjFONTSCALE_150, mj.mjtGridPos.mjGRID_TOPLEFT, text, ""))
         viewer.sync()
 
 
@@ -615,9 +652,15 @@ def load(path, agent, norm):
     norm.mean, norm.var, norm.n = ck["mean"], ck["var"], ck["n"]
 
 
-def open_viewer(env, **kw):
-    """Passive viewer: side menus closed."""
-    return mujoco.viewer.launch_passive(env.m, env.view_d, show_left_ui=False, show_right_ui=False, **kw)
+def open_viewer(env, key_callback=None):
+    """Passive viewer: side menus closed. H: show / hide minimap and plots."""
+    def on_key(k):
+        if k == ord("H"):
+            env.plots_on = not getattr(env, "plots_on", False)
+        elif key_callback:
+            key_callback(k)
+
+    return mujoco.viewer.launch_passive(env.m, env.view_d, show_left_ui=False, show_right_ui=False, key_callback=on_key)
 
 
 def draw_trail(scn, trail, rgba=(0.1, 0.5, 1, 1)):
@@ -629,9 +672,9 @@ def draw_trail(scn, trail, rgba=(0.1, 0.5, 1, 1)):
         scn.ngeom += 1
 
 
-def play(ckpt, rl=False, scene=SCENE, pilot=None):
+def play(ckpt, rl=False, scene=SCENE, pilot=None, world=None):
     """Drive one bike, real time: classical only, or + policy residuals (mean action). W forward, S brake/reverse, A/D turn, Space push.
-    pilot(env) -> (v, yaw rate) at 10 Hz replaces keys."""
+    pilot(env) -> (v, yaw rate) at 10 Hz replaces keys. world.step(env): moves traffic."""
     agent, norm = Agent(), Norm()
     if rl:
         load(ckpt, agent, norm)
@@ -639,7 +682,7 @@ def play(ckpt, rl=False, scene=SCENE, pilot=None):
     env.pushes = True
     env.auto_cmd = False                   # keys set cmd
     env.reset(0)
-    push = [False]
+    push, vx = [False], 0.0
 
     def on_key(k):
         if k == 32:                        # space: push
@@ -659,7 +702,8 @@ def play(ckpt, rl=False, scene=SCENE, pilot=None):
                 down = lambda keys: sum(r for k, r in keys.items() if ctypes.windll.user32.GetAsyncKeyState(k) & 0x8000)
                 v, v_key = env.cmd[0, 0], down(KEY_V)
                 dv = (A_COAST if not v_key else A_BRAKE if v * v_key < 0 else A_THROTTLE) * dt
-                env.cmd[0] = [v + np.clip(v_key * V_THROTTLE - v, -dv, dv), down(KEY_W)]
+                v += np.clip(v_key * (V_THROTTLE if v_key > 0 else V_REVERSE) - v, -dv, dv)
+                env.cmd[0] = [min(v, max(vx, 0) + V_LEAD), down(KEY_W)]
             if push[0]:
                 env.push_t[0] = env.t[0]
             elif not env.push_f[0].any():
@@ -667,6 +711,8 @@ def play(ckpt, rl=False, scene=SCENE, pilot=None):
             push[0] = False
             with torch.no_grad():
                 a = agent.pi(norm(env.obs(), update=False)).numpy() if rl else np.zeros((1, ACT_DIM))
+            if world:
+                world.step(env)
             _, fell, _ = env.step(a)
             qpos, qvel = env.qpos_qvel()
             R = quat_to_mat(qpos[:, 3:7])[0]
@@ -679,7 +725,7 @@ def play(ckpt, rl=False, scene=SCENE, pilot=None):
                         f" roll{roll:+5.1f} steer{np.degrees(qpos[0, env.q_steer]):+5.0f}"
                         f" gyro{qvel[0, env.v_gyro]:+6.0f} t{env.t[0]}")
                 print("\r" + line[:shutil.get_terminal_size().columns - 1], end="", flush=True)
-            if fell[0] or (env.t[0] >= PLAY_STEPS and not pilot):
+            if fell[0] or (env.t[0] >= PLAY_STEPS and not pilot and not world):
                 env.reset(0)
             if env.t[0] % VIEW_EVERY == 0:
                 with viewer.lock():   # W/S/A/D are also viewer toggles: hold them at default
@@ -706,11 +752,21 @@ def main():
     p.add_argument("--view_train", action="store_true")
     p.add_argument("--play", action="store_true")
     p.add_argument("--rl", action="store_true", help="--play with policy residuals on top of classical")
+    p.add_argument("--nyc", action="store_true", help="--play in New York traffic")
+    p.add_argument("--mppi", action="store_true", help="--nyc: MPPI rides instead of keys")
     p.add_argument("--load", help="checkpoint to resume / play (default drive.pt)")
     args = p.parse_args()
 
     path = os.path.join(HERE, "drive.pt")
     torch.set_num_threads(1)   # tiny batches: extra torch threads only cost time
+    if args.nyc:
+        sys.path.insert(0, os.path.join(HERE, "..", "path_planning"))
+        import nyc
+        world, pilot = nyc.World(), None
+        if args.mppi:
+            import nyc_pilot
+            pilot = nyc_pilot.Pilot(world)
+        return play(args.load or path, args.rl, nyc.build(), pilot, world)
     if args.play:
         return play(args.load or path, args.rl)
     torch.manual_seed(0)
@@ -748,7 +804,6 @@ def main():
             t1 = time.time()
             torch.set_num_threads(UPDATE_THREADS)   # big minibatches: threads help here
             v_loss = ppo_update(agent, opt, batch)
-            env.vloss = v_loss
             torch.set_num_threads(1)
             if it % SAVE_EVERY == 0:
                 save()

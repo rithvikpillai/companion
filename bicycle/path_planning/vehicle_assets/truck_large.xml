@@ -1,0 +1,12 @@
+<mujoco model="truck_large">
+  <worldbody>
+    <body name="truck_large" pos="0 0 0">
+      <geom type="box" size="3.885 1.250 1.672" pos="-1.365 0 2.128" rgba="0.5 0.5 0.5 1" contype="1" conaffinity="2" />
+      <geom type="box" size="1.260 1.250 1.140" pos="3.990 0 1.596" rgba="0.5 0.5 0.5 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.500 0.175" quat="1 1 0 0" pos="-3.150 -1.095 0.500" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.500 0.175" quat="1 1 0 0" pos="-3.150 1.095 0.500" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.500 0.175" quat="1 1 0 0" pos="3.780 -1.095 0.500" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+      <geom type="cylinder" size="0.500 0.175" quat="1 1 0 0" pos="3.780 1.095 0.500" rgba="0.1 0.1 0.1 1" contype="1" conaffinity="2" />
+    </body>
+  </worldbody>
+</mujoco>
