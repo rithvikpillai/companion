@@ -6,6 +6,7 @@ Classical cascade balances, policy adds residuals on top.
     python balance.py --play --rl                  # same, plus drive.pt policy residuals
     python balance.py --play --nyc                 # drive in New York traffic
     python balance.py --play --nyc --mppi          # rides itself through New York traffic
+    python balance.py --planner                    # window first: control (keys, MPPI, race), test type (track, fake nyc, navigation), options
 """
 import argparse
 import copy
@@ -674,7 +675,7 @@ def draw_trail(scn, trail, rgba=(0.1, 0.5, 1, 1)):
 
 def play(ckpt, rl=False, scene=SCENE, pilot=None, world=None):
     """Drive one bike, real time: classical only, or + policy residuals (mean action). W forward, S brake/reverse, A/D turn, Space push.
-    pilot(env) -> (v, yaw rate) at 10 Hz replaces keys. world.step(env): moves traffic."""
+    pilot(env) -> (v, yaw rate) at 10 Hz replaces keys (pilot.manual True: keys, W up to pilot.v_max). world.step(env): moves traffic."""
     agent, norm = Agent(), Norm()
     if rl:
         load(ckpt, agent, norm)
@@ -695,14 +696,14 @@ def play(ckpt, rl=False, scene=SCENE, pilot=None, world=None):
         while viewer.is_running():
             if env.view_d.time < env.S[0, 0] - VIEW_EVERY * dt:   # viewer Reset button zeroed its time
                 env.reset(0)
-            if pilot:
+            if pilot and not getattr(pilot, "manual", False):
                 if env.t[0] % 10 == 0:
                     env.cmd[0] = pilot(env)
             else:
                 down = lambda keys: sum(r for k, r in keys.items() if ctypes.windll.user32.GetAsyncKeyState(k) & 0x8000)
                 v, v_key = env.cmd[0, 0], down(KEY_V)
                 dv = (A_COAST if not v_key else A_BRAKE if v * v_key < 0 else A_THROTTLE) * dt
-                v += np.clip(v_key * (V_THROTTLE if v_key > 0 else V_REVERSE) - v, -dv, dv)
+                v += np.clip(v_key * (getattr(pilot, "v_max", V_THROTTLE) if v_key > 0 else V_REVERSE) - v, -dv, dv)
                 env.cmd[0] = [min(v, max(vx, 0) + V_LEAD), down(KEY_W)]
             if push[0]:
                 env.push_t[0] = env.t[0]
@@ -754,19 +755,23 @@ def main():
     p.add_argument("--rl", action="store_true", help="--play with policy residuals on top of classical")
     p.add_argument("--nyc", action="store_true", help="--play in New York traffic")
     p.add_argument("--mppi", action="store_true", help="--nyc: MPPI rides instead of keys")
+    p.add_argument("--planner", action="store_true", help="pick test type and options in a window, then ride")
     p.add_argument("--load", help="checkpoint to resume / play (default drive.pt)")
     args = p.parse_args()
 
     path = os.path.join(HERE, "drive.pt")
     torch.set_num_threads(1)   # tiny batches: extra torch threads only cost time
-    if args.nyc:
+    if args.nyc or args.planner:
         sys.path.insert(0, os.path.join(HERE, "..", "path_planning"))
         import nyc
         world, pilot = nyc.World(), None
-        if args.mppi:
+        if args.planner:
+            import trip
+            pilot = world = trip.Trip()
+        elif args.mppi:
             import nyc_pilot
             pilot = nyc_pilot.Pilot(world)
-        return play(args.load or path, args.rl, nyc.build(), pilot, world)
+        return play(args.load or path, args.rl, nyc.build(track=args.planner), pilot, world)
     if args.play:
         return play(args.load or path, args.rl)
     torch.manual_seed(0)

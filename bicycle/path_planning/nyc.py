@@ -27,9 +27,11 @@ CURB, CROSS = 0.15, 7.0                    # m: curb height, crosswalk center fr
 FLAT, RAMP = 5.0, 4.0                      # m: corners at road level this far past cross street, then ramp up to sidewalk
 LOOP, LOOP_Y = 6, 600.0                    # blocks jumped back, m where it happens
 START = (3.3, 25.0)                        # bike: on lane line, like the video
+TRACK = (0.0, -700.0)                      # oval of balance.py --play, far from city: bike laps it behind menu (trip.py)
+GOAL = None                                # m, y where ride ends (trip.py sets it). None: endless avenue
 
-GREEN, YELLOW, CYCLE = 22.0, 3.0, 47.0     # s, avenue light; rest is red (cross street goes)
-WAVE = 9.0                                 # s, light delay per block: green wave
+GREEN, YELLOW, CYCLE = 18.0, 3.0, 47.0     # s, avenue light; rest is red (cross street goes)
+DELAYS = (0, 28, 9, 37, 18, 33)            # s, light delay per street, repeats every LOOP blocks. Scrambled: no green wave
 N_CARS, N_SCOOT, N_CROSS, N_WALK, N_PED = 60, 12, 48, 24, 24   # avenue, scooters, cross street, sidewalk, crosswalk
 ST_LANES = (-2.2, 2.2)                     # m, cross street lane centers, both same direction
 NEW_SPEED = 6.0                            # s, average time until driver picks another speed
@@ -133,13 +135,15 @@ def build_lights(wb):
 
 
 def movers():
-    """[(group, kind)] of all moving bodies, body name mv_<i>. Same order in scene and World."""
-    return ([("ave", MIX[i % len(MIX)]) for i in range(N_CARS)] + [("ave", "scooter")] * N_SCOOT +
-            [("street", MIX_ST[i % len(MIX_ST)]) for i in range(N_CROSS)] + [("walk", "person")] * N_WALK + [("ped", "person")] * N_PED)
+    """[(group, kind, body name)] of all moving bodies. Scene may hold more than World uses: names count up per type."""
+    ave, st = [MIX[i % len(MIX)] for i in range(N_CARS)], [MIX_ST[i % len(MIX_ST)] for i in range(N_CROSS)]
+    return [(group, kind, f"mv_{tag}_{i}") for group, tag, kinds in (
+        ("ave", "car", ave), ("ave", "scooter", ["scooter"] * N_SCOOT), ("street", "street", st),
+        ("walk", "walk", ["person"] * N_WALK), ("ped", "ped", ["person"] * N_PED)) for i, kind in enumerate(kinds)]
 
 
-def build():
-    """Bike + avenue + traffic -> nyc.xml."""
+def build(track=False):
+    """Bike + avenue + traffic -> nyc.xml. track: add oval, bike starts there."""
     tree = ET.parse(BIKE)
     root = tree.getroot()
     root.set("model", "nyc")
@@ -147,16 +151,21 @@ def build():
     ET.SubElement(root.find("visual"), "map", zfar="1000")
     wb = root.find("worldbody")
     for el in list(wb):
-        if el.get("name") in ("track", "floor") or el.tag == "light":
+        if track and el.get("name") == "track":
+            el.set("pos", f"{TRACK[0]} {TRACK[1]} 0")
+        elif el.get("name") in ("track", "floor") or el.tag == "light":
             wb.remove(el)
     ET.SubElement(wb, "light", pos="0 0 300", dir="0.4 0.5 -1", directional="true", diffuse="0.5 0.5 0.5", castshadow="false")
     build_street(wb)
     build_lights(wb)
-    for i, (group, kind) in enumerate(movers()):
-        mover(wb, kind, name=f"mv_{i}", mocap="true", pos=f"{30 + 3 * i} -400 0")
+    for i, (_, kind, name) in enumerate(movers()):
+        mover(wb, kind, name=name, mocap="true", pos=f"{30 + 3 * i} -400 0")
     bike = wb.find("body[@name='base_link']")
-    bike.set("pos", f"{START[0]} {START[1]} 0.25")
-    bike.set("euler", "0 0 1.5708")
+    x, y = TRACK if track else START
+    bike.set("pos", f"{x} {y} 0.25")
+    bike.set("euler", "0 0 0" if track else "0 0 1.5708")
+    if track:                              # ground under oval: only drawn, city floor plane is endless for physics
+        ET.SubElement(wb, "geom", type="plane", pos=f"{x} {y + 8} 0", size="40 40 0.1", rgba="0.25 0.28 0.30 1", contype="0", conaffinity="0")
     ET.indent(tree)
     tree.write(OUT)
     return OUT
@@ -169,16 +178,17 @@ class World:
 
     def __init__(self):
         self.rng, self.bodies = np.random.default_rng(), None
+        self.others = []                   # envs of more bikes: traffic brakes for them too (trip.py)
 
     def reset(self, env):
         """Spread everyone around the bike's start."""
         m, r = env.m, self.rng
         if self.bodies is None:
             mv = movers()
-            self.bodies = np.array([m.body(f"mv_{i}").id for i in range(len(mv))])
+            self.bodies = np.array([m.body(name).id for _, _, name in mv])
             self.mocap = m.body_mocapid[self.bodies]
-            self.group = {g: np.array([i for i, (h, _) in enumerate(mv) if h == g]) for g in ("ave", "street", "walk", "ped")}
-            self.half, self.wide = np.array([half_size(kind) for _, kind in mv]).T
+            self.group = {g: np.array([i for i, (h, _, _) in enumerate(mv) if h == g]) for g in ("ave", "street", "walk", "ped")}
+            self.half, self.wide = np.array([half_size(kind) for _, kind, _ in mv]).T
             self.lamps = [(g, k, c, m.geom(f"lamp_{g}_{k}_{c}").id) for g in ("ave", "st") for k in range(N) for c in range(3)]
         n = len(self.bodies)
         self.time = r.uniform(0, CYCLE)
@@ -203,25 +213,27 @@ class World:
         self.wob, self.wob_s = np.zeros(len(a)), np.zeros(N_CROSS)
         # Cross streets: vehicles shared over 4 streets near bike, 2 lanes each
         i, per = np.arange(N_CROSS), N_CROSS // 4
-        self.k_s, self.lane_s, self.v_s = i // per, i % 2, np.zeros(N_CROSS)
+        k0 = int(START[1] // BLOCK)                            # street behind bike
+        self.k_s, self.lane_s, self.v_s = i // per + min(k0, N - 4), i % 2, np.zeros(N_CROSS)
         self.s_s, self.want_s = -20.0 - 10 * (i % per // 2), r.uniform(5, 10, N_CROSS)
         self.sit_s = r.uniform(-0.4, 0.4, N_CROSS)             # m off lane center
         # Sidewalk people
         self.dir_w = r.choice([-1, 1], N_WALK)
         self.pos[w, 0] = r.choice([-1, 1], N_WALK) * (AVE + r.uniform(1.8, WALK - 0.5, N_WALK))
         self.pos[w, 1], self.v_w = by + r.uniform(-50, 120, N_WALK), r.uniform(1.0, 1.6, N_WALK)
-        # Crosswalk people: 8 at each of 3 streets
-        self.k_p, self.side = np.arange(N_PED) // 8, r.choice([-1, 1], N_PED)
+        # Crosswalk people: shared over 3 streets
+        self.k_p, self.side = np.arange(N_PED) * 3 // N_PED + min(k0, N - 3), r.choice([-1, 1], N_PED)
         self.x_p, self.off_p = self.side * (AVE + 0.7), r.choice([-1, 1], N_PED) * CROSS + r.uniform(-1.2, 1.2, N_PED)
         self.v_p, self.go = r.uniform(1.3, 1.7, N_PED), np.zeros(N_PED, bool)
 
     def phase(self):
         """s since avenue turned green, per street."""
-        return (self.time - WAVE * np.arange(N)) % CYCLE
+        return (self.time - np.resize(DELAYS, N)) % CYCLE
 
     def think(self, env, dt=0.1):
         """Speeds: follow car ahead, stop at red, don't run over bike."""
-        bx, by = env.S[0, 1:3]
+        bx, by = env.S[0, 1:3]                                 # traffic window follows this bike
+        bikes = [e.S[0, 1:3] for e in (env, *self.others)]
         ph = self.phase()
         red_start, st_end = GREEN + YELLOW, CYCLE - 2.0
         # ---- avenue
@@ -245,9 +257,10 @@ class World:
             i = np.flatnonzero((self.lane == lane) | (self.old == lane))
             i = i[np.argsort(y[i])]
             gap[i[:-1]] = np.minimum(gap[i[:-1]], y[i[1:]] - L[i[1:]] - y[i[:-1]] - L[i[:-1]])
-        self.change_lanes(x, y, gap, bx, by, dt)
-        bike = (abs(x - bx) < self.wide[a] + 0.6) & (y + L < by)     # behind bike, no room to pass
-        gap = np.where(bike, np.minimum(gap, by - 1.0 - y - L), gap)
+        self.change_lanes(x, y, gap, bikes, dt)
+        for px, py in bikes:
+            behind = (abs(x - px) < self.wide[a] + 0.6) & (y + L < py)   # behind bike, no room to pass
+            gap = np.where(behind, np.minimum(gap, py - 1.0 - y - L), gap)
         front, line = y + L, STREETS - CROSS - 3.0
         k = np.searchsorted(line, front - 0.5)                 # next stop line
         ok = k < N
@@ -275,8 +288,9 @@ class World:
         green = (ph[self.k_s] > red_start + 2) & (ph[self.k_s] < st_end - YELLOW)
         gap = np.where(~green & (dist > -0.5), np.minimum(gap, dist + 1.5), gap)
         y = STREETS[self.k_s] + np.take(ST_LANES, self.lane_s) + self.sit_s
-        to_bike = d * bx - 1.0 - self.s_s - L                  # bike in its way
-        gap = np.where((abs(by - y) < 2.5) & (to_bike > -1), np.minimum(gap, to_bike), gap)
+        for px, py in bikes:
+            to_bike = d * px - 1.0 - self.s_s - L              # bike in its way
+            gap = np.where((abs(py - y) < 2.5) & (to_bike > -1), np.minimum(gap, to_bike), gap)
         self.wob_s = self.wobble(self.wob_s, dt)
         self.want_s = np.where(self.rng.random(len(s)) < dt / NEW_SPEED, self.rng.uniform(5, 10, len(s)), self.want_s)
         self.v_s = self.drive(self.v_s, self.want_s * (1 + self.wob_s), gap, dt)
@@ -320,7 +334,7 @@ class World:
         off = self.sit * np.where(outer > 6, 0.1, SIT * (1.65 - self.wide[a]))
         return np.where(outer > 6, side * abs(off), np.where(outer > 4, -side * abs(off), off))
 
-    def change_lanes(self, x, y, gap, bx, by, dt):
+    def change_lanes(self, x, y, gap, bikes, dt):
         """Random drivers move one lane over if there is room. Stuck ones try more often."""
         v, L, wide = self.v, self.half[:len(y)], self.wide[:len(y)]
         tries = self.rng.random(len(y)) < dt / np.where(gap < 8, CHANGE_STUCK, CHANGE)
@@ -332,7 +346,7 @@ class World:
             closing = np.where(y[o] < y[j], v[o] - v[j], v[j] - v[o])
             room = abs(y[o] - y[j]) - L[o] - L[j] > 3 + 1.5 * np.maximum(closing, 0)
             lo, hi = sorted((x[j], LANES[k]))
-            bike = abs(by - y[j]) < L[j] + 6 and lo - wide[j] - 0.6 < bx < hi + wide[j] + 0.6   # bike beside it: don't
+            bike = any(abs(py - y[j]) < L[j] + 6 and lo - wide[j] - 0.6 < px < hi + wide[j] + 0.6 for px, py in bikes)   # bike beside it: don't
             if room.all() and not bike:
                 self.lane[j] = LANES[k]
 
@@ -345,11 +359,11 @@ class World:
     def jump_back(self, env):
         """Move bike and traffic LOOP blocks south. Lights keep their phase."""
         d = LOOP * BLOCK
-        env.S[0, 2] -= d
+        for e in (env, *self.others):
+            e.S[0, 2] -= d
         env.trail = [p - [0, d, 0] for p in env.trail]
         self.pos[:, 1] -= d
         self.k_s, self.k_p = self.k_s - LOOP, self.k_p - LOOP
-        self.time -= LOOP * WAVE
 
     def step(self, env):
         dt = 0.01
@@ -357,7 +371,7 @@ class World:
             self.reset(env)
         if env.t[0] % 10 == 0:
             self.think(env)
-        if env.t[0] % 10 == 9 and env.S[0, 2] > LOOP_Y:
+        if GOAL is None and env.t[0] % 10 == 9 and env.S[0, 2] > LOOP_Y:
             self.jump_back(env)
         self.time += dt
         self.pos[:, :2] += self.vel * dt

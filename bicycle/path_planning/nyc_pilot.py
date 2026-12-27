@@ -17,6 +17,7 @@ MARGIN, HEADWAY = 0.25, 1.0                # m wanted gap, s wanted behind vehic
 ACCEL, BRAKE, TAU_V = 2.0, 3.5, 0.5        # m/s^2 speed command limits, s bike speed lag
 K, SIGMA = 300, (0.5, 0.08)                # samples around chosen slide, noise (m/s, rad/s)
 LAM = 5.0                                  # temperature: low = copy best sample
+A_STOP = 1.0                               # m/s^2, gentle braking to goal
 AHEAD, BEHIND = 45.0, 25.0                 # m, traffic MPPI looks at
 YIELD = 0.6                                # m: vehicle behind, overlapping bike by this much sideways, waits (same in nyc.World)
 C_GO, C_SIDE, C_TURN = 1.0, 0.3, 0.5       # cost per step: (missing speed)^2, (sideways speed)^2, (yaw rate)^2
@@ -38,7 +39,7 @@ class TrafficMPPI(planner.MPPI):
 
     def __init__(self, world):
         self.world = world
-        y = np.arange(nyc.START[1], nyc.Y1, DS)
+        y = np.arange(nyc.START[1], nyc.GOAL or nyc.Y1, DS)
         self.path, self.i = np.c_[np.zeros(len(y)), y], 0       # red line: avenue center, only drawn
         self.U = np.zeros((T, 2))
         self.sent, self.w = np.zeros(DELAY), 0.0
@@ -108,6 +109,8 @@ class TrafficMPPI(planner.MPPI):
         boxes, v = self.boxes(state), max(state[3], 0)
         lo = np.maximum(v - BRAKE * (TAU_V + TIMES), 0)         # hardest brake
         hi = np.minimum(v + ACCEL * (1 + TIMES), V_MAX)         # strongest throttle
+        if nyc.GOAL:                                           # slow down to stand at goal
+            hi = np.minimum(hi, np.sqrt(2 * A_STOP * np.maximum(nyc.GOAL - state[1] - v * TIMES, 0)))
 
         def limit(u):
             u[..., 0] = np.clip(u[..., 0], lo, hi)
@@ -154,8 +157,15 @@ class Pilot(planner.Pilot):
         yaw = np.arctan2(R[1, 0], R[0, 0])
         self.env, self.ahead = env, np.array([np.cos(yaw), np.sin(yaw)])
         if env.t[0] == 0:                                      # new ride: traffic is placed right after this call
-            self.mppi = TrafficMPPI(self.world)
+            self.mppi, self.arrived = TrafficMPPI(self.world), False
+            if nyc.GOAL:
+                env.stops = np.array([[0, nyc.GOAL]])          # dot on minimap
             return np.zeros(2)
         cmd = self.mppi.plan(np.array([*qpos[:2], yaw, self.ahead @ qvel[:2], R[2] @ qvel[3:6]]))
+        if nyc.GOAL and not self.arrived and nyc.GOAL - qpos[1] < 1.0:
+            self.arrived = True
+            print(f"\nMPPI arrived in {env.S[0, 0]:.0f} s")
+        if self.arrived:                                       # stand, no plan
+            self.mppi.xy, cmd = self.mppi.xy[:0], np.zeros(2)
         env.route = self.mppi.path[self.mppi.i:]               # what is left (minimap)
         return cmd

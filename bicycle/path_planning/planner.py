@@ -39,6 +39,7 @@ CAR_R, BIKE_R, MARGIN = 1.2, 0.2, 0.7      # m: car = 3 circles, bike half width
 C_HIT, C_OFF, C_TURN = 1e4, 100.0, 0.5     # cost per step: hit car, off road, (yaw rate)^2
 C_NEAR, C_JERK = 100.0, 10.0               # cost: (m inside MARGIN)^2 per step, (yaw command change)^2
 BAND_START, BAND_W = 1.0, 0.2              # m, blue band: start ahead of bike center (front wheel), width
+BASE_H = 0.243                             # m, bike base above tire bottom
 ACCEL = 1.5                                # m/s, m/s^2: speed command at most this far above speed, growing
 STOP_DIST = 2.0                            # m of route left: brake
 
@@ -307,7 +308,7 @@ class Pilot:
         return cmd
 
     def draw(self, scn):
-        """Red line: A* route. Blue band on road: MPPI plan, next 3 s. Longer = faster, bends with yaw, none = braking."""
+        """Red line: A* route. Blue band at tire bottom: MPPI plan, next 3 s. Longer = faster, bends with yaw, none = braking."""
         i = self.mppi.i
         route = self.mppi.path[max(i - 40, 0):i + 600:8]        # near part only: drawing is slow
         balance.draw_trail(scn, np.c_[route, np.full(len(route), 0.02)], (1, 0.1, 0.1, 1))
@@ -320,12 +321,14 @@ class Pilot:
         t = np.gradient(p, axis=0)
         side = BAND_W / 2 * np.c_[-t[:, 1], t[:, 0]] / np.maximum(np.linalg.norm(t, axis=1, keepdims=True), 1e-6)
         left, right = p + side, p - side
+        up = self.env.rot(self.env.qpos_qvel()[0])[0, 2]       # world z of bike axes
+        z = self.env.S[0, 3] + self.dir * BAND_START * up[0] - BASE_H * up[2] + 0.03   # tire bottom, pitch + lean included
         mj = balance.mj
         for i in range(len(p) - 1):                            # flat strip: triangles share edges, so no seams
             for o, a, b in ((right[i], right[i + 1], left[i]), (left[i + 1], left[i], right[i + 1])):
                 x, y = a - o, b - o                            # triangle o, o + x, o + y
                 g = scn.geoms[scn.ngeom]
-                mj.mjv_initGeom(g, mj.mjtGeom.mjGEOM_TRIANGLE, np.ones(3), np.array([*o, 0.03]),
+                mj.mjv_initGeom(g, mj.mjtGeom.mjGEOM_TRIANGLE, np.ones(3), np.array([*o, z]),
                                 np.array([x[0], y[0], 0, x[1], y[1], 0, 0, 0, 1.0]), np.array([0.05, 0.35, 1, 0.5], np.float32))
                 g.emission, g.specular = 0.6, 0                # flat color, no shine
                 scn.ngeom += 1
