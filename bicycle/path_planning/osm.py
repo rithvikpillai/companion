@@ -1,4 +1,5 @@
 """OpenStreetMap widgets for tkinter: Map (drag, wheel zoom, pins) and Search (type a place, pick from list).
+Gps: small moving map as image, for the ride.
 Tiles: tile.openstreetmap.org. Search: Esri ArcGIS World Geocoder, US and Canada. Both need internet."""
 import io
 import json
@@ -13,7 +14,7 @@ from itertools import chain, zip_longest
 from tkinter import ttk
 
 import numpy as np
-from PIL import Image, ImageTk
+from PIL import Image, ImageDraw, ImageTk
 
 AGENT = {"User-Agent": "python-tk-map/1.0"}
 CACHE = os.path.join(tempfile.gettempdir(), "osm_tiles")
@@ -80,10 +81,89 @@ def lat_lon(p):
     return np.degrees(np.arctan(np.sinh(np.pi * (1 - 2 * p[1])))), p[0] * 360 - 180
 
 
+class Gps:
+    """Moving street map, north up, follows bike. Buttons on it: pan, back to bike, zoom."""
+    PAD = {(1, 0): (0, -1), (0, 1): (-1, 0), (2, 1): (1, 0), (1, 2): (0, 1),   # (column, row) of button: pan direction,
+           (1, 1): "center", (3, 0): 1, (3, 2): -1}                            # or zoom change
+    B, STEP = 26, 80                       # px: button size, pan per click
+
+    def __init__(self, line, zoom=16):
+        """line: route (n, 2) lat, lon"""
+        self.route, self.pan = line, np.zeros(2)               # pan: map center from bike, share of world map
+        self.tiles, self.pool = {}, ThreadPoolExecutor(2)      # (zoom, x, y) -> download
+        self.zoom(zoom)
+
+    def zoom(self, z):
+        self.z = int(np.clip(z, 10, Z_MAX))
+        self.line = self.px(*self.route.T)
+
+    def click(self, x, y, w, h):
+        """Click at px from top left of a w x h map."""
+        do = self.PAD.get((int(x // self.B), int((y - h + 3 * self.B) // self.B)))
+        if do == "center":
+            self.pan = np.zeros(2)
+        elif isinstance(do, tuple):
+            self.pan = self.pan + np.array(do) * self.STEP / (TILE * 2 ** self.z)
+        elif do:
+            self.zoom(self.z + do)
+
+    def buttons(self, draw, h):
+        """Pan arrows, dot (back to bike), + and -, bottom left."""
+        for (col, row), do in self.PAD.items():
+            x, y, r = (col + 0.5) * self.B, h + (row - 2.5) * self.B, self.B / 2 - 1
+            draw.rectangle((x - r, y - r, x + r, y + r), (255, 255, 255), (130, 130, 130))
+            if isinstance(do, tuple):
+                d = np.array(do)
+                side = np.array([-d[1], d[0]])
+                draw.polygon([tuple(np.array([x, y]) + q) for q in (6 * d, 5 * side - 4 * d, -5 * side - 4 * d)], (40, 40, 40))
+            elif do == "center":
+                draw.ellipse((x - 4, y - 4, x + 4, y + 4), (40, 40, 40))
+            else:
+                draw.line((x - 6, y, x + 6, y), (40, 40, 40), 2)
+                if do > 0:
+                    draw.line((x, y - 6, x, y + 6), (40, 40, 40), 2)
+
+    def px(self, lat, lon):
+        """Pixels on world map at this zoom."""
+        return mercator(lat, lon).T * TILE * 2 ** self.z
+
+    def image(self, w, h, bike, yaw, others=(), text=""):
+        """(h, w, 3). bike, others: lat, lon. yaw: rad, 0 = east."""
+        corner = np.round(self.px(*bike) + self.pan * TILE * 2 ** self.z - [w / 2, h / 2])
+        img = Image.new("RGB", (w, h), (221, 221, 221))
+        for x in range(int(corner[0] // TILE), int((corner[0] + w) // TILE) + 1):
+            for y in range(int(corner[1] // TILE), int((corner[1] + h) // TILE) + 1):
+                key = self.z, x, y
+                if key not in self.tiles:
+                    self.tiles[key] = self.pool.submit(load_tile, *key)
+                job = self.tiles[key]
+                if job.done() and not job.exception():         # else: gray until it is here
+                    img.paste(job.result(), (int(x * TILE - corner[0]), int(y * TILE - corner[1])))
+        draw = ImageDraw.Draw(img)
+        p = self.line - corner
+        near = np.flatnonzero((abs(p - [w / 2, h / 2]) < [w, h]).all(axis=1))
+        for part in np.split(near, np.flatnonzero(np.diff(near) > 1) + 1):   # route may leave map and come back
+            if len(part) > 1:
+                draw.line([tuple(q) for q in p[part]], (31, 95, 208), 5, joint="curve")
+        dot = lambda q, r, color: draw.ellipse((q[0] - r, q[1] - r, q[0] + r, q[1] + r), color, (255, 255, 255), 2)
+        dot(p[-1], 8, (215, 25, 28))                           # goal
+        for q in others:
+            dot(self.px(*q) - corner, 7, (255, 115, 13))
+        turn = np.array([[np.cos(yaw), np.sin(yaw)], [-np.sin(yaw), np.cos(yaw)]])   # image y is down
+        arrow = np.array([[13, 0], [-9, 8], [-5, 0], [-9, -8]]) @ turn.T + self.px(*bike) - corner
+        draw.polygon([tuple(q) for q in arrow], (20, 20, 20), (255, 255, 255))
+        for s, x, y, anchor in ((text, 6, 5, "la"), ("© OpenStreetMap", w - 4, h - 4, "rd")):
+            draw.rectangle(draw.textbbox((x, y), s, anchor=anchor), (255, 255, 255))
+            draw.text((x, y), s, (0, 0, 0), anchor=anchor)
+        self.buttons(draw, h)
+        return np.asarray(img)
+
+
 class Map(tk.Canvas):
     def __init__(self, parent, w=480, h=480):
         super().__init__(parent, width=w, height=h, bg="#ddd", highlightthickness=0)
         self.size, self.z, self.center = np.array([w, h]), Z_ONE, mercator(*HOME)
+        self.line = []                                         # route, positions
         self.pins, self.tiles, self.jobs = [], {}, {}          # [(letter, color, position)], {(z, x, y): photo, None = failed}, downloads
         self.pool = ThreadPoolExecutor(2)
         self.bind("<Button-1>", self.grab)
@@ -101,6 +181,11 @@ class Map(tk.Canvas):
             span = np.maximum(np.ptp(p, axis=0), 1e-9)
             self.center = (p.min(0) + p.max(0)) / 2
             self.z = int(np.clip(np.log2((self.size - 100) / span / TILE).min(), 2, Z_ONE))
+        self.draw()
+
+    def show_line(self, points):
+        """Route: [(lat, lon)], empty: none."""
+        self.line = [mercator(*q) for q in points]
         self.draw()
 
     def grab(self, e):
@@ -137,6 +222,8 @@ class Map(tk.Canvas):
         for key in [k for k in self.jobs if k not in seen]:    # scrolled away: don't download
             if self.jobs[key].cancel():
                 del self.jobs[key]
+        if len(self.line) > 1:
+            self.create_line(*(np.array(self.line) * n * TILE - corner).ravel().tolist(), fill="#1f5fd0", width=4)
         for s, color, p in self.pins:
             x, y = p * n * TILE - corner
             self.create_oval(x - 11, y - 11, x + 11, y + 11, fill=color, outline="white", width=2)

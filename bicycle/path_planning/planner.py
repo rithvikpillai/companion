@@ -38,8 +38,6 @@ LEAN = np.radians(15)                      # rad, planned turn lean, below balan
 CAR_R, BIKE_R, MARGIN = 1.2, 0.2, 0.7      # m: car = 3 circles, bike half width, wanted gap
 C_HIT, C_OFF, C_TURN = 1e4, 100.0, 0.5     # cost per step: hit car, off road, (yaw rate)^2
 C_NEAR, C_JERK = 100.0, 10.0               # cost: (m inside MARGIN)^2 per step, (yaw command change)^2
-BAND_START, BAND_W = 1.0, 0.2              # m, blue band: start ahead of bike center (front wheel), width
-BASE_H = 0.243                             # m, bike base above tire bottom
 ACCEL = 1.5                                # m/s, m/s^2: speed command at most this far above speed, growing
 STOP_DIST = 2.0                            # m of route left: brake
 
@@ -89,23 +87,23 @@ def arc(p, th, turn, R):
     return p + s * R * np.array([-np.sin(th), np.cos(th)]) + s * R * np.c_[np.sin(a), -np.cos(a)]
 
 
-def lane_path(p):
-    """Street centerline nodes (n, 2) -> right lane, round corners, a point every DS m."""
+def lane_path(p, lane=LANE):
+    """Street centerline nodes (n, 2) -> path lane m right of it, round corners, a point every DS m."""
     unit = lambda d: d / np.linalg.norm(d)
     keep = [i for i in range(1, len(p) - 1) if unit(p[i] - p[i - 1]) @ unit(p[i + 1] - p[i]) < 1 - 1e-6]   # corners only
     p = p[[0, *keep, len(p) - 1]]
     seg = np.linalg.norm(np.diff(p, axis=0), axis=1)
     u = np.diff(p, axis=0) / seg[:, None]
     r = np.c_[u[:, 1], -u[:, 0]]                               # right of travel
-    out = [p[:1] + LANE * r[0]]
+    out = [p[:1] + lane * r[0]]
     for i in range(1, len(p) - 1):
         u1, u2, r1, r2 = u[i - 1], u[i], r[i - 1], r[i]
         th = np.arctan2(u1[1], u1[0])
         turn = np.arctan2(u1[0] * u2[1] - u1[1] * u2[0], u1 @ u2)   # + = left
-        c = p[i] + LANE * (r1 + r2) / (1 + r1 @ r2)            # where both lanes meet
+        c = p[i] + lane * (r1 + r2) / max(1 + r1 @ r2, 0.3)            # where both lanes meet
         d = min((LEFT_R if turn > 0 else RIGHT_R) * np.tan(abs(turn) / 2), min(seg[i - 1], seg[i]) / 2)   # close corners: tighter
         out.append(arc(c - d * u1, th, turn, d / np.tan(abs(turn) / 2)))
-    p = np.concatenate(out + [p[-1:] + LANE * r[-1]])
+    p = np.concatenate(out + [p[-1:] + lane * r[-1]])
     s = np.r_[0, np.cumsum(np.linalg.norm(np.diff(p, axis=0), axis=1))]
     q = np.arange(0, s[-1], DS)
     return np.c_[np.interp(q, s, p[:, 0]), np.interp(q, s, p[:, 1])]
@@ -301,37 +299,19 @@ class Pilot:
             else:
                 self.dir = turn.dir
                 a = yaw + cmd[1] * DT * np.arange(15)          # band: next 1.5 s of this stroke
-                m.xy = qpos[:2] + self.dir * BAND_START * self.ahead + np.cumsum(cmd[0] * DT * np.c_[np.cos(a), np.sin(a)], axis=0)
+                m.xy = qpos[:2] + self.dir * balance.BAND_START * self.ahead + np.cumsum(cmd[0] * DT * np.c_[np.cos(a), np.sin(a)], axis=0)
         if cmd is None:
             cmd = m.plan(state)
         env.route = np.concatenate([m.path[m.i:]] + [l.path for l in self.legs[self.leg + 1:self.leg + 2]])   # what is left (minimap)
         return cmd
 
     def draw(self, scn):
-        """Red line: A* route. Blue band at tire bottom: MPPI plan, next 3 s. Longer = faster, bends with yaw, none = braking."""
+        """Red line: A* route. Blue band at tire bottom: full MPPI plan, next 3 s. Longer = faster, bends with yaw, none = braking. Dark band on it: command."""
         i = self.mppi.i
         route = self.mppi.path[max(i - 40, 0):i + 600:8]        # near part only: drawing is slow
         balance.draw_trail(scn, np.c_[route, np.full(len(route), 0.02)], (1, 0.1, 0.1, 1))
-        ahead = self.dir * self.ahead                          # reversing: band behind bike
-        front = self.env.S[0, 1:3] + BAND_START * ahead
-        p = self.mppi.xy[(self.mppi.xy - front) @ ahead > 0.5]
-        if len(p) == 0:
-            return
-        p = np.r_[[front], p]
-        t = np.gradient(p, axis=0)
-        side = BAND_W / 2 * np.c_[-t[:, 1], t[:, 0]] / np.maximum(np.linalg.norm(t, axis=1, keepdims=True), 1e-6)
-        left, right = p + side, p - side
-        up = self.env.rot(self.env.qpos_qvel()[0])[0, 2]       # world z of bike axes
-        z = self.env.S[0, 3] + self.dir * BAND_START * up[0] - BASE_H * up[2] + 0.03   # tire bottom, pitch + lean included
-        mj = balance.mj
-        for i in range(len(p) - 1):                            # flat strip: triangles share edges, so no seams
-            for o, a, b in ((right[i], right[i + 1], left[i]), (left[i + 1], left[i], right[i + 1])):
-                x, y = a - o, b - o                            # triangle o, o + x, o + y
-                g = scn.geoms[scn.ngeom]
-                mj.mjv_initGeom(g, mj.mjtGeom.mjGEOM_TRIANGLE, np.ones(3), np.array([*o, z]),
-                                np.array([x[0], y[0], 0, x[1], y[1], 0, 0, 0, 1.0]), np.array([0.05, 0.35, 1, 0.5], np.float32))
-                g.emission, g.specular = 0.6, 0                # flat color, no shine
-                scn.ngeom += 1
+        balance.draw_band(scn, self.env, self.mppi.xy, self.dir)
+        balance.draw_cmd(scn, self.env)
 
 
 if __name__ == "__main__":

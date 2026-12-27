@@ -2,11 +2,13 @@
 then same viewer starts the test."""
 import gc
 import tkinter as tk
+from concurrent.futures import ThreadPoolExecutor
 from tkinter import ttk
 
 import mujoco as mj
 import numpy as np
 
+import city
 import nyc
 import nyc_pilot
 import osm
@@ -16,7 +18,7 @@ CONTROLS = PLAY, MPPI, VERSUS = "Play", "Model Predictive Path", "Play vs. MPPI"
 TESTS = {                                  # options each test uses, others are grayed out
     "track": ("Model Speed",),
     "fake nyc": ("Model Speed", "Traffic", "Foot traffic"),                     # endless avenue
-    "navigation": ("Start", "End", "Model Speed", "Traffic", "Foot traffic"),   # start -> end
+    "navigation": ("Start", "End", "Model Speed", "Traffic", "Foot traffic"),   # real streets, start -> end (city.py)
 }
 # Speed with keys: only top speed counts
 SPEED = {                                  # top speed m/s, throttle m/s^2, wanted gap m, s behind vehicle ahead
@@ -33,14 +35,15 @@ OVAL = {                                   # MPPI on track: m/s^2 sideways in tu
 }
 TRAFFIC = {"low": (24, 6, 16), "medium": (60, 12, 48), "high": (76, 20, 64)}   # avenue, scooters, cross streets (multiple of 8)
 PEOPLE = {"low": (8, 6), "medium": (24, 24), "high": (60, 48)}                 # sidewalk, crosswalk
-PAST = 25.0                                # m north of cross street: where navigation ends
+CITY = {"low": 8, "medium": 18, "high": 32}   # navigation: cars around bike
+WALKERS = {"low": 8, "medium": 24, "high": 60}   # navigation: people around bike
 LAPS = 100                                 # on oval, then bike stops
 BESIDE = 0.8                               # m, race: MPPI bike starts this far left of you
 ORANGE = (1.0, 0.45, 0.05)                 # MPPI bike in race
 
 PLACES = {                                 # shown at start: name, lat, lon
-    "Start": ("Penn Station, New York", 40.7506, -73.9935),
-    "End": ("Central Park, New York", 40.7829, -73.9654),
+    "Start": ("15069 Lenore, Redford, MI, 48239, USA", 42.39753, -83.28032),
+    "End": ("497 Prentis St, Detroit, MI, 48201, USA", 42.35229, -83.06666),
 }
 
 
@@ -68,25 +71,45 @@ def menu(done):
         return var
 
     def search(name):
-        w = osm.Search(box, PLACES[name], lambda: osm.lat_lon(city.center), new_place)
+        w = osm.Search(box, PLACES[name], lambda: osm.lat_lon(plan.center), new_place)
         row(name, w)
         get[name], widgets[name] = w.get_place, [w]
 
     def new_place():                       # pins on map
         note["text"] = ""
         pins = zip("AB", ("#1a9641", "#d7191c"), (get["Start"](), get["End"]()))
-        city.show([(s, color, *p[1:]) for s, color, p in pins if p])
+        plan.show([(s, color, *p[1:]) for s, color, p in pins if p])
+        plan.show_line([])
+        job[0] = pool.submit(city.Route, get["Start"](), get["End"]()) if get["Start"]() and get["End"]() else None
+
+    def route():
+        """Route if it is ready, else None."""
+        return job[0].result() if job[0] and job[0].done() and not job[0].exception() else None
+
+    def watch(shown=None):                 # route ready: draw it
+        if job[0] is not shown:
+            if job[0] is None:
+                shown, note["text"] = None, ""
+            elif not job[0].done():
+                note["text"] = "planning bike route..."
+            else:
+                shown, error = job[0], job[0].exception()
+                note["text"] = f"no route: {error}" if error else f"bike route: {route().km:.1f} km"
+                if not error:
+                    plan.show_line(route().line)
+        root.after(200, watch, shown)
 
     def new_test(*_):                      # gray out what this test ignores, map only for navigation
         for name in TESTS["navigation"]:
             for w in widgets[name]:
                 w.state(["!disabled" if name in TESTS[test.get()] else "disabled"])
-        city.grid() if test.get() == "navigation" else city.grid_remove()
+        plan.grid() if test.get() == "navigation" else plan.grid_remove()
 
     def go():
-        if test.get() == "navigation" and not (get["Start"]() and get["End"]()):
-            note["text"] = "Pick start and end from the list"
-            return
+        if test.get() == "navigation" and not route():
+            if not job[0]:
+                note["text"] = "Pick start and end from the list"
+            return                         # note says why: planning, or no route
         done.append({k: f() for k, f in get.items()})
 
     radio("Control", CONTROLS, MPPI)
@@ -98,32 +121,41 @@ def menu(done):
     radio("Traffic", TRAFFIC, "medium")
     radio("Foot traffic", PEOPLE, "medium")
     ttk.Button(box, text="Start ride", command=go).grid(row=len(get), column=0, columnspan=2, sticky="ew", pady=(12, 0))
-    note = ttk.Label(box, foreground="#a00")
+    note = ttk.Label(box, foreground="#a00", wraplength=420)
     note.grid(row=len(get) + 1, column=0, columnspan=2)
-    city = osm.Map(root)
-    city.grid(row=0, column=1)
+    get["Route"] = route
+    plan, job, pool = osm.Map(root), [None], ThreadPoolExecutor(1)
+    plan.grid(row=0, column=1)
+    plan.bind("<Destroy>", lambda e: pool.shutdown(wait=False, cancel_futures=True), add="+")
     new_place()
+    watch()
     root.protocol("WM_DELETE_WINDOW", lambda: done.append(None))
     return root
 
 
-class OvalPilot(planner.Pilot):
-    """MPPI laps the oval. Drawing comes from planner."""
+def oval():
+    """LAPS laps from start line, a point every ~DS m: 20 m straights, 8 m turns."""
+    x = np.arange(-10, 10, planner.DS)
+    lap = np.concatenate([np.c_[x, 0 * x], planner.arc(np.array([10, 0]), 0, np.pi, 8)[:-1],
+                          np.c_[-x, 0 * x + 16], planner.arc(np.array([-10, 16]), np.pi, np.pi, 8)[:-1]])
+    return np.tile(np.roll(lap, -len(x) // 2, axis=0), (LAPS, 1)) + nyc.TRACK
 
-    def __init__(self):
-        self.dir = 1
-        x = np.arange(-10, 10, planner.DS)                     # 20 m straights, 8 m turns, a point every ~DS m
-        lap = np.concatenate([np.c_[x, 0 * x], planner.arc(np.array([10, 0]), 0, np.pi, 8)[:-1],
-                              np.c_[-x, 0 * x + 16], planner.arc(np.array([-10, 16]), np.pi, np.pi, 8)[:-1]])
-        self.path = np.tile(np.roll(lap, -len(x) // 2, axis=0), (LAPS, 1)) + nyc.TRACK   # from start line
+
+class PathPilot(planner.Pilot):
+    """MPPI rides one path, no 3-point turns. make(): new MPPI for each ride. Drawing comes from planner."""
+
+    def __init__(self, make):
+        self.make, self.dir = make, 1
 
     def __call__(self, env):
         qpos, qvel = (a[0] for a in env.qpos_qvel())
         R = planner.balance.quat_to_mat(qpos[None, 3:7])[0]
         yaw = np.arctan2(R[1, 0], R[0, 0])
         self.env, self.ahead = env, np.array([np.cos(yaw), np.sin(yaw)])
-        if env.t[0] == 0:
-            self.mppi = planner.MPPI(self.path, np.full((1, 2), 1e6))   # no obstacles: one far away
+        if env.t[0] == 0:                  # start, or go on after a fall
+            m = self.mppi = self.make()
+            m.i = int(np.linalg.norm(m.path - qpos[:2], axis=1).argmin())
+            return np.zeros(2)             # world places its traffic after this call
         cmd = self.mppi.plan(np.array([*qpos[:2], yaw, self.ahead @ qvel[:2], R[2] @ qvel[3:6]]))
         env.route = self.mppi.path[self.mppi.i:]               # minimap
         return cmd
@@ -138,7 +170,8 @@ class Trip:
     """Pilot and world for balance.play: MPPI laps the oval while menu is open, then the chosen test."""
 
     def __init__(self):
-        self.world, self.ride = nyc.World(), OvalPilot()       # ride: MPPI of current test
+        self.world, self.ride = nyc.World(), PathPilot(lambda: planner.MPPI(oval(), np.full((1, 2), 1e6)))   # 1e6: no obstacles
+            # ride: MPPI of current test
         self.root, self.done = None, []
         self.test, self.manual = None, False   # test: None while menu is open. manual: keys drive
         self.rival = None                      # env of MPPI bike in race
@@ -157,8 +190,6 @@ class Trip:
             self.world.step(env)
         if self.rival:
             self.race(env)
-        if self.manual and nyc.GOAL:
-            self.guide(env)
 
     def wait(self, env):
         """Menu on screen until a choice is made."""
@@ -174,24 +205,30 @@ class Trip:
                 raise KeyboardInterrupt    # menu closed: play quits
             self.start(env, *self.done[0].values())
 
-    def start(self, env, control, test, start, end, speed, traffic, people):
+    def start(self, env, control, test, start, end, speed, traffic, people, route):
         """Same window: bike to start of the chosen test."""
         self.test, self.manual = test, control != MPPI
         env.route = np.zeros((0, 2))       # oval off minimap
         self.v_max = SPEED[speed][0]
         print(f"\n{control}, {test}, {speed}")
-        if test == "track":
-            planner.V_REF, (planner.A_TURN, planner.A_SPEED) = self.v_max, OVAL[speed]
-        else:
+        planner.V_REF, (planner.A_TURN, planner.A_SPEED) = self.v_max, OVAL[speed]    # track, navigation
+        if test == "navigation":
+            print(f"{start[0]} -> {end[0]}, {route.km:.1f} km, traffic {traffic}, foot traffic {people}")
+            city.MARGIN = SPEED[speed][2]
+            self.world = w = city.World(route, CITY[traffic], WALKERS[people], "you" if self.manual else "MPPI")
+            self.ride = PathPilot(lambda: city.CityMPPI(w))
+            w.prepare(env)
+            w.env, env.gps, env.gps_click = env, w.gps, w.map.click   # street map top right
+            w.place(env, 0)
+            env.cam_pos = None             # camera back behind bike
+        elif test == "fake nyc":
             self.ride = nyc_pilot.Pilot(self.world)
             set_traffic(traffic, people)
             nyc_pilot.V_MAX, nyc_pilot.ACCEL, nyc_pilot.MARGIN, nyc_pilot.HEADWAY = SPEED[speed]
-            if test == "navigation":
-                nyc.GOAL = nyc.STREETS[-1] + PAST                  # sim ignores chosen places for now: whole avenue
-                print(f"{start[0]} -> {end[0]} (sim: whole fake avenue, {nyc.GOAL - nyc.START[1]:.0f} m)")
             print(f"traffic {traffic}, foot traffic {people}")
             env.m.qpos0[:2], env.m.qpos0[3:7] = nyc.START, [np.sqrt(0.5), 0, 0, np.sqrt(0.5)]   # heading north, also after falls
             env.cam_pos = None             # camera back behind bike
+        self.route_env = env
         env.reset(0)
         if control == VERSUS:
             self.add_rival(env)
@@ -201,11 +238,11 @@ class Trip:
 
     def add_rival(self, env):
         """Second bike in its own copy of the scene: same traffic, bikes pass through each other."""
-        r = self.rival = planner.balance.VecEnv(1, np.random.default_rng(), nyc.OUT)
+        r = self.rival = planner.balance.VecEnv(1, np.random.default_rng(), nyc.BARE if self.test == "navigation" else nyc.OUT)
         r.auto_cmd = False
-        left = np.array([0, BESIDE]) if self.test == "track" else np.array([-BESIDE, 0])
         r.m.qpos0[:7] = env.m.qpos0[:7]
-        r.m.qpos0[:2] += left
+        yaw = 2 * np.arctan2(r.m.qpos0[6], r.m.qpos0[3])
+        r.m.qpos0[:2] += BESIDE * np.array([-np.sin(yaw), np.cos(yaw)])   # left of you
         r.m.geom_group[r.m.body_rootid[r.m.geom_bodyid] != r.base] = 5   # draw only its bike
         r.reset(0)
         self.world.others = [r]
@@ -224,19 +261,12 @@ class Trip:
             r.reset(0)
             r.S[0, 0] = env.S[0, 0]        # race clock goes on
 
-    def guide(self, env):
-        """Keys on navigation: route and goal on minimap, arrival time."""
-        y = env.S[0, 2]
-        if env.t[0] == 0:
-            self.arrived, env.stops = False, np.array([[0, nyc.GOAL]])
-        if env.t[0] % 10 == 0:
-            north = np.arange(y, nyc.GOAL, planner.DS)
-            env.route = np.c_[0 * north, north]
-        if not self.arrived and nyc.GOAL - y < 1.0:
-            self.arrived = True
-            print(f"\nyou arrived in {env.S[0, 0]:.0f} s")
-
     def draw(self, scn):
+        if self.test == "navigation":
+            self.world.draw(scn)
+            if self.manual and not self.rival:                 # you ride alone: route line comes from here
+                p = self.route_env.route[:600:8]
+                planner.balance.draw_trail(scn, np.c_[p, np.full(len(p), 0.02)], (1, 0.1, 0.1, 1))
         if self.rival:
             r, n = self.rival, scn.ngeom
             mj.mj_setState(r.m, r.view_d, r.S[0], planner.balance.STATE)

@@ -17,6 +17,7 @@ import vehicles
 HERE = os.path.dirname(os.path.abspath(__file__))
 BIKE = os.path.join(HERE, "..", "hardware", "scene.xml")
 OUT = os.path.join(HERE, "nyc.xml")
+BARE = os.path.join(HERE, "nyc_bare.xml")
 
 BLOCK, N = 80.0, 11                        # m between cross streets, number of cross streets (at y = 0, 80, ..)
 Y0, Y1 = -250.0, (N - 1) * BLOCK + 300     # m, avenue ends
@@ -28,7 +29,6 @@ FLAT, RAMP = 5.0, 4.0                      # m: corners at road level this far p
 LOOP, LOOP_Y = 6, 600.0                    # blocks jumped back, m where it happens
 START = (3.3, 25.0)                        # bike: on lane line, like the video
 TRACK = (0.0, -700.0)                      # oval of balance.py --play, far from city: bike laps it behind menu (trip.py)
-GOAL = None                                # m, y where ride ends (trip.py sets it). None: endless avenue
 
 GREEN, YELLOW, CYCLE = 18.0, 3.0, 47.0     # s, avenue light; rest is red (cross street goes)
 DELAYS = (0, 28, 9, 37, 18, 33)            # s, light delay per street, repeats every LOOP blocks. Scrambled: no green wave
@@ -142,8 +142,8 @@ def movers():
         ("walk", "walk", ["person"] * N_WALK), ("ped", "ped", ["person"] * N_PED)) for i, kind in enumerate(kinds)]
 
 
-def build(track=False):
-    """Bike + avenue + traffic -> nyc.xml. track: add oval, bike starts there."""
+def build(track=False, bare=False):
+    """Bike + avenue + traffic -> nyc.xml. track: add oval, bike starts there. bare: no avenue, only ground (light physics)."""
     tree = ET.parse(BIKE)
     root = tree.getroot()
     root.set("model", "nyc")
@@ -156,8 +156,11 @@ def build(track=False):
         elif el.get("name") in ("track", "floor") or el.tag == "light":
             wb.remove(el)
     ET.SubElement(wb, "light", pos="0 0 300", dir="0.4 0.5 -1", directional="true", diffuse="0.5 0.5 0.5", castshadow="false")
-    build_street(wb)
-    build_lights(wb)
+    if bare:
+        ET.SubElement(wb, "geom", name="floor", type="plane", size="50 50 0.1", **SOLID)
+    else:
+        build_street(wb)
+        build_lights(wb)
     for i, (_, kind, name) in enumerate(movers()):
         mover(wb, kind, name=name, mocap="true", pos=f"{30 + 3 * i} -400 0")
     bike = wb.find("body[@name='base_link']")
@@ -167,8 +170,9 @@ def build(track=False):
     if track:                              # ground under oval: only drawn, city floor plane is endless for physics
         ET.SubElement(wb, "geom", type="plane", pos=f"{x} {y + 8} 0", size="40 40 0.1", rgba="0.25 0.28 0.30 1", contype="0", conaffinity="0")
     ET.indent(tree)
-    tree.write(OUT)
-    return OUT
+    out = BARE if bare else OUT
+    tree.write(out)
+    return out
 
 
 # ---------------------------------------------------------------- traffic
@@ -371,7 +375,7 @@ class World:
             self.reset(env)
         if env.t[0] % 10 == 0:
             self.think(env)
-        if GOAL is None and env.t[0] % 10 == 9 and env.S[0, 2] > LOOP_Y:
+        if env.t[0] % 10 == 9 and env.S[0, 2] > LOOP_Y:
             self.jump_back(env)
         self.time += dt
         self.pos[:, :2] += self.vel * dt

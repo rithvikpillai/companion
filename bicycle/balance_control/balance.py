@@ -11,6 +11,7 @@ Classical cascade balances, policy adds residuals on top.
 import argparse
 import copy
 import ctypes
+import ctypes.wintypes
 import os
 import shutil
 import sys
@@ -116,6 +117,13 @@ OBS_DIM, ACT_DIM = 16, 3                   # errors, integrators, speed, steer, 
 HIDDEN = 64
 N_ENVS, T = 256, 64                        # 16384 steps per update (physics-bound: more envs ~ same speed per sample)
 GAMMA, LAM, CLIP, EPOCHS, MB, LR = 0.99, 0.95, 0.2, 5, 2048, 2e-4
+BAND_T = 1.2                               # s, dark blue band (command): how far ahead it shows
+BAND_START, BAND_W = 1.0, 0.2              # m, band start ahead of bike center (front wheel), width
+BAND_MPPI, BAND_CMD = (0.05, 0.35, 1, 0.5), (0.02, 0.2, 0.65, 0.6)   # band colors: MPPI plan, command (darker)
+BASE_H = 0.243                             # m, bike base above tire bottom
+FRAME = 0.07                               # s real time between frames in max mode
+BUTTON = 10, 220, 70, 36                    # px, max / 1x button: from left, from top, width, height
+GPS_EVERY = 0.2                            # s real time between GPS map refreshes
 VIEW_EVERY = 3                             # viewer refresh, in policy steps (33 fps)
 UPDATE_THREADS = 4                         # torch threads in ppo_update (collect uses 1)
 SAVE_EVERY = 10                            # checkpoint every N iters, plus at exit
@@ -143,30 +151,11 @@ class VecEnv:
     """N bikes, stepped together in C threads by mujoco.rollout."""
 
     def __init__(self, n, rng, scene=SCENE):
-        m = self.m = mj.MjModel.from_xml_path(scene)
-        self.rear, self.gyro, self.steer = (m.actuator(a).id for a in
-                                            ("rear_wheel_motor", "gyro_wheel_motor", "steering_motor"))
-        jq = lambda j: m.joint(j).qposadr[0]
-        jv = lambda j: m.joint(j).dofadr[0]
-        self.q_steer = jq("steering_joint")
-        self.v_rear, self.v_gyro, self.v_steer, self.v_front = (
-            jv(j) for j in ("rear_wheel_joint", "gyro_wheel_joint", "steering_joint", "front_wheel_joint"))
-        self.base = m.body("base_link").id
-        self.tires = [m.geom("rear_tire").id, m.geom("front_tire").id]
-        self.floor = m.geom("floor").id
-        self.d = mj.MjData(m)            # scratch for resets
-        self.view_d = mj.MjData(m)       # what the viewer shows (env 0)
-        nthread = os.cpu_count()
-        self.datas = [mj.MjData(m) for _ in range(nthread)]
-        self.pool = rollout.Rollout(nthread=nthread)
-        # One model per env: masses, friction, motors differ. models[0] is self.m (viewer shows it).
-        self.models = [m] + [copy.deepcopy(m) for _ in range(n - 1)]
-        self.nom = (m.body_mass.copy(), m.body_inertia.copy(), m.geom_friction.copy(),
-                    m.actuator_gear.copy(), m.actuator_forcerange.copy())
-        self.nctrl = mj.mj_stateSize(m, CONTROL)
-        self.rng = rng
-
-        self.n = n
+        self.n, self.rng = n, rng
+        self.pool = rollout.Rollout(nthread=os.cpu_count())
+        self.load(scene)
+        m = self.view_m = self.m                   # what the viewer shows (env 0)
+        self.view_d = mj.MjData(m)
         self.S = np.zeros((n, mj.mj_stateSize(m, STATE)))
         self.t = np.zeros(n, dtype=int)
         self.prev = np.zeros((n, ACT_DIM))
@@ -184,12 +173,38 @@ class VecEnv:
         self.cmd_t = np.zeros(n, dtype=int)        # next new command, policy step
         self.auto_cmd = True                       # False: someone else sets cmd (--play keys)
         self.trail = []                            # env 0 past positions (viewer)
+        self.fast = None                           # play: True = max speed, False = real time. None: no button
+        self.gps_t = 0.0                           # real time of last GPS map
+        self.gps = None                            # gps(w, h) -> (h, w, 3) street map, set by world: always on, top right
+        self.gps_click = None                      # gps_click(x, y, w, h): click on that map, px from its top left
+        self.gps_at = 0, 0, 0, 0                   # where it is: px from left, from top, width, height
         self.route = self.stops = np.zeros((0, 2))   # planned route, stops: set by pilot (minimap)
         self.pushes = False                        # push on / off
         self.push_t = np.zeros(n, dtype=int)       # next push start, policy step
         self.push_f = np.zeros((n, 3))             # current push force (world)
         self.last_ctrl = np.zeros((n, m.nu))       # motor commands sent last step (viewer)
         self.cache = {}                            # per-state results (rotation): cleared when S changes
+
+    def load(self, scene):
+        """Physics runs in this scene. Viewer keeps the first one: later scene may leave out what is only looks. Same bike in both."""
+        m = self.m = mj.MjModel.from_xml_path(scene)
+        self.rear, self.gyro, self.steer = (m.actuator(a).id for a in
+                                            ("rear_wheel_motor", "gyro_wheel_motor", "steering_motor"))
+        jq = lambda j: m.joint(j).qposadr[0]
+        jv = lambda j: m.joint(j).dofadr[0]
+        self.q_steer = jq("steering_joint")
+        self.v_rear, self.v_gyro, self.v_steer, self.v_front = (
+            jv(j) for j in ("rear_wheel_joint", "gyro_wheel_joint", "steering_joint", "front_wheel_joint"))
+        self.base = m.body("base_link").id
+        self.tires = [m.geom("rear_tire").id, m.geom("front_tire").id]
+        self.floor = m.geom("floor").id
+        self.d = mj.MjData(m)            # scratch for resets
+        self.datas = [mj.MjData(m) for _ in range(os.cpu_count())]
+        # One model per env: masses, friction, motors differ. models[0] is self.m.
+        self.models = [m] + [copy.deepcopy(m) for _ in range(self.n - 1)]
+        self.nom = (m.body_mass.copy(), m.body_inertia.copy(), m.geom_friction.copy(),
+                    m.actuator_gear.copy(), m.actuator_forcerange.copy())
+        self.nctrl = mj.mj_stateSize(m, CONTROL)
 
     def place(self, roll, steer):
         """State with base rolled and steer turned, tires just above the floor."""
@@ -261,7 +276,8 @@ class VecEnv:
 
     def marks(self, scn):
         """Viewer overlay for env 0: blue trail."""
-        if self.t[0] % TRAIL_EVERY < VIEW_EVERY:
+        if not self.trail or self.t[0] - self.trail_t >= TRAIL_EVERY:
+            self.trail_t = self.t[0]
             self.trail = (self.trail + [np.r_[self.S[0, 1:3], 0.01]])[-TRAIL_LEN:]
         scn.ngeom = 0
         draw_trail(scn, self.trail)
@@ -410,7 +426,7 @@ class VecEnv:
     def minimap(self, w, h):
         """(h, w, 3) map image: bike in center, heading up. Streets gray, route red (dots: stops), ridden blue."""
         if getattr(self, "roads", None) is None:       # (end points, width) from scene boxes named road_*
-            m, d = self.m, self.view_d
+            m, d = self.view_m, self.view_d
             self.roads = [(d.geom_xpos[g, :2] + np.array([[-1], [1]]) * m.geom_size[g, 0] * d.geom_xmat[g, [0, 3]], 2 * m.geom_size[g, 1])
                           for g in range(m.ngeom) if m.geom(g).name.startswith("road_")]
         px = h / MAP_R                                 # pixels per m at 2x size (shrunk at end: smooth lines)
@@ -430,9 +446,20 @@ class VecEnv:
         draw.polygon([(w, h - 16), (w - 10, h + 12), (w + 10, h + 12)], (255, 255, 255))   # bike
         return np.asarray(img.resize((w, h), Image.BILINEAR))
 
+    def button(self, vp):
+        """[(place, image)] of max / 1x button: says what a click switches to, green in max mode. Empty if not in play."""
+        if self.fast is None:
+            return []
+        x, y, w, h = BUTTON
+        img = Image.new("RGB", (w, h), (30, 150, 70) if self.fast else (70, 70, 75))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle((0, 0, w - 1, h - 1), outline=(230, 230, 230), width=2)
+        draw.text((w / 2, h / 2), "1x" if self.fast else "max", (255, 255, 255), anchor="mm", font_size=20)
+        return [(mj.MjrRect(vp.left + x, vp.bottom + vp.height - y - h, w, h), np.asarray(img))]
+
     def cull(self, cam):
         """Draw only shapes in front of camera, up to VIEW_RANGE. Others go to group 5, which viewer hides."""
-        m = self.m
+        m = self.view_m
         if getattr(self, "groups", None) is None:
             self.groups = m.geom_group.copy()
         az, el = np.radians([cam.azimuth, cam.elevation])
@@ -445,9 +472,9 @@ class VecEnv:
         qpos = self.S[0, 1:1 + self.m.nq]
         tilt = np.degrees(np.arcsin(np.clip(quat_to_mat(qpos[None, 3:7])[0, 2, 1], -1, 1)))
         with viewer.lock():
-            mj.mj_setState(self.m, self.view_d, self.S[0], STATE)
+            mj.mj_setState(self.view_m, self.view_d, self.S[0], STATE)
             self.view_d.ctrl[:] = self.last_ctrl[0]
-            mj.mj_forward(self.m, self.view_d)
+            mj.mj_forward(self.view_m, self.view_d)
             gyro_tau = self.view_d.actuator_force[self.gyro]      # torque on gyro wheel
             # Free cam follows bike position and heading: mouse spin, zoom, pan stay as offsets
             pos, R = qpos[:3].copy(), quat_to_mat(qpos[None, 3:7])[0]
@@ -509,11 +536,21 @@ class VecEnv:
             if getattr(self, "plots_drawn", False):          # clear once: each call waits for window to draw
                 viewer.clear_figures()
                 viewer.clear_images()
-                self.plots_drawn = False
+                self.plots_drawn, self.shown = False, None
+            look = vp and (self.fast, vp.width, vp.height)
+            gps_due = self.gps and time.perf_counter() - self.gps_t > GPS_EVERY
+            if vp and (gps_due or look != getattr(self, "shown", None)):   # only when changed
+                images, self.shown, self.gps_t = self.button(vp), look, time.perf_counter()
+                if self.gps:
+                    w, h = vp.width // 5, vp.height // 3
+                    self.gps_at = vp.width - w, 0, w, h
+                    images.append((mj.MjrRect(vp.left + vp.width - w, vp.bottom + vp.height - h, w, h), self.gps(w, h)))
+                if images:
+                    viewer.set_images(images)
         elif vp is not None:
             w, h = vp.width // 6, vp.height // 4             # 4 rows x 2 columns, right third (bike stays visible left)
-            panes = []
-            viewer.set_images((mj.MjrRect(vp.left + vp.width - 2 * w, vp.bottom + vp.height - h, w, h), self.minimap(w, h)))
+            panes, self.gps_at = [], (vp.width - 2 * w, 0, w, h)
+            viewer.set_images(self.button(vp) + [(mj.MjrRect(vp.left + vp.width - 2 * w, vp.bottom + vp.height - h, w, h), (self.gps or self.minimap)(w, h))])
             for k, (f, (_, lines)) in enumerate(zip(self.figs, plots)):
                 for i, (name, v) in enumerate(lines):
                     f.linename[i] = f"{name} {f4(v)}"                # live value in legend, under title
@@ -661,7 +698,42 @@ def open_viewer(env, key_callback=None):
         elif key_callback:
             key_callback(k)
 
-    return mujoco.viewer.launch_passive(env.m, env.view_d, show_left_ui=False, show_right_ui=False, key_callback=on_key)
+    return mujoco.viewer.launch_passive(env.view_m, env.view_d, show_left_ui=False, show_right_ui=False, key_callback=on_key)
+
+
+def mouse_click(env, viewer):
+    """(x, y) viewer px from top left where mouse was just clicked, else None. Viewer has no buttons of its own: ask Windows."""
+    user, p = ctypes.windll.user32, ctypes.wintypes.POINT()
+    down, start = bool(user.GetAsyncKeyState(1) & 0x8000), getattr(env, "mouse", None)   # start: where button went down
+    if down == (start is not None):
+        return None                                            # nothing changed
+    user.GetCursorPos(ctypes.byref(p))
+    env.mouse = (p.x, p.y) if down else None
+    vp = viewer.viewport
+    if down or vp is None or abs(p.x - start[0]) + abs(p.y - start[1]) > 8:   # moved: camera drag, no click
+        return None
+    win, title, size = user.GetForegroundWindow(), ctypes.create_unicode_buffer(64), ctypes.wintypes.RECT()
+    user.GetWindowTextW(win, title, 64)
+    if not title.value.startswith("MuJoCo"):
+        return None
+    user.ScreenToClient(win, ctypes.byref(p))
+    user.GetClientRect(win, ctypes.byref(size))
+    scale = vp.height / max(size.bottom, 1)                    # window px -> viewer px
+    return p.x * scale, p.y * scale
+
+
+def click(env, viewer):
+    """Buttons drawn on viewer: max / 1x, GPS map."""
+    q = mouse_click(env, viewer)
+    if q is None:
+        return
+    inside = lambda r: 0 <= q[0] - r[0] <= r[2] and 0 <= q[1] - r[1] <= r[3]
+    if inside(BUTTON):
+        env.fast = not env.fast
+    elif env.gps and inside(env.gps_at):
+        x, y, w, h = env.gps_at
+        env.gps_click(q[0] - x, q[1] - y, w, h)
+        env.gps_t = 0.0                                        # redraw now
 
 
 def draw_trail(scn, trail, rgba=(0.1, 0.5, 1, 1)):
@@ -673,6 +745,39 @@ def draw_trail(scn, trail, rgba=(0.1, 0.5, 1, 1)):
         scn.ngeom += 1
 
 
+def draw_band(scn, env, p, dir=1, rgba=BAND_MPPI, lift=0.03):
+    """Viewer overlay: blue band at tire bottom from front wheel through points p (n, 2). dir -1: reversing, band behind bike."""
+    axes = env.rot(env.qpos_qvel()[0])[0]
+    ahead = dir * axes[:2, 0] / np.linalg.norm(axes[:2, 0])
+    front = env.S[0, 1:3] + BAND_START * ahead
+    p = p[(p - front) @ ahead > 0.5]
+    if len(p) == 0:
+        return
+    p = np.r_[[front], p]
+    t = np.gradient(p, axis=0)
+    side = BAND_W / 2 * np.c_[-t[:, 1], t[:, 0]] / np.maximum(np.linalg.norm(t, axis=1, keepdims=True), 1e-6)
+    left, right = p + side, p - side
+    up = axes[2]                                               # world z of bike axes
+    z = env.S[0, 3] + dir * BAND_START * up[0] - BASE_H * up[2] + lift   # tire bottom, pitch + lean included
+    for i in range(len(p) - 1):                                # flat strip: triangles share edges, so no seams
+        for o, a, b in ((right[i], right[i + 1], left[i]), (left[i + 1], left[i], right[i + 1])):
+            x, y = a - o, b - o                                # triangle o, o + x, o + y
+            g = scn.geoms[scn.ngeom]
+            mj.mjv_initGeom(g, mj.mjtGeom.mjGEOM_TRIANGLE, np.ones(3), np.array([*o, z]),
+                            np.array([x[0], y[0], 0, x[1], y[1], 0, 0, 0, 1.0]), np.array(rgba, np.float32))
+            g.emission, g.specular = 0.6, 0                    # flat color, no shine
+            scn.ngeom += 1
+
+
+def draw_cmd(scn, env):
+    """Dark band, keys and MPPI: where commanded speed and yaw rate (filtered, limited) take the bike. Longer = faster, bends with yaw."""
+    (v, w), axes, dt = env.ref[0], env.rot(env.qpos_qvel()[0])[0], 0.1
+    yaw, dir = np.arctan2(axes[1, 0], axes[0, 0]), 1 if v >= 0 else -1
+    a = yaw + w * dt * np.arange(round(BAND_T / dt))
+    front = env.S[0, 1:3] + dir * BAND_START * np.array([np.cos(yaw), np.sin(yaw)])
+    draw_band(scn, env, front + np.cumsum(v * dt * np.c_[np.cos(a), np.sin(a)], axis=0), dir, BAND_CMD, 0.04)   # just above MPPI band
+
+
 def play(ckpt, rl=False, scene=SCENE, pilot=None, world=None):
     """Drive one bike, real time: classical only, or + policy residuals (mean action). W forward, S brake/reverse, A/D turn, Space push.
     pilot(env) -> (v, yaw rate) at 10 Hz replaces keys (pilot.manual True: keys, W up to pilot.v_max). world.step(env): moves traffic."""
@@ -682,6 +787,7 @@ def play(ckpt, rl=False, scene=SCENE, pilot=None, world=None):
     env = VecEnv(1, np.random.default_rng(), scene)
     env.pushes = True
     env.auto_cmd = False                   # keys set cmd
+    env.fast = False
     env.reset(0)
     push, vx = [False], 0.0
 
@@ -691,16 +797,19 @@ def play(ckpt, rl=False, scene=SCENE, pilot=None, world=None):
 
     viewer = open_viewer(env, key_callback=on_key)
     dt = DECIMATION * env.m.opt.timestep
-    t_next = time.perf_counter()
+    t_next, frame_t, view_t = time.perf_counter(), 0.0, 0.0    # real time of next step, of last frame; sim time in window
     try:
         while viewer.is_running():
-            if env.view_d.time < env.S[0, 0] - VIEW_EVERY * dt:   # viewer Reset button zeroed its time
+            click(env, viewer)
+            if env.view_d.time < view_t:          # viewer Reset button zeroed its time
                 env.reset(0)
-            if pilot and not getattr(pilot, "manual", False):
+                view_t = 0.0
+            keys = not pilot or getattr(pilot, "manual", False)
+            if not keys:
                 if env.t[0] % 10 == 0:
                     env.cmd[0] = pilot(env)
             else:
-                down = lambda keys: sum(r for k, r in keys.items() if ctypes.windll.user32.GetAsyncKeyState(k) & 0x8000)
+                down = lambda group: sum(r for k, r in group.items() if ctypes.windll.user32.GetAsyncKeyState(k) & 0x8000)
                 v, v_key = env.cmd[0, 0], down(KEY_V)
                 dv = (A_COAST if not v_key else A_BRAKE if v * v_key < 0 else A_THROTTLE) * dt
                 v += np.clip(v_key * (getattr(pilot, "v_max", V_THROTTLE) if v_key > 0 else V_REVERSE) - v, -dv, dv)
@@ -728,7 +837,9 @@ def play(ckpt, rl=False, scene=SCENE, pilot=None, world=None):
                 print("\r" + line[:shutil.get_terminal_size().columns - 1], end="", flush=True)
             if fell[0] or (env.t[0] >= PLAY_STEPS and not pilot and not world):
                 env.reset(0)
-            if env.t[0] % VIEW_EVERY == 0:
+            now = time.perf_counter()
+            if now - frame_t > FRAME if env.fast else env.t[0] % VIEW_EVERY == 0:
+                frame_t = now
                 with viewer.lock():   # W/S/A/D are also viewer toggles: hold them at default
                     viewer.opt.flags[mj.mjtVisFlag.mjVIS_STATIC] = 1          # D: world
                     viewer.opt.flags[mj.mjtVisFlag.mjVIS_AUTOCONNECT] = 0     # A
@@ -737,7 +848,13 @@ def play(ckpt, rl=False, scene=SCENE, pilot=None, world=None):
                     env.marks(viewer.user_scn)
                     if pilot:
                         pilot.draw(viewer.user_scn)
+                    if keys:
+                        draw_cmd(viewer.user_scn, env)
                 env.show(viewer)
+                view_t = env.view_d.time
+            if env.fast:                          # max: no waiting
+                t_next = time.perf_counter()
+                continue
             t_next = max(t_next + dt, time.perf_counter() - 0.1)   # real time: slow step -> next ones catch up (max 0.1 s)
             time.sleep(max(0.0, t_next - time.perf_counter()))
     except KeyboardInterrupt:
